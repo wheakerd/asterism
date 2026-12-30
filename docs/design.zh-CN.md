@@ -308,7 +308,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 - `inotify`：用轮询代替，见 1.2。
 - systemd 单元的安装和启用：只给模板 `systemd/asterism-monitor@.service`。
 - Codex 等其他智能体作为岗位会话的运行时：需求没有要求。
-- 发布到 claude.ai：`bin/` 目录在那里不被接受，也没有准备图标。目前不打算发布到那里。
+- 发布到 claude.ai：`bin/` 目录在那里不被接受。目前不打算发布到那里。（插件图标已经有了：`assets/asterism-icon.png`，在 `plugin.json` 里引用。）
 - 报告里的自由文本字段：决定不做，见 11.3。
 - 提交前先查有没有相同报告编号的 Issue：那等于在用户确认之前就向 GitHub 发了请求。
 - 给提交的 Issue 加标签：仓库里没有这个标签，或者提交者没有设标签的权限时，`gh issue create --label` 是否可用【未核实】。改为让标题以 `[report]` 开头。
