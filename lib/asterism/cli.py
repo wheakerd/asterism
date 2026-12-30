@@ -8,12 +8,11 @@ import shutil
 import sys
 import uuid
 
-from . import (assistant, core, courier, hooks, hr, issue, launchers, lifecycle, mailbox, registry,
+from . import (assistant, core, courier, doctor, hooks, hr, issue, launchers, lifecycle, mailbox, registry,
                table as table_mod)
 from .core import AsterismError
 
-GITIGNORE = ("# runtime state stays out of version control; config.json and claude-settings.json may be committed\n"
-             "mail/\nrun/\nhandoff/\nissues/\nregistry.json\njournal.jsonl\n*.lock\n")
+GITIGNORE = core.STATE_GITIGNORE
 
 
 def _print(obj, as_json=False) -> None:
@@ -63,7 +62,14 @@ def cmd_init(args) -> int:
     print("Created: %s" % (", ".join(made) if made else "nothing (everything already exists, nothing overwritten)"))
     for p in probs:
         print("Table problem: %s" % p)
+    print(doctor.brief(doctor.run(root)))        # the same checks as `asterism doctor`; the exit code stays init's own
     return 1 if probs else 0
+
+
+def cmd_doctor(args) -> int:
+    report = doctor.run(args.root)
+    print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else doctor.render(report))
+    return 0 if report["ready"] else 1
 
 
 def cmd_table(args) -> int:
@@ -343,10 +349,18 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--body", help="body text")
         sp.add_argument("--body-file", metavar="FILE", help="read the body from a file; - means standard input")
 
-    s = sub.add_parser("init", help="put the default position table in the project root and create .asterism/")
+    s = sub.add_parser("init", help="put the default position table in the project root and create .asterism/, "
+                                    "then run the checks of `asterism doctor` and print their summary")
     s.add_argument("--root", help="project root; the current directory by default")
     s.add_argument("--force", action="store_true", help="overwrite an existing position table")
     s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("doctor", help="read-only checks: can Asterism's expected behavior run on this machine "
+                                      "and in this project? Exits 0 only when no required check is missing")
+    s.add_argument("--root", help="project root to check; by default ASTERISM_ROOT, then the nearest position "
+                                  "table from the current directory upward")
+    s.add_argument("--json", action="store_true", help="print the report as JSON")
+    s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("table", help="show or check the position table")
     s.add_argument("action", choices=["show", "check"])

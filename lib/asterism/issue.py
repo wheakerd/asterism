@@ -45,7 +45,7 @@ MAX_BODY = 16000        # hard cap on the body of a report, in characters
 
 HOOK_EVENTS = ("session-start", "prompt-submit", "stop", "wait-mail", "pre-compact", "session-end")
 LAUNCHERS = ("claude-bg", "orca-tab", "tmux", "current")
-CLI_COMMANDS = ("init", "table", "whoami", "mail", "monitor", "hr", "session", "assistant", "issue",
+CLI_COMMANDS = ("init", "doctor", "table", "whoami", "mail", "monitor", "hr", "session", "assistant", "issue",
                 "statusline", "mcp")
 AREAS = ("courier", "monitor", "mailbox", "registry", "hr", "assistant", "lifecycle", "table", "mcp", "other")
 COMPONENTS = frozenset(["hook:" + e for e in HOOK_EVENTS] + ["launcher:" + n for n in LAUNCHERS]

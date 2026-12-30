@@ -34,6 +34,11 @@ DEFAULT_CONFIG = {
 }
 
 
+# .asterism/.gitignore as `asterism init` writes it; `asterism doctor` checks a project against it
+STATE_GITIGNORE = ("# runtime state stays out of version control; config.json and claude-settings.json may be committed\n"
+                   "mail/\nrun/\nhandoff/\nissues/\nregistry.json\njournal.jsonl\n*.lock\n")
+
+
 class AsterismError(Exception):
     """An error meant for the user. The CLI prints it and exits non-zero."""
 

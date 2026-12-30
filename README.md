@@ -29,6 +29,8 @@ The reasoning behind the design is in [docs/design.md](docs/design.md).
 
 There are no other dependencies and no packages to install.
 
+`asterism doctor` checks these requirements on the machine it runs on and changes nothing; see [Check that it is ready](#check-that-it-is-ready).
+
 ## Layout
 
 ```text
@@ -45,10 +47,11 @@ lib/asterism/             the implementation (Python standard library)
   hr.py                   hr: registry upkeep, stationing, adding positions, the hr mailbox
   assistant.py            the assistant: background-session check, start, handoff
   issue.py                Quick Issue: record problems in Asterism itself, draft a report, let the user send it
+  doctor.py               doctor: read-only checks of the machine and of a project
   mcp_server.py           the optional MCP server
   cli.py                  subcommands
 hooks/hooks.json          the plugin's hooks (exec form, so a plugin path with spaces works)
-skills/                   13 skill documents for agents
+skills/                   14 skill documents for agents
 templates/                default position table, config.json, claude-settings.json
 scripts/init-project.sh   set up a target project
 scripts/run-tests.sh      run the tests
@@ -103,6 +106,30 @@ It does three things and never overwrites an existing file:
 2. Creates `.asterism/`: `config.json` (Asterism's configuration), `claude-settings.json` (the Claude settings shared by all position sessions) and a mailbox for every position.
 3. Ignores runtime state in `.asterism/.gitignore`. The two configuration files can be committed.
 
+When it has finished, `init` runs the checks of `asterism doctor` and prints their summary: the result, and every check that needs attention. Its exit code is its own, as before: non-zero only when the position table has problems.
+
+### Check that it is ready
+
+```bash
+asterism doctor                            # this machine, and the project found from the current directory
+asterism doctor --root /path/to/project    # name the project
+asterism doctor --json                     # the same report for a script
+```
+
+`doctor` answers one question: can Asterism's expected behavior run here? It only reads. It writes no file, installs nothing, starts no service and no session, and asks nothing of the network. The one command it runs is `claude --version`; everything else is answered by finding a command on `PATH` or by reading a file.
+
+Every check ends as `ready`, `missing` or `warning`, with what was observed and, when it is not ready, how to fix it. A check is required or optional.
+
+**Ready means that no required check is `missing`.** A `warning` does not change the result, and neither does an optional check that is `missing`. `asterism doctor` exits with 0 when the result is ready and with 1 when it is not. Outside a project only the machine is checked, and the result says so.
+
+- **Environment**, required: Linux, x86_64, Python 3.9 or later with `python3` on `PATH`, `bash`, Claude Code 2.1.345 or later, and Asterism's own plugin files. A distribution outside the RPM family is a warning, and so is a missing `git`.
+- **Optional components**, judged against the project: the Orca CLI is required when a position opens in an Orca tab from this environment (the `orca-tab` launcher, or `auto` inside Orca) or when `doctor` runs in an Orca terminal, where an idle assistant session is woken through it; `tmux` is required when a position uses the `tmux` launcher. `gh` and a systemd user session are never required. Without a project all four are optional.
+- **Project**, required: the position table exists and `asterism table check` finds no problem in it; `.asterism/` exists and can be written to; `config.json` and `claude-settings.json` are valid; every position has a mailbox; `.asterism/.gitignore` ignores the runtime state. What is absent here is what `asterism init` creates: running it again adds it and overwrites nothing. A file that exists but is wrong has to be corrected by hand, and its `fix:` line says how. A project outside a git repository is a warning.
+
+The Orca CLI is what `ORCA_CLI_COMMAND` names; Orca sets that variable in its own terminals. On Linux the bare name `orca` is also GNOME's screen reader, which starts speaking when it is run. So `doctor` never takes the bare name for the Orca CLI and never executes any candidate. When the variable is unset and a launcher would fall back to the bare name, it says so, says what that name is on this machine, and names `orca-ide` if that is on `PATH`.
+
+Ready is about prerequisites. It does not say that a real session behaves as designed; that list is in section 9 of [docs/design.md](docs/design.md), and every check is listed in section 12.
+
 Then open the assistant session in the project:
 
 ```bash
@@ -131,7 +158,8 @@ Every subcommand has `--help`.
 
 | Command | Purpose |
 | --- | --- |
-| `asterism init` | set up a project |
+| `asterism init` | set up a project, then print the summary of the `doctor` checks |
+| `asterism doctor` | read-only checks: can Asterism's expected behavior run on this machine and in this project |
 | `asterism table show\|check` | show or validate the position table |
 | `asterism whoami` | position, superior, subordinates and open tasks of the current session |
 | `asterism mail send\|reply\|ack\|show\|open\|inbox` | mailboxes |

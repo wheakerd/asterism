@@ -282,7 +282,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 ## 9. 未核实清单
 
-下面这些都要真实会话才能验证。开发期间没有拉起过真实会话，只用替身测了“脚本发出了正确的命令、状态流转正确”。
+下面这些都要真实会话才能验证。开发期间没有拉起过真实会话，只用替身测了“脚本发出了正确的命令、状态流转正确”。`asterism doctor`（第 12 节）检查的是动手验证它们的前提条件是否齐备；它不验证其中任何一项。
 
 1. `claude --bg --session-id <UUID>` 是否接受预先指定的会话 ID。
 2. `--settings` 里的 `env` 是否真的进入后台会话的 hook 和 Bash 环境。实现同时靠预登记的会话 ID 识别岗位，两条路有一条通就行。
@@ -301,6 +301,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 15. 起草时会运行的 `claude --version`，在有网络时是否发起网络请求。在只有回环接口的网络命名空间里它能打印版本并以 0 退出【实测】；开发机没有装 `strace`，所以平常的情况没有跟踪过。
 16. 11.2 里的那些智能体标志是否出现在每一种会话的环境里（后台会话、其他版本的 Claude Code），以及进程名是否一直是 `claude`。只在 Orca 里 2.1.352 的一个交互会话中实测过。
 17. 关于已记录问题的那一行提示在真实会话里是否到得了用户面前：命令或 hook 失败时的标准错误，以及 `assistant` 的岗位说明。
+18. `asterism doctor` 读到的东西在 Asterism 拉起的会话里是否仍然成立。它看到的是自己所在 shell 的 `PATH`、`ORCA_CLI_COMMAND` 和 Orca 的那些标志；后台会话，或者开在 Orca 新标签页里的会话看到的是什么，没有观察过（见第 12 节）。
 
 ## 10. 没有实现的部分
 
@@ -460,3 +461,99 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 - skill：`skills/asterism-issue/SKILL.md` 告诉智能体先起草，再把发送命令交给用户，以及哪些事绝不能做。
 - MCP：`issue_list` 和 `issue_draft`。它们不需要岗位身份。没有能发送的工具。
 - 测试：`gh` 用替身 `tests/stubs/gh`，通过 `ASTERISM_GH_BIN` 指过去。用户的终端由标准库 `pty` 的伪终端代替。
+
+## 12. doctor：“就绪”是什么意思
+
+`asterism doctor` 在拉起任何真实会话之前回答一个问题：Asterism 的预期行为能不能在这台机器、这个项目里运行？第 9 节的那些行为只有在前提条件成立的地方才验证得了，所以判断前提是否成立的这条命令必须可靠，而且不能惊动任何东西。实现在 `lib/asterism/doctor.py`。`asterism init` 做完之后会运行同样的检查并打印摘要；它的退出码还是它自己的（只有岗位表有问题时才非零）。
+
+### 12.1 只读，只看本机
+
+- 它不改动任何东西：不写文件，不安装，不启动服务，不启动会话。测试会比较运行前后的项目目录【实测】。
+- 它不访问网络。只运行一条外部命令 `claude --version`，和起草报告时运行的是同一条（第 9 节第 15 条）。其余的都靠在 `PATH` 里找命令或者读文件得出：`/etc/os-release`、插件自己的文件、项目里的文件、用户管理器套接字的文件类型，以及 Orca CLI 候选文件开头的 16 KiB。
+- 不执行其他任何工具，连 `--version` 也不执行。只有写明了最低版本的地方才需要版本号，而那只有 Claude Code 一处。
+
+考察过的现成手段：
+
+| 手段 | 是否采用 | 理由 |
+| --- | --- | --- |
+| `claude doctor` | 不采用 | 它检查的是“the health of your Claude Code installation”【文档：`claude --help`】。那是另一个问题：它不知道 Asterism 要求的最低版本、启动器和项目文件。开发期间没有运行过它 |
+| `gh auth status` | 不采用 | 它会访问 GitHub。`gh` 只有 `asterism issue send` 用得到，而那条命令在真正需要的时候已经会报告没有登录（退出码 4，见 11.2）。没有任何开关能打开这类检查 |
+| `systemctl --user is-system-running` | 不采用 | 这是向用户管理器发请求。读一下 `$XDG_RUNTIME_DIR/systemd/private`（它的套接字）的文件类型就能回答同一个问题 |
+| `git check-ignore` | 不采用 | 它需要 git 和一个仓库。这里直接把 `.asterism/.gitignore` 的各行和 `init` 写的那些行对比 |
+| `rpm`、`dnf` | 不采用 | 发行版属于哪一系，从 `/etc/os-release` 的 `ID` 和 `ID_LIKE` 读 |
+| `shutil.which`、`platform`、`sys.version_info`、`os.access`、`os.stat` | 采用 | 其余的问题标准库都能回答，不用运行任何东西 |
+
+### 12.2 定义
+
+每项检查的结果是三种状态之一，附带观察到的值；不是就绪时还附带修复办法：
+
+| 状态 | 含义 |
+| --- | --- |
+| `ready` | 检查通过 |
+| `warning` | 能用，但有些地方的表现可能和 Asterism 开发、测试时不一样 |
+| `missing` | 没有，或者不能用 |
+
+每项检查还分必需（required）和可选（optional）。必需的意思是：在这台机器上、这个项目里，Asterism 的预期行为离不开它。
+
+**没有任何一项必需的检查是 `missing` 时，结论就是就绪（ready）。** `warning` 从不改变结论，可选检查的 `missing` 也不改变结论。结论为就绪时 `asterism doctor` 以 0 退出，否则以 1 退出；`--json` 打印同一份报告，里面有 `ready`、`project`、`missing`、`warnings`、`optional_missing` 和检查列表。
+
+项目按这个顺序确定：`--root` 给出的根目录，其次是 `ASTERISM_ROOT`，再其次是从当前目录向上找到的最近一张岗位表。明确指定的根目录即使里面什么都没有也照样检查。没有项目时只检查机器，可选组件保持可选，结论里会写明没有检查项目。
+
+### 12.3 检查项
+
+| 检查 | 是否必需 | 何时为就绪 |
+| --- | --- | --- |
+| Linux | 是 | 系统是 Linux |
+| x86_64 | 是 | 机器类型是 `x86_64` |
+| Distribution（发行版） | 否 | `/etc/os-release` 写的是 RPM 系发行版。其他情况是警告：Asterism 没有在那里运行过 |
+| Python 3.9+ | 是 | 正在运行的解释器是 3.9 或更高，并且 `PATH` 里有 `python3`，因为 hook 启动的 `bin/asterism` 运行的就是这个名字。`PATH` 里的 `python3` 是另一个解释器时是警告 |
+| bash | 是 | `PATH` 里有 `bash` |
+| Claude Code 2.1.345+ | 是 | `claude --version` 打印的版本是 2.1.345 或更高，也就是 README 写明的最低版本 |
+| git | 否 | `PATH` 里有 `git`。Asterism 从不调用它；`claude --bg` 的会话在改文件之前会进入一个 git worktree【文档】。没有时是警告 |
+| Asterism plugin files（插件文件） | 是 | `bin/asterism` 可执行，`hooks/hooks.json` 和 `.claude-plugin/plugin.json` 能解析，三个模板都在 |
+| Orca CLI | 有岗位会从当前环境开 Orca 标签页，或者命令运行在 Orca 终端里时 | 见 12.4 |
+| tmux | 有岗位用 `tmux` 启动器时 | `PATH` 里有 `tmux` |
+| GitHub CLI | 否 | `PATH` 里有 `gh`。只有 `asterism issue send` 用它 |
+| systemd user session（systemd 用户会话） | 否 | `PATH` 里有 `systemctl`，并且用户管理器的套接字存在。只有监视器的单元需要它 |
+| Position table（岗位表） | 是 | 存在，能解析，`asterism table check` 背后的那些检查查不出问题 |
+| State directory（状态目录） | 是 | `.asterism/` 存在并且可写 |
+| `config.json` | 是 | 存在，是一个 JSON 对象，每个已知的键取值有效。未知的键是警告 |
+| `claude-settings.json` | 是 | 存在，是一个 JSON 对象，`env`、`permissions`、`permissions.allow` 的形状正确。没有 `Bash(asterism ...)` 规则时是警告 |
+| Mailboxes（邮箱） | 是 | 岗位表里的每个岗位都有 `tmp`、`new`、`cur`、`done` |
+| Runtime state ignored（运行时状态已忽略） | 是 | `.asterism/.gitignore` 里有 `init` 写的那些行。不要求 `issues/`，因为那个目录自己忽略自己（见 11.4） |
+| Launchers in use（用到的启动器） | 否 | 总是就绪；它列出哪个启动器打开哪些岗位 |
+| Git repository（git 仓库） | 否 | 项目在某个 git 仓库里。不在时是警告：后台会话在那种情况下怎么做【未核实】 |
+
+对其中几项的说明：
+
+- 项目这一组检查的正好是 `asterism init` 建立的那些东西。文件或目录不存在时，给出的修复办法是 `asterism init`，它会建立缺的东西，不覆盖任何文件。文件存在但内容不对（岗位表有问题、配置文件解析不了、`.gitignore` 缺行）时，`init` 不会动它；修复办法里会写明要改什么。
+- `core.read_json` 遇到解析不了的文件会返回默认值，所以写坏的 `config.json` 会悄悄变成默认配置，无效的 `launcher` 会悄悄变成 `auto`。`doctor` 自己解析这两个配置文件，并且如实报告这种情况。
+- 是否用得到某个启动器，按投递员的办法判断：岗位表的 Launcher 列优先，其次是配置里的 `launcher`，`auto` 再看环境（见 4.1）。`doctor` 只能按它自己所在的环境解析 `auto`，并说明是哪一种环境。在 Orca 里运行报告的是 `orca-tab`；在普通 shell 里运行报告的是 `claude-bg`。
+- 在 Orca 终端里运行时，即使没有岗位开标签页，Orca CLI 也是必需的：那里空闲的 `assistant` 会话是用 `orca orchestration send` 唤醒的（见 3.3）。
+
+### 12.4 Orca CLI 从不被执行
+
+在 Linux 桌面上，`/usr/bin/orca` 是 GNOME 的屏幕阅读器，一个 Python 脚本，一运行就开始朗读【实测：在开发机上读过这个文件，没有运行】。Orca CLI 安装成 `orca-ide`；在 Orca 终端里，`ORCA_CLI_COMMAND` 指向 Orca 自己为它准备的垫片，垫片所在的目录排在 `PATH` 最前面【实测，Orca 1.4.326】。`core.tool("orca")` 返回 `ASTERISM_ORCA_BIN` 或 `ORCA_CLI_COMMAND` 指向的命令，两个都没设置时返回裸名字 `orca`。在 Orca 之外的 shell 里，这个裸名字就是屏幕阅读器。
+
+所以 `doctor`：
+
+- 只把 `ASTERISM_ORCA_BIN` 或 `ORCA_CLI_COMMAND` 指向的命令当作 Orca CLI，从不退回到那个裸名字；
+- 不执行任何候选命令。它只解析出路径，读文件的开头。带有 Orca 项目文件头、或者导入了 `orca` 包的 Python 脚本会被报告为屏幕阅读器，哪怕是变量指向的；
+- 把这个结果和启动器实际会运行的命令对比。两个变量都没设置、启动器会退回到 `orca-ide` 以外的裸名字时，它会明说，说出这个名字在这台机器上是什么；如果 `PATH` 里有 `orca-ide`，也会一并指出。Orca CLI 是必需的时候这算 `missing`，不是必需的时候算 `warning`，因为 `asterism session spawn --launcher orca-tab` 仍然会碰到它。
+
+靠文件内容认出屏幕阅读器只是一道防护，不是证明：换一种长相的构建就认不出来。这也是无论如何都不执行的原因。
+
+### 12.5 就绪不说明什么
+
+就绪说的是前提条件。它不验证第 9 节里的任何一项行为。它也不检查：
+
+- Claude Code 是否已登录，`claude --bg` 在这台机器上是否可用；
+- Orca 应用是否在运行，`gh` 是否已登录；
+- Asterism 拉起的会话所处的环境。`PATH`、`ORCA_CLI_COMMAND` 和 Orca 的那些标志读的是 `doctor` 所在 shell 的值；后台会话看到的可能是别的值【未核实，第 9 节第 18 条】。
+
+### 12.6 入口
+
+- 命令行：`asterism doctor [--root <项目>] [--json]`，以及 `asterism init` 末尾的摘要。
+- skill：`skills/asterism-doctor/SKILL.md`。
+- MCP：没有。这些检查本来就是在任何会话存在之前运行的，没有 Bash 工具的会话用不上它们。
+- 测试：`tests/test_asterism.py` 里的 `Doctor` 一组，用的还是那些替身。屏幕阅读器是一个预先放好的文件，只要有东西运行它就会留下标记。
