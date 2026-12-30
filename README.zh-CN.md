@@ -1,6 +1,6 @@
 # Asterism
 
-English version: [README.md](README.md)
+[English](README.md) | **简体中文**
 
 岗位制多会话 AI 工作流。岗位之间靠独立的 Claude Code 会话和信件协作，不靠子代理。
 

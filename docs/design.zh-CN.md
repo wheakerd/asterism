@@ -1,6 +1,6 @@
 # Asterism 设计说明
 
-English version: [design.md](design.md)
+[English](design.md) | **简体中文**
 
 本文说明 Asterism 为什么这样实现：采用了哪些现成机制、放弃了哪些、几处推断顺序是怎么定的，以及哪些行为还没有在真实会话里验证过。代码注释和 README 里提到“见设计说明”的地方都指向这里。
 

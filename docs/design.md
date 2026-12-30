@@ -1,6 +1,6 @@
 # Asterism design notes
 
-Chinese version: [design.zh-CN.md](design.zh-CN.md)
+**English** | [简体中文](design.zh-CN.md)
 
 This document explains why Asterism is built the way it is: which existing mechanisms it uses, which it leaves out, how a few inference orders were decided, and which behaviors have not been verified in real sessions yet. Code comments and the README that say "see the design notes" point here.
 
