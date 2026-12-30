@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 TABLE_NAME = "POSITIONS.md"
 STATE_DIR = ".asterism"
 ASSISTANT = "assistant"
@@ -144,8 +144,10 @@ def tool(name: str) -> str:
            "gh": "ASTERISM_GH_BIN"}[name]
     if os.environ.get(env):
         return os.environ[env]
-    if name == "orca" and os.environ.get("ORCA_CLI_COMMAND"):
-        return os.environ["ORCA_CLI_COMMAND"]
+    if name == "orca":
+        # The Orca CLI is `orca-ide` on Linux. Never fall back to the bare name `orca`: outside an Orca
+        # terminal that is GNOME's screen reader, which starts speaking when it is run (docs/design.md 12.4).
+        return os.environ.get("ORCA_CLI_COMMAND") or "orca-ide"
     return name
 
 

@@ -125,7 +125,7 @@ asterism doctor --json                     # 同一份报告，给脚本用
 - **可选组件**，对照项目来判断：有岗位会从当前环境开 Orca 标签页（`orca-tab` 启动器，或者在 Orca 里的 `auto`），或者 `doctor` 本身运行在 Orca 终端里（那里空闲的 `assistant` 会话靠它唤醒）时，Orca CLI 是必需的；有岗位用 `tmux` 启动器时，`tmux` 是必需的。`gh` 和 systemd 用户会话从来不是必需的。没有项目时这四项都是可选的。
 - **项目**，必需：岗位表存在，并且 `asterism table check` 查不出问题；`.asterism/` 存在并且可写；`config.json` 和 `claude-settings.json` 有效；每个岗位都有邮箱；`.asterism/.gitignore` 忽略了运行时状态。这里不存在的东西都是 `asterism init` 会建立的：再运行一次就能补上，不会覆盖任何文件。文件存在但内容不对时要手动改，它的 `fix:` 一行会说明怎么改。项目不在 git 仓库里只是警告。
 
-Orca CLI 指的是 `ORCA_CLI_COMMAND` 指向的那个命令；Orca 在它自己的终端里会设置这个变量。在 Linux 上，裸名字 `orca` 同时也是 GNOME 的屏幕阅读器，一运行就开始朗读。所以 `doctor` 从不把这个裸名字当作 Orca CLI，也从不执行任何候选命令。变量没有设置、启动器会退回到这个裸名字时，它会明说，说出这个名字在这台机器上是什么；如果 `PATH` 里有 `orca-ide`，也会一并指出。
+Orca CLI 指的是 `ORCA_CLI_COMMAND` 指向的那个命令（Orca 在它自己的终端里会设置这个变量），没有设置时是 `PATH` 里的 `orca-ide`。Asterism 从不运行裸名字 `orca`：在 Linux 上，它同时也是 GNOME 的屏幕阅读器，一运行就开始朗读。`doctor` 用同样的方式找 Orca CLI，不执行任何候选命令；找不到 `orca-ide`、或者找到的是屏幕阅读器时，它会报告出来。
 
 就绪说的是前提条件，不代表真实会话的表现符合设计；那份清单在 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节，每一项检查列在第 12 节。
 

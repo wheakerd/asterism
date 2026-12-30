@@ -23,7 +23,7 @@ orca terminal create --worktree path:<project root> --title "<position>-<short s
 
 The terminal handle it returns is stored in the registry and used later to close the tab (`orca terminal close --terminal <handle>`) or to wake an idle session (`orca orchestration send --to <handle>`).
 
-The `orca` command comes from the environment variable `ORCA_CLI_COMMAND`, or from `orca` on `PATH` when that is not set. `asterism doctor` reports what that resolves to; never run `orca` yourself to find out, because on a Linux desktop the bare name is also GNOME's screen reader (see `asterism-doctor`). When Orca is not running the command fails, the mail stays in the mailbox and the next delivery tries again. You can also set `launcher` in `.asterism/config.json` to `claude-bg`.
+The Orca CLI comes from the environment variable `ORCA_CLI_COMMAND`, or is `orca-ide` on `PATH` when that is not set; Asterism never runs the bare name `orca`. `asterism doctor` reports what that resolves to; never run `orca` yourself to find out, because on a Linux desktop the bare name is also GNOME's screen reader (see `asterism-doctor`). When Orca is not running the command fails, the mail stays in the mailbox and the next delivery tries again. You can also set `launcher` in `.asterism/config.json` to `claude-bg`.
 
 ## After closing
 

@@ -1390,16 +1390,13 @@ class Doctor(Base):
         rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), ORCA_CLI_COMMAND=str(fake / "orca-ide"),
                                          **inside)
         self.assertEqual((rc, checks["orca"]["observed"]), (0, "%s (from ORCA_CLI_COMMAND)" % (fake / "orca-ide")))
-        # No variable: core.tool falls back to the bare name `orca`, which is the screen reader on this PATH.
-        # doctor does not take that fallback, and says that the launchers would.
+        # No variable: the launchers run `orca-ide`, the Orca CLI on this PATH. The bare name `orca`, the
+        # screen reader here, is never taken.
         rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path, **inside)
-        self.assertEqual((rc, report["missing"]), (1, ["orca"]))
-        self.assertIn("would run the bare name `orca`, which is %s here: the GNOME Orca screen reader"
-                      % (fake / "orca"), checks["orca"]["observed"])
-        self.assertIn("The Orca CLI is at %s." % (fake / "orca-ide"), checks["orca"]["observed"])
-        self.assertIn("export ORCA_CLI_COMMAND=%s" % (fake / "orca-ide"), checks["orca"]["fix"])
+        self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "ready", True))
+        self.assertEqual(checks["orca"]["observed"], "%s (`orca-ide` on PATH)" % (fake / "orca-ide"))
         rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path)       # the same, outside Orca
-        self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "warning", False))
+        self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "ready", False))
         # a variable that names the screen reader, by path or by the bare name, is not the Orca CLI either
         for named in (str(fake / "orca"), "orca"):
             rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path, ORCA_CLI_COMMAND=named,
@@ -1417,17 +1414,34 @@ class Doctor(Base):
         rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=str(self.bare_path("bash")))
         self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "missing", False))
         self.assertIn("orca", report["optional_missing"])
-        self.assertIn("`orca-ide` is not on PATH either", checks["orca"]["observed"])
-        # once the launchers look for `orca-ide` themselves, that name on PATH is the Orca CLI
+        self.assertIn("`orca-ide` was not found, and ORCA_CLI_COMMAND is not set", checks["orca"]["observed"])
+        rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=str(self.bare_path("bash")), **inside)
+        self.assertEqual((rc, report["missing"]), (1, ["orca"]))
+        # should the launchers ever resolve to the bare name `orca` again, doctor says what that name is here
         real_tool = core.tool
-        with mock.patch.object(core, "tool", lambda name: "orca-ide" if name == "orca" else real_tool(name)):
+        with mock.patch.object(core, "tool", lambda name: "orca" if name == "orca" else real_tool(name)):
             rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path, **inside)
-            self.assertEqual((rc, checks["orca"]["observed"]), (0, "%s (`orca-ide` on PATH)" % (fake / "orca-ide")))
-            rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=str(self.bare_path("bash")), **inside)
             self.assertEqual((rc, report["missing"]), (1, ["orca"]))
+            self.assertIn("would run the bare name `orca`, which is %s here: the GNOME Orca screen reader"
+                          % (fake / "orca"), checks["orca"]["observed"])
+            self.assertIn("The Orca CLI is at %s." % (fake / "orca-ide"), checks["orca"]["observed"])
+            self.assertIn("export ORCA_CLI_COMMAND=%s" % (fake / "orca-ide"), checks["orca"]["fix"])
+            rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path)
+            self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "warning", False))
         self.assertFalse(marker.exists())                                   # the planted screen reader never ran
         self.assertEqual(self.calls("orca"), [])                            # and neither did the stub of the Orca CLI
         self.assertEqual({tuple(c["argv"]) for c in self.calls()}, {("--version",)})
+
+    def test_core_tool_never_falls_back_to_the_bare_orca(self):
+        # On Linux the bare name `orca` is GNOME's screen reader; the launchers must never run it.
+        with mock.patch.dict(os.environ):
+            for var in ("ASTERISM_ORCA_BIN", "ORCA_CLI_COMMAND"):
+                os.environ.pop(var, None)
+            self.assertEqual(core.tool("orca"), "orca-ide")
+            os.environ["ORCA_CLI_COMMAND"] = "/opt/example/orca-cli"
+            self.assertEqual(core.tool("orca"), "/opt/example/orca-cli")
+            os.environ["ASTERISM_ORCA_BIN"] = "/opt/example/stub"
+            self.assertEqual(core.tool("orca"), "/opt/example/stub")
 
     def test_tmux_gh_and_systemd_are_judged_against_the_project(self):
         gone = str(self.tmp / "no-such-tool")
