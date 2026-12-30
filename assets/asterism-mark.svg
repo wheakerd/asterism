@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title description">
+  <title id="title">Asterism</title>
+  <desc id="description">The asterism mark: three asterisks set in a triangle, joined like the stars of a constellation, one for each position working in its own session.</desc>
+  <rect width="512" height="512" rx="112" fill="#111827"/>
+  <path d="M256 160L144 354L368 354Z" fill="none" stroke="#5EEAD4" stroke-width="10" stroke-linejoin="round" opacity="0.42"/>
+  <g fill="none" stroke="#F1F5F9" stroke-width="24" stroke-linecap="round">
+    <path d="M256.00 228.00L256.00 92.00M197.11 194.00L314.89 126.00M314.89 194.00L197.11 126.00"/>
+    <path d="M144.00 422.00L144.00 286.00M85.11 388.00L202.89 320.00M202.89 388.00L85.11 320.00"/>
+    <path d="M368.00 422.00L368.00 286.00M309.11 388.00L426.89 320.00M426.89 388.00L309.11 320.00"/>
+  </g>
+  <circle cx="256" cy="160" r="94" fill="none" stroke="#FBBF24" stroke-width="6" opacity="0.55"/>
+  <g stroke="#111827" stroke-width="7">
+    <circle cx="144" cy="354" r="14" fill="#5EEAD4"/>
+    <circle cx="368" cy="354" r="14" fill="#38BDF8"/>
+    <circle cx="256" cy="160" r="17" fill="#FBBF24"/>
+  </g>
+</svg>
