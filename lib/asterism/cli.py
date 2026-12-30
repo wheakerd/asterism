@@ -8,11 +8,12 @@ import shutil
 import sys
 import uuid
 
-from . import assistant, core, courier, hooks, hr, launchers, lifecycle, mailbox, registry, table as table_mod
+from . import (assistant, core, courier, hooks, hr, issue, launchers, lifecycle, mailbox, registry,
+               table as table_mod)
 from .core import AsterismError
 
 GITIGNORE = ("# runtime state stays out of version control; config.json and claude-settings.json may be committed\n"
-             "mail/\nrun/\nhandoff/\nregistry.json\njournal.jsonl\n*.lock\n")
+             "mail/\nrun/\nhandoff/\nissues/\nregistry.json\njournal.jsonl\n*.lock\n")
 
 
 def _print(obj, as_json=False) -> None:
@@ -271,6 +272,39 @@ def cmd_assistant(args) -> int:
     return 0
 
 
+# ---- issue ----------------------------------------------------------------
+
+def cmd_issue(args) -> int:
+    root = core.require_root()
+    a = args.action
+    if a == "send":
+        return issue.send(root, args.id)
+    if a == "list":
+        rows = issue.reports(root)
+        if args.json:
+            _print(rows, True)
+        elif not rows:
+            print("No problem in Asterism itself has been recorded in this project.")
+        else:
+            print("%-11s %-9s %-6s %-21s %s" % ("id", "state", "count", "last seen", "problem"))
+            for r in rows:
+                what = r["error"] or ("exit %d" % r["exit_code"] if r["exit_code"] is not None else None)
+                print("%-11s %-9s %-6d %-21s %s: %s%s%s" % (
+                    r["id"], r["state"], r["count"], r["last"] or "-", r["component"], r["kind"],
+                    " (%s)" % what if what else "", "  " + r["url"] if r["url"] else ""))
+            print("\n`asterism issue draft <id>` builds the report text. Drafting sends nothing; only the user "
+                  "can send, with `asterism issue send <id>` in their own terminal.")
+    elif a == "draft":
+        print(issue.review(root, *issue.draft(root, args.id, args.component, args.symptom)))
+    elif a == "show":
+        print(issue.review(root, *issue.show(root, args.id)))
+    elif a == "discard":
+        if bool(args.id) == bool(args.all):
+            raise AsterismError("Give one report id, or --all.")
+        print("Discarded %d report(s)." % issue.discard(root, args.id, everything=args.all))
+    return 0
+
+
 def cmd_statusline(args) -> int:
     try:
         data = json.loads(sys.stdin.read() or "{}")
@@ -402,6 +436,27 @@ def build_parser() -> argparse.ArgumentParser:
     body(x)
     s.set_defaults(fn=cmd_assistant)
 
+    s = sub.add_parser("issue", help="report a problem in Asterism itself: list, draft, show; only the user "
+                                     "can send")
+    is_ = s.add_subparsers(dest="action", metavar="<action>", required=True)
+    x = is_.add_parser("list", help="problems recorded in this project, and the reports drafted from them")
+    x.add_argument("--json", action="store_true")
+    x = is_.add_parser("draft", help="build the report text from allowlisted fields; sends nothing")
+    x.add_argument("id", nargs="?", metavar="REPORT_ID", help="the most recent unreported problem by default")
+    x.add_argument("--component", choices=sorted(issue.COMPONENTS), metavar="COMPONENT",
+                   help="report something that was not recorded; one of: %s" % ", ".join(sorted(issue.COMPONENTS)))
+    x.add_argument("--symptom", choices=issue.SYMPTOMS, metavar="SYMPTOM",
+                   help="what went wrong; one of: %s" % ", ".join(issue.SYMPTOMS))
+    x = is_.add_parser("show", help="show the final text of a drafted or filed report")
+    x.add_argument("id", nargs="?", metavar="REPORT_ID", help="the most recent draft by default")
+    x = is_.add_parser("send", help="for the user, at an interactive terminal: review the final text, type the "
+                                    "code shown, and file it with `gh issue create`. Refuses anywhere else")
+    x.add_argument("id", nargs="?", metavar="REPORT_ID", help="the most recent unsent report by default")
+    x = is_.add_parser("discard", help="forget a report (local only)")
+    x.add_argument("id", nargs="?", metavar="REPORT_ID")
+    x.add_argument("--all", action="store_true", help="forget every report")
+    s.set_defaults(fn=cmd_issue)
+
     s = sub.add_parser("hook", help="Claude Code hook entry point (called from hooks/hooks.json)")
     s.add_argument("event", choices=sorted(hooks.HANDLERS))
     s.set_defaults(fn=cmd_hook)
@@ -422,4 +477,16 @@ def main(argv=None) -> int:
         return int(args.fn(args) or 0)
     except AsterismError as e:
         sys.stderr.write("asterism: %s\n" % e)
+        return 1
+    except BrokenPipeError:
+        raise                                     # the reader went away (`asterism ... | head`): not a problem
+    except Exception as e:                        # a problem in Asterism itself: keep the traceback, record it
+        import traceback
+        traceback.print_exc()
+        rid = getattr(e, "_asterism_recorded", None) or issue.record(
+            None, "hook:%s" % args.event if args.cmd == "hook" else "cli:%s" % args.cmd, "unhandled-exception", exc=e)
+        if isinstance(rid, str):
+            sys.stderr.write("asterism: this is a problem in Asterism itself, recorded as %s. `asterism issue "
+                             "draft %s` builds a report from allowlisted fields only; sending it is the user's "
+                             "decision.\n" % (rid, rid))
         return 1

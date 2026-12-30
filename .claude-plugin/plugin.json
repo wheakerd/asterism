@@ -1,6 +1,6 @@
 {
   "name": "asterism",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Position-based multi-session AI workflow: position table, mailboxes, courier, registry and automatic session retirement.",
   "author": {
     "name": "wheakerd",
@@ -8,5 +8,10 @@
   },
   "repository": "https://github.com/wheakerd/asterism",
   "license": "Apache-2.0",
-  "icon": "./assets/asterism-icon.png"
+  "icon": "./assets/asterism-icon.png",
+  "network": {
+    "hosts": [
+      "api.github.com"
+    ]
+  }
 }

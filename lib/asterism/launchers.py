@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 
-from . import core, registry, table as table_mod
+from . import core, issue, registry, table as table_mod
 
 NAMES = ("claude-bg", "orca-tab", "tmux")
 
@@ -90,13 +90,22 @@ def _find_handle(obj):
 
 
 def start(root, pos, sid: str, prompt: str, launcher: str, resume=False):
-    """Spawn or resume a session. Returns (ok, handle, detail)."""
+    """Spawn or resume a session. Returns (ok, handle, detail). A failure is recorded as a problem in
+    Asterism itself (component and exit code only), so that the user can report it."""
+    ok, handle, detail, rc = _start(root, pos, sid, prompt, launcher, resume)
+    if not ok and rc is not None:
+        issue.record(root, "launcher:%s" % launcher, "resume-failed" if resume else "spawn-failed", exit_code=rc)
+    return ok, handle, detail
+
+
+def _start(root, pos, sid: str, prompt: str, launcher: str, resume: bool):
+    """Returns (ok, handle, detail, exit code of the external command or None when none was run)."""
     base = claude_argv(root, pos, sid, prompt, resume=resume)
     if launcher == "claude-bg":
         argv = [base[0], "--bg"] + base[1:]
         rc, out, err = core.run_cmd(argv, cwd=root, timeout=120)
         m = re.search(r"backgrounded\s*\S?\s*([0-9a-f]{6,})", out)
-        return rc == 0, (m.group(1) if m else None), (out + err).strip()
+        return rc == 0, (m.group(1) if m else None), (out + err).strip(), rc
     if launcher == "orca-tab":
         argv = [core.tool("orca"), "terminal", "create", "--worktree", "path:%s" % root,
                 "--title", session_name(pos.name, sid), "--command", shlex.join(base), "--json"]
@@ -106,7 +115,7 @@ def start(root, pos, sid: str, prompt: str, launcher: str, resume=False):
             handle = _find_handle(json.loads(out))
         except ValueError:
             pass
-        return rc == 0 and bool(handle), handle, (out + err).strip()
+        return rc == 0 and bool(handle), handle, (out + err).strip(), rc
     if launcher == "tmux":
         cmd = shlex.join(base)
         if os.environ.get("TMUX"):
@@ -116,8 +125,8 @@ def start(root, pos, sid: str, prompt: str, launcher: str, resume=False):
             argv = [core.tool("tmux"), "new-session", "-d", "-P", "-F", "#{session_name}",
                     "-s", "asterism-" + sid[:8], "-c", str(root), cmd]
         rc, out, err = core.run_cmd(argv, cwd=root, timeout=60)
-        return rc == 0, (out.strip() or None), (out + err).strip()
-    return False, None, "This launcher cannot be started by a script: %s" % launcher
+        return rc == 0, (out.strip() or None), (out + err).strip(), rc
+    return False, None, "This launcher cannot be started by a script: %s" % launcher, None
 
 
 def agents(all_sessions=False) -> dict:
@@ -165,6 +174,8 @@ def wake(root, pos, session: dict, text: str):
     if launcher == "orca-tab" or (launcher == "current" and handle.startswith("term_")):
         rc, _, _ = core.run_cmd([core.tool("orca"), "orchestration", "send", "--to", handle,
                                  "--subject", "Asterism mail", "--body", text], timeout=60)
+        if rc != 0:
+            issue.record(root, "launcher:%s" % launcher, "wake-failed", exit_code=rc)
         return rc == 0, None
     if launcher in ("claude-bg", "tmux"):
         close(root, session)

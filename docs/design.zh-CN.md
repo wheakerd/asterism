@@ -4,7 +4,7 @@
 
 本文说明 Asterism 为什么这样实现：采用了哪些现成机制、放弃了哪些、几处推断顺序是怎么定的，以及哪些行为还没有在真实会话里验证过。代码注释和 README 里提到“见设计说明”的地方都指向这里。
 
-写作时的环境：Fedora 45（Linux x86_64）、Claude Code 2.1.352、Orca 1.4.326。
+写作时的环境：Fedora 45（Linux x86_64）、Claude Code 2.1.352、Orca 1.4.326、GitHub CLI 2.104.0。
 
 结论的来源分三类，文中用标记注明：
 
@@ -264,6 +264,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 - 值得提供：受限模式的会话没有 Bash 工具，只能靠 MCP 用邮箱；工具带参数结构，比拼命令行不容易出错；其他支持 MCP 的智能体可以复用同一套工具。
 - 不默认启用：每个会话要多一个常驻子进程；MCP 子进程拿到的 `CLAUDE_CODE_SESSION_ID` 是启动时的值，`/clear` 之后不更新【文档】，而 Bash 里每次调用拿到的都是最新值。所以命令行是主接口，MCP 是它的薄包装。
 - 实现：标准库手写的 JSON-RPC over stdio，只实现 `initialize`、`tools/list`、`tools/call`、`ping`。
+- 其中两个工具属于快速 Issue：`issue_list` 和 `issue_draft`。没有任何工具会发送报告（见 11.2）。
 - 拉起岗位会话时，脚本现生成一份用绝对路径的 `.asterism/run/mcp-config.json` 再用 `--mcp-config` 传入。`${CLAUDE_PLUGIN_ROOT}` 在独立的 `--mcp-config` 文件里是否展开【未核实】，所以不依赖它；`mcp/asterism.mcp.json` 只是带占位路径的示例。
 
 ## 8. 技术选型
@@ -277,7 +278,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | 并发控制 | 邮箱靠原子改名；登记册靠 `fcntl.flock` 加原子替换 | JSON 文件能让人和智能体直接打开看，更符合登记册的用途 |
 | 监视器 | 轮询循环；托管方式只给 systemd 用户单元模板，不自动安装 | 监视器不是必需的：发信时会就地路由一次，各会话的 hook 也会顺手扫一遍，监视器只是让会话崩溃后的重投更及时 |
 | 安装方式 | `claude --plugin-dir <路径>` 按会话加载 | 不需要安装任何东西。`--plugin-dir` 在 `/bg` 时会带过去【文档】，脚本拉起岗位会话时也传这个参数 |
-| 测试 | 标准库 `unittest`，`claude`、`orca`、`tmux` 用假的可执行文件代替 | 不拉起任何真实会话 |
+| 测试 | 标准库 `unittest`，`claude`、`orca`、`tmux`、`gh` 用假的可执行文件代替 | 不拉起任何真实会话，也不提交任何 Issue |
 
 ## 9. 未核实清单
 
@@ -293,8 +294,13 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 8. 压缩后由 `SessionStart`（`compact` 来源）补回的内容对防止任务偏移的实际效果。
 9. exec 形式的 hook 在真实会话里被 Claude Code 调用的表现。校验器接受这种写法，测试也模拟过调用，但没有在真实会话里触发过。
 10. `/bg` 之后会话 ID 是否变化。实现按“可能变”处理：新会话登记为 `assistant` 岗位的又一个会话。
-11. Python 3.9 到 3.12 以及 3.14 上的运行情况。全部测试在 3.13.18 和 3.15.3 上各跑过一遍并通过；其余版本只用 `ast.parse(feature_version=(3, 9))` 做过语法解析。
+11. Python 3.9 到 3.11 以及 3.14 上的运行情况。全部测试在 3.12.15、3.13.18 和 3.15.3 上各跑过一遍并通过；其余版本只用 `ast.parse(feature_version=(3, 9))` 做过语法解析。
 12. Orca worker 嵌套层数的具体上限（只影响 1.2 的论证，不影响实现）。
+13. 真实的 `gh issue create --repo ... --title ... --body-file -` 的表现：给了标题和正文时是否什么都不问，没有登录时是否以 4 退出，以及它打印的 URL 的形式。这条命令从没运行过，测试用的是替身（见第 11 节）。
+14. GitHub 怎么渲染 `.github/ISSUE_TEMPLATE/problem-report.yml`，以及 `/issues/new/choose` 显示什么。这个文件能按 YAML 解析【实测】；它没有被推送过，页面也没有打开过。
+15. 起草时会运行的 `claude --version`，在有网络时是否发起网络请求。在只有回环接口的网络命名空间里它能打印版本并以 0 退出【实测】；开发机没有装 `strace`，所以平常的情况没有跟踪过。
+16. 11.2 里的那些智能体标志是否出现在每一种会话的环境里（后台会话、其他版本的 Claude Code），以及进程名是否一直是 `claude`。只在 Orca 里 2.1.352 的一个交互会话中实测过。
+17. 关于已记录问题的那一行提示在真实会话里是否到得了用户面前：命令或 hook 失败时的标准错误，以及 `assistant` 的岗位说明。
 
 ## 10. 没有实现的部分
 
@@ -303,4 +309,154 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 - systemd 单元的安装和启用：只给模板 `systemd/asterism-monitor@.service`。
 - Codex 等其他智能体作为岗位会话的运行时：需求没有要求。
 - 发布到 claude.ai：`bin/` 目录在那里不被接受，也没有准备图标。目前不打算发布到那里。
-- `plugin.json` 没有声明 `network.hosts`。插件自己不访问任何网络主机；`claude plugin validate` 会提示这一项没有声明，不影响校验结果。
+- 报告里的自由文本字段：决定不做，见 11.3。
+- 提交前先查有没有相同报告编号的 Issue：那等于在用户确认之前就向 GitHub 发了请求。
+- 给提交的 Issue 加标签：仓库里没有这个标签，或者提交者没有设标签的权限时，`gh issue create --label` 是否可用【未核实】。改为让标题以 `[report]` 开头。
+- 记录“关闭失败”和“解析不了的信件文件”：见 11.4。后者照旧被悄悄跳过，没有可以挂记录的出错路径。
+
+## 11. 快速 Issue：报告 Asterism 自身的问题
+
+需求于 2026-12-30 补充，原话是：“考虑补充快速 Issue 功能，如果出现问题，不包含隐秘信息对当前仓库进行快速Issue提交功能，是否提交和发送取决于用户”。“当前仓库”指 Asterism 自己的仓库，所以这个功能报告的是 Asterism 自身的问题（hook 报错、投递员或邮箱出错、会话拉不起来），不是使用 Asterism 的那个项目里的问题。实现在 `lib/asterism/issue.py`。
+
+本节的【文档】还包括开发机上 GitHub CLI 2.104.0 的 `gh issue create --help`、`gh help environment`、`gh help exit-codes` 的输出（2026-12-30 查阅）。开发期间没有提交过任何 Issue，没有运行过真实的 `gh issue create`，也没有打开过浏览器。
+
+### 11.1 现成手段
+
+| 手段 | 是否采用 | 理由 |
+| --- | --- | --- |
+| `gh issue create --repo <主机/所有者/仓库> --title <标题> --body-file -` | 采用，用于发送 | 用的是用户自己的 `gh` 登录，Asterism 不保存任何凭据。`--body-file -` 从标准输入读正文【文档】，所以给用户看的文本就是发出去的文本，中间不经过文件。帮助里对 `--title` 和 `--body` 的说明是“Will prompt for one otherwise”【文档】；这里两个都给，另外设置 `GH_PROMPT_DISABLED` 关掉交互提示【文档】。`GH_NO_UPDATE_NOTIFIER` 关掉 gh 自己的版本检查【文档】。退出码 4 表示需要登录【文档】 |
+| `gh issue create --web` | 不采用 | 帮助里写的是“Open the browser to create an issue”【文档】。页面是靠地址预填的，所以一打开，标题和正文就已经到了 GitHub，这时用户还没有点提交。它还需要桌面浏览器 |
+| 预填的新建 Issue 地址 `/issues/new?title=...&body=...` | 不采用 | 同上：打开就是发送。文本还会留在浏览器历史里。地址长度有上限，具体数字没有查【未核实】 |
+| GitHub issue 表单 `.github/ISSUE_TEMPLATE/*.yml` | 采用，只用于手动提交 | 表单规定的是人在浏览器里填什么；带标题和正文的 `gh issue create` 不经过它。`problem-report.yml` 给没有 `gh` 的用户用：提醒不要贴隐秘内容，接收粘贴的报告，带一个必选的确认框。GitHub 实际怎么渲染【未核实】 |
+| 用 `gh api` 调 issues 接口 | 不采用 | 同一个请求，参数检查更少，没有好处 |
+| ABRT（Fedora 的崩溃报告工具） | 不采用 | 开发机上装了 `abrt-cli` 和它的 Python 钩子（`python3-abrt-addon`）【实测】。它收集的是整个系统的崩溃，有自己的 `report` 命令【文档】；报到哪里没有查【未核实】，总之不是我们的 GitHub 仓库。也不是每个 RPM 系统都装了它 |
+| 密钥扫描工具（gitleaks、trufflehog、detect-secrets） | 不采用 | 开发机上一个都没装【实测】，Python 标准库里也没有，而 Asterism 不安装任何东西。脱敏用的模式参照了这类工具要找的令牌格式 |
+| 标准库：traceback 对象、`platform`、`pwd`、`socket.gethostname`、`ast` | 采用 | 栈帧从 traceback 对象里读（文件、行号、函数）。`platform` 给出 Python 版本、内核版本和机器类型。`pwd` 和 `socket.gethostname` 给出脱敏要找的名字。`ast` 用来确认函数名是真的。`platform.node()` 和 `uname -n` 就是主机名，`uname -v` 里可能带着编译内核的那台主机，这几样都不进报告。`socket.getfqdn()` 会查 DNS，从不调用 |
+| Claude Code 的权限规则（给 `Bash(asterism issue send*)` 加 `ask` 或 `deny`） | 不采用 | 见 11.2 |
+
+### 11.2 由用户决定：起草在本地，发送要用户本人在终端里
+
+难点在两件事：
+
+- `.asterism/claude-settings.json` 放行了 `Bash(asterism *)`，智能体调用任何 `asterism` 子命令都不会弹确认。如果有一个子命令能发送，它就会在没人同意的情况下发出去。
+- 打开预填的新建 Issue 页面，标题和正文就随地址发出去了。打开就是发送，所以这一步也必须是用户自己的动作。
+
+由 Claude Code 启动的命令是什么样，开发机上 Claude Code 2.1.352 的情况【实测，在 Orca 里一个交互会话的 Bash 工具中】：
+
+- 标准输入、标准输出、标准错误都不是终端；
+- 没有控制终端：打开 `/dev/tty` 失败，错误是 `ENXIO`；
+- 环境里有 `CLAUDECODE`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_PID`；
+- 祖先进程里有一个名叫 `claude` 的进程。
+
+启动这个会话的那个 Orca 终端自己的 shell 里，这四个变量一个都没有【实测，读它的 `/proc/<pid>/environ`，只看变量名】。它们是 Claude Code 给自己启动的东西设的，所以在终端里敲命令的人不会因为它们被拒绝。
+
+考虑过的做法：
+
+| 做法 | 结论 |
+| --- | --- |
+| 发送命令允许智能体调用，用 Claude Code 的权限确认（`ask` 规则）当作用户的同意 | 否决。确认框显示的是命令行，不是报告的文本。规则要写在 `.asterism/claude-settings.json` 里，这个文件只有岗位会话加载，`assistant` 不加载，而且 `asterism init` 不会改写早先初始化过的项目里的这个文件。在自动答复确认的权限模式下，做决定的也不是用户 |
+| 打印一条 `gh issue create` 命令让用户粘贴 | 不作为主要途径。正文在“看过”和“发送”之间要放在文件里，什么都可能改动它，命令也很长。没有 `gh` 时的手动提交其实就是这条路 |
+| `gh issue create --web` 或预填地址 | 否决：打开就是发送 |
+| 起草在本地，智能体可以调用；发送是一条只为坐在交互终端前的人运行的命令，用户看完文本后输入一次性确认码 | 采用 |
+
+`asterism issue send [编号]` 的步骤：
+
+1. 环境里有 `CLAUDECODE`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_PID`、`CLAUDE_JOB_DIR`、`CLAUDE_PLUGIN_ROOT`、`CLAUDE_PROJECT_DIR`、`ASTERISM_SESSION` 中任何一个，就拒绝。前四个是实测到的。`CLAUDE_JOB_DIR` 是后台会话的标志（见 5.1），`ASTERISM_SESSION` 是 Asterism 拉起每个岗位会话时设的（见 4.2）。`CLAUDE_PLUGIN_ROOT` 和 `CLAUDE_PROJECT_DIR` 预计出现在 hook 命令里，没有实测【未核实】。
+2. 标准输入和标准输出不都是终端，就拒绝。
+3. 祖先进程里有 `claude` 进程（从 `/proc` 读），就拒绝。在 Bash 工具里起一个伪终端、再把环境里的标志去掉，会被拦在这一步【实测，对着 `gh` 的替身】。
+4. 打印完整的标题和正文，以及它们要去的仓库。
+5. 要求输入一个四位数的确认码，每次运行都不同。输入别的内容，包括空行，都是取消。
+6. 到这里才运行 `gh issue create`，通过管道交给它的就是刚才打印的那个字符串。
+
+没有任何参数、环境变量或配置项可以跳过其中一步。`ASTERISM_GH_BIN` 只是指定 `gh` 可执行文件，测试用它换成替身。MCP server 没有能发送的工具，hook 也不发送。
+
+没有安装 `gh` 时，命令打印文本和不带任何参数的地址 `https://<主机>/<所有者>/<仓库>/issues/new/choose`，这个地址不携带任何内容，由用户把报告粘贴过去。`gh` 没有登录时（退出码 4）什么都不提交，并提示用户自己运行 `gh auth login`。
+
+这能保证什么，不能保证什么。任何 `asterism` 命令、hook、MCP 工具都不会在用户不在场的情况下让报告数据离开本机。它挡不住以用户身份运行的进程伪造终端：tmux、`expect`，或者新开一个 Orca 终端再往里敲键，都能通过这些检查。这些办法每一个都要用到 `asterism` 以外的命令（`Bash(asterism *)` 规则不放行），还要往终端里敲键（Asterism 从不这样做，见 5.3）；skill 文档里也明文禁止。被允许随意运行 `gh` 的智能体不通过 Asterism 也能提交 Issue，那归 Claude Code 的权限管，不归这个工具管。
+
+已知一种误拒：一个 tmux 服务最初是在 Claude Code 会话里启动的，那么它里面的 shell 会继承这个服务的环境，包括那些标志。换一个终端运行即可。
+
+### 11.3 不含隐秘信息：先白名单，后脱敏
+
+**第一层是白名单。** 报告只由下面这些字段拼成，没有别的：
+
+| 字段 | 来源 | 允许的取值 |
+| --- | --- | --- |
+| 组件 | 记录它的出错路径，或 `--component` | 固定列表之一：`hook:<事件>`、`launcher:<名称>`、`cli:<子命令>`、`courier`、`monitor`、`mailbox`、`registry`、`hr`、`assistant`、`lifecycle`、`table`、`mcp`、`other` |
+| 类别 | 出错路径，或 `--symptom` | 固定列表之一，例如 `unhandled-exception`、`spawn-failed`、`mail-not-delivered` |
+| 错误类型 | 异常的类 | 内置异常、`asterism.core.AsterismError`，或十来个点名的标准库异常 |
+| errno | `OSError.errno` | `errno.errorcode` 里的名字，例如 `ENOENT` |
+| 退出码 | 失败的外部命令 | -255 到 255 的整数 |
+| 调用栈 | traceback 对象 | 每一帧：Asterism 包内或 Python 标准库内的文件（相对路径）、行号、该文件里确实定义了的函数。其他帧只计数 |
+| 出现次数 | 记录上的计数器 | 整数 |
+| Asterism、Python、Claude Code 的版本 | `core.VERSION`、`platform`、`claude --version` | 数字和点；Python 版本可以以 `a1`、`rc2` 或 `+` 结尾 |
+| 操作系统 | `/etc/os-release` 的 `ID` 和 `VERSION_ID` | 固定列表里的发行版，否则是 `other`；版本只能是数字和点 |
+| 内核和机器类型 | `platform.release()`、`platform.machine()` | 内核版本开头的数字部分，例如 `7.3.10-300`；固定列表里的架构 |
+| 是否在 Orca 里、是否在 tmux 里、默认启动器、MCP 开关 | 环境和 `config.json` | 是或否；列表里的启动器名；开或关 |
+
+永远不进报告的：异常的消息、信件（正文、主题、编号）、任务内容、对话转录、会话 ID、岗位名（增设的岗位可能用项目的名字命名）、路径、项目名、环境变量的值、主机名、用户名、邮箱地址、时间戳、外部命令的输出。
+
+记录的时候就只留这些字段，所以 `.asterism/issues/` 里也没有自由文本。但磁盘上的记录仍然不被信任，因为任何会话都能往那里写文件。渲染报告时每个值都重新检查一遍：
+
+- 不在列表里的组件或类别变成 `other`；
+- 异常类型必须能在 `builtins` 里找到，或者在固定集合里；
+- 栈帧的文件必须存在于已安装的包或标准库里，函数必须是这个文件里定义的（用 `ast` 解析该文件来确认）；
+- 版本必须符合格式；不合格的一律换成 `unknown` 之类的固定词。
+
+测试里把一条已存的记录的每个字段都改写成隐秘内容，再确认它们没有一个出现在文本里。
+
+没有自由文本字段。没被记录下来的问题用 `asterism issue draft --component <列表中的一项> --symptom <列表中的一项>` 描述。用自己的话写的说明，应该在 Issue 提交之后由用户自己写到 Issue 里。
+
+**第二层是脱敏**，对拼好的标题和正文整体做一遍，顺序如下：
+
+1. 私钥块：从 `-----BEGIN ... PRIVATE KEY-----` 到对应的结束行；没有结束行就到文本末尾；
+2. 任何带 URL 协议头的内容（`协议://...`），连同其中的凭据；
+3. 已知格式的令牌：GitHub（`ghp_`、`gho_`、`ghu_`、`ghs_`、`ghr_`、`github_pat_`）、Anthropic（`sk-ant-`）、其他 `sk-` 密钥、GitLab、Slack、AWS 访问密钥 ID、Google API 密钥、npm、Hugging Face、Stripe、JSON Web Token，以及 `Bearer`、`Basic` 后面的值；
+4. `名字=值` 或 `名字: 值` 里的值，只要名字里含有 `token`、`secret`、`password`、`api_key`、`access_key`、`private_key` 或 `credential`；
+5. 邮箱地址；
+6. 本项目的根路径及其下的一切，然后是家目录及其下的一切；
+7. 按整词、不分大小写：项目目录名、登录名、密码数据库里的真实姓名、主机名及其短名。短于三个字符的名字跳过，几个不指向任何人的名字（`localhost`、`fedora`、`root` 之类）和工具自己的名字也跳过；
+8. 其余的绝对路径、IPv4 地址、UUID、32 位以上的十六进制串，以及任何连续 40 个以上由字母、数字和 `+/_=-` 组成的串。
+
+每处命中都换成 `[redacted:<种类>]`。之后，凡不是可打印 ASCII 或换行的字符都换成 `?`，这样终端上显示的就是实际发出的内容；`@` 换成 `(at)`，这样报告不可能通知到任何 GitHub 账号。脱敏只在本地读取本机的名字（`pwd`、`socket.gethostname`、`/etc/hostname`），不访问网络。正常的报告里它什么都找不到；一旦真的替换了东西，`draft` 会说明，因为那意味着第一层漏了东西。
+
+它的局限正是它排在第二层而不是第一层的原因：它认识本机的名字，不认识别的机器的名字。前面没有协议头的内部主机名认不出来。
+
+**用户看到的是最终文本。** `draft` 和 `show` 会打印它。`send` 从校验过的记录重新渲染一遍，打印出来，再把同一个字符串通过管道交给 `gh`。
+
+### 11.4 问题在哪里被记录
+
+| 出错路径 | 记录为 |
+| --- | --- |
+| `asterism <命令>` 下任何地方抛出的、不是 `AsterismError` 的异常 | `cli:<命令>`，`unhandled-exception`。调用栈照旧打印，后面多一行给出报告编号 |
+| hook 处理器：意外的异常，或者被 hook 吞掉的 `AsterismError` | `hook:<事件>`，`unhandled-exception` 或 `error` |
+| `launchers.start`：外部命令失败，或者 Orca 没有返回句柄 | `launcher:<名称>`，`spawn-failed` 或 `resume-failed`，带退出码 |
+| `launchers.wake`：`orca orchestration send` 失败 | `launcher:<名称>`，`wake-failed`，带退出码 |
+| `hr.sync`：会话过了 120 秒还是 `starting`，而且没有进程 | `launcher:<名称>`，`session-never-started` |
+| `courier.sweep_acks`：一封信投递满 `max_attempts` 次后被放弃 | `courier`，`delivery-gave-up` |
+| 监视器循环捕获到 `AsterismError` | `monitor`，`error` |
+
+不记录的：有人敲的命令抛出的 `AsterismError`（信件编号写错是调用者的错，不是 Asterism 的问题）；关闭失败（关闭一个已经退出的会话本来就会失败；没有观察过真实会话【未核实】）；管道断开。
+
+状态存在 `.asterism/issues/reports.json`，写入时加文件锁：
+
+- 每个不同的问题一条记录。编号是对 Asterism 版本、组件、类别、各异常类型及其栈帧、退出码做 SHA-256 后取前十位十六进制。同一个问题再次出现只加计数。
+- 最多 20 条。存满时先丢已提交的，再丢最早的、没人起草过的问题，草稿最后才丢。一条记录最多保留 3 个串联的异常，每个 25 帧。
+- 一条记录先是 `recorded`（已记录），然后是 `drafted`（已起草：补上环境信息，用户可以审阅），最后是 `sent`（已提交，带 Issue 的 URL）。提交之后再次出现的问题只计数，不再提示。
+- 目录里自带一个内容为 `*` 的 `.gitignore`，所以在这个功能出现之前就初始化过的项目里它也会被忽略。新项目的 `.asterism/.gitignore` 里也加了 `issues/`。
+- 记录这个动作从不抛异常。出错路径不能因为它再出一次错。
+
+为了让记录下来的问题被看到：命令崩溃时会在标准错误里说明；有没人看过的问题时，`assistant` 在 `SessionStart` 收到的岗位说明里会多一行。真实会话里这两处是否显示【未核实】。
+
+### 11.5 目标仓库
+
+目标每次都从插件自己的 `.claude-plugin/plugin.json` 的 `repository` 字段读取（`https://<主机>/<所有者>/<仓库>`）。传给 `gh` 时写成 `--repo <主机>/<所有者>/<仓库>`，带上主机，这样 `GH_HOST` 改不了它；交给 `gh` 的环境里还去掉了 `GH_REPO`。改了清单的复刻仓库会报告给它自己。清单里没有可用的 `repository` 时，起草和发送都会报错退出。
+
+`plugin.json` 现在声明了 `network.hosts: ["api.github.com"]`。这是 `gh` 访问 github.com 上的仓库时预计要连的主机；开发期间没有发出过请求，所以没有观察到【未核实】。`claude plugin validate` 接受这个字段，并把该主机列为已声明【实测】。除了用户确认之后的 `gh issue create`，没有别的东西会访问它。
+
+### 11.6 入口
+
+- 命令行：`asterism issue list|draft|show|send|discard`。
+- skill：`skills/asterism-issue/SKILL.md` 告诉智能体先起草，再把发送命令交给用户，以及哪些事绝不能做。
+- MCP：`issue_list` 和 `issue_draft`。它们不需要岗位身份。没有能发送的工具。
+- 测试：`gh` 用替身 `tests/stubs/gh`，通过 `ASTERISM_GH_BIN` 指过去。用户的终端由标准库 `pty` 的伪终端代替。

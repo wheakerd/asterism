@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 TABLE_NAME = "POSITIONS.md"
 STATE_DIR = ".asterism"
 ASSISTANT = "assistant"
@@ -135,7 +135,8 @@ def locked(path):
 
 def tool(name: str) -> str:
     """Path of an external command. Tests point these at stubs through environment variables."""
-    env = {"claude": "ASTERISM_CLAUDE_BIN", "orca": "ASTERISM_ORCA_BIN", "tmux": "ASTERISM_TMUX_BIN"}[name]
+    env = {"claude": "ASTERISM_CLAUDE_BIN", "orca": "ASTERISM_ORCA_BIN", "tmux": "ASTERISM_TMUX_BIN",
+           "gh": "ASTERISM_GH_BIN"}[name]
     if os.environ.get(env):
         return os.environ[env]
     if name == "orca" and os.environ.get("ORCA_CLI_COMMAND"):
@@ -143,10 +144,11 @@ def tool(name: str) -> str:
     return name
 
 
-def run_cmd(argv, cwd=None, timeout=60, env=None):
-    """Run an external command and return (exit code, stdout, stderr). A missing command gives 127."""
+def run_cmd(argv, cwd=None, timeout=60, env=None, input=None):
+    """Run an external command and return (exit code, stdout, stderr). A missing command gives 127.
+    input, when given, is the text written to the command's standard input."""
     try:
-        p = subprocess.run([str(a) for a in argv], cwd=str(cwd) if cwd else None, env=env,
+        p = subprocess.run([str(a) for a in argv], cwd=str(cwd) if cwd else None, env=env, input=input,
                            capture_output=True, text=True, timeout=timeout)
         return p.returncode, p.stdout, p.stderr
     except FileNotFoundError as e:

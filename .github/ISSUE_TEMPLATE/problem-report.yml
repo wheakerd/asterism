@@ -1,0 +1,31 @@
+name: Problem report
+description: "Report a problem in Asterism itself. The command `asterism issue draft` writes the report for you."
+title: "[report] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues here may be readable by anyone. Do not paste mail, task text, transcripts, project paths or names, host or user names, email addresses, tokens or keys.
+
+        `asterism issue draft` builds a report from a fixed list of fields and leaves all of that out. `asterism issue send`, run in your own terminal, shows you the report and files it once you confirm. Use this form when you file by hand instead.
+  - type: textarea
+    id: report
+    attributes:
+      label: Report
+      description: "Paste the body that `asterism issue draft` or `asterism issue show` printed: the lines between `===== body =====` and `===== end =====`."
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: "Optional, in your own words: what you expected, and what Asterism did instead."
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before you submit
+      options:
+        - label: I have read everything above, and it holds no confidential information.
+          required: true

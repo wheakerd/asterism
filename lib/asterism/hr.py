@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 
-from . import core, launchers, mailbox, registry, table as table_mod
+from . import core, issue, launchers, mailbox, registry, table as table_mod
 from .core import AsterismError
 
 
@@ -48,6 +48,8 @@ def sync(root) -> list:
             age = core.now_ts() - _ts(s.get("updated"))
             if s.get("state") == "starting" and age < 120:
                 continue                        # just spawned, give it a moment
+            if s.get("state") == "starting":    # the launcher reported success, yet no session ever started
+                issue.record(root, "launcher:%s" % s.get("launcher"), "session-never-started")
             registry.set_fields(root, sid, state="closed", activity="idle", closed_reason="process gone")
             registry.journal(root, "sync", session=sid, result="process gone, marked closed")
             changes.append({"session": sid, "change": "closed"})

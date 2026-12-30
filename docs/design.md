@@ -4,7 +4,7 @@
 
 This document explains why Asterism is built the way it is: which existing mechanisms it uses, which it leaves out, how a few inference orders were decided, and which behaviors have not been verified in real sessions yet. Code comments and the README that say "see the design notes" point here.
 
-Environment at the time of writing: Fedora 45 (Linux x86_64), Claude Code 2.1.352, Orca 1.4.326.
+Environment at the time of writing: Fedora 45 (Linux x86_64), Claude Code 2.1.352, Orca 1.4.326, GitHub CLI 2.104.0.
 
 Every conclusion has one of three sources, marked in the text:
 
@@ -264,6 +264,7 @@ Precedence from high to low: managed settings, `--settings`, `.claude/settings.l
 - Why it is worth having: a session in restricted mode has no Bash tool and can only reach the mailboxes through MCP; tools with a parameter schema are harder to get wrong than a hand-built command line; other agents that speak MCP can use the same tools.
 - Why it is off by default: every session would get one more long-lived child process, and the `CLAUDE_CODE_SESSION_ID` an MCP subprocess sees is the value from startup, which does not change after `/clear` [docs], whereas every call in Bash gets the current value. So the command line is the main interface and MCP is a thin wrapper over it.
 - Implementation: hand-written JSON-RPC over stdio with the standard library, covering only `initialize`, `tools/list`, `tools/call` and `ping`.
+- Two of its tools belong to Quick Issue, `issue_list` and `issue_draft`. No tool sends a report (section 11.2).
 - When a position session is spawned, the script generates `.asterism/run/mcp-config.json` with absolute paths and passes it with `--mcp-config`. Whether `${CLAUDE_PLUGIN_ROOT}` is expanded in a standalone `--mcp-config` file is [unverified], so nothing depends on it; `mcp/asterism.mcp.json` is only an example with placeholder paths.
 
 ## 8. Technology choices
@@ -277,7 +278,7 @@ Precedence from high to low: managed settings, `--settings`, `.claude/settings.l
 | Concurrency | atomic renames for mailboxes; `fcntl.flock` plus atomic replace for the registry | JSON files can be opened and read directly by people and agents, which suits a registry |
 | Monitor | a polling loop; for hosting, only a systemd user unit template that is never installed automatically | The monitor is not required: sending mail routes on the spot and every session's hooks sweep as well. The monitor only makes redelivery after a crashed session faster |
 | Install | loaded per session with `claude --plugin-dir <path>` | Nothing needs installing. `--plugin-dir` is carried along by `/bg` [docs], and the scripts pass it when they spawn position sessions |
-| Tests | the standard library's `unittest`, with fake executables for `claude`, `orca` and `tmux` | No real session is started |
+| Tests | the standard library's `unittest`, with fake executables for `claude`, `orca`, `tmux` and `gh` | No real session is started and no issue is filed |
 
 ## 9. What is unverified
 
@@ -293,8 +294,13 @@ All of these need a real session. None was started during development; only stub
 8. How well the content re-injected by `SessionStart` (source `compact`) prevents task drift after a compaction.
 9. How exec-form hooks behave when Claude Code calls them in a real session. The validator accepts the form and the tests simulate the calls, but they were never triggered in a real session.
 10. Whether the session ID changes after `/bg`. The implementation assumes it may: the new session is registered as one more session of the assistant position.
-11. How it runs on Python 3.9 to 3.12 and on 3.14. The whole test suite ran and passed on 3.13.18 and on 3.15.3; for the other versions only a grammar check with `ast.parse(feature_version=(3, 9))` was done.
+11. How it runs on Python 3.9 to 3.11 and on 3.14. The whole test suite ran and passed on 3.12.15, 3.13.18 and 3.15.3; for the other versions only a grammar check with `ast.parse(feature_version=(3, 9))` was done.
 12. The exact cap on Orca worker nesting. It only affects the argument in 1.2, not the implementation.
+13. What a real `gh issue create --repo ... --title ... --body-file -` does: that it asks nothing when a title and a body are given, that it exits with 4 without a login, and the form of the URL it prints. It was never run; the tests use a stub (section 11).
+14. How GitHub renders `.github/ISSUE_TEMPLATE/problem-report.yml`, and what `/issues/new/choose` shows. The file parses as YAML [measured]; it was never pushed or opened.
+15. Whether `claude --version`, which drafting runs, makes a network request when a network is available. In a network namespace with nothing but a loopback interface it prints the version and exits with 0 [measured]; `strace` is not installed, so the ordinary case was not traced.
+16. Whether the agent markers of 11.2 are in the environment of every kind of session (background sessions, other Claude Code versions), and whether the process keeps the name `claude`. They were measured in one interactive session of 2.1.352 inside Orca.
+17. Whether the line about recorded problems reaches the user in a real session: the standard error of a failed command or hook, and the assistant's position brief.
 
 ## 10. What is not implemented
 
@@ -303,4 +309,154 @@ All of these need a real session. None was started during development; only stub
 - Installing and enabling the systemd unit: only the template `systemd/asterism-monitor@.service` is provided.
 - Other agents, such as Codex, as the runtime of position sessions: the requirements do not ask for it.
 - Publishing on claude.ai: the `bin/` directory is not accepted there, and no icon has been prepared. There is no plan to publish there.
-- `plugin.json` does not declare `network.hosts`. The plugin itself reaches no network host. `claude plugin validate` notes that the field is not declared, which does not change the validation result.
+- A free-text field in a report: decided against, see 11.3.
+- Looking for an existing issue with the same report id before filing: it would be a request to GitHub before the user has confirmed.
+- Labels on the filed issue: whether `gh issue create --label` works for a label the repository lacks, or for a reporter without the right to set labels, is [unverified]. The title starts with `[report]` instead.
+- Recording a failed close, and a mail file that cannot be parsed: see 11.4. The second is skipped silently, as before; there is no error path to record it from.
+
+## 11. Quick Issue: reporting a problem in Asterism itself
+
+The requirement was added on 2026-12-30: when a problem occurs, quickly file an Issue to the current repository, without any confidential information; whether to file and send it is up to the user. "The current repository" is Asterism's own repository, so this reports problems in Asterism (a hook error, a courier or mailbox failure, a session that fails to spawn), not problems in the project Asterism is used in. The implementation is `lib/asterism/issue.py`.
+
+In this section [docs] also covers the output of `gh issue create --help`, `gh help environment` and `gh help exit-codes` from GitHub CLI 2.104.0 on the development machine, read on 2026-12-30. During development no issue was filed, no real `gh issue create` was run and no browser was opened.
+
+### 11.1 Established means
+
+| Means | Used | Why |
+| --- | --- | --- |
+| `gh issue create --repo <host/owner/name> --title <title> --body-file -` | yes, to send | It files under the user's own `gh` login, so Asterism holds no credential. `--body-file -` reads the body from standard input [docs], so the text the user was shown is the text that is sent, with no file in between. The help says of `--title` and `--body` "Will prompt for one otherwise" [docs]; both are given, and `GH_PROMPT_DISABLED` is set too, which disables interactive prompting [docs]. `GH_NO_UPDATE_NOTIFIER` turns off gh's own version check [docs]. Exit code 4 means that authentication is required [docs] |
+| `gh issue create --web` | no | It "open[s] the browser to create an issue" [docs]. The page is prefilled through its address, so opening it already carries the title and the body to GitHub, before the user has pressed Submit. It also needs a desktop browser |
+| The prefilled new-issue address, `/issues/new?title=...&body=...` | no | The same: opening it is sending. The text would also stay in the browser's history. An address can only be so long; the limit was not looked up [unverified] |
+| GitHub issue forms, `.github/ISSUE_TEMPLATE/*.yml` | yes, for filing by hand only | A form shapes what a person types in the browser; `gh issue create` with a title and a body does not go through it. `problem-report.yml` is for the user who has no `gh`: it warns against confidential content, takes the pasted report, and has a required confirmation box. How GitHub renders it is [unverified] |
+| `gh api` on the issues endpoint | no | The same request with less checking of its arguments. Nothing is gained |
+| ABRT, Fedora's crash reporter | no | `abrt-cli` and its Python hook (`python3-abrt-addon`) are installed on the development machine [measured]. It collects crashes for the whole system and has its own `report` command [docs]; where that sends them was not checked [unverified], and it is not a GitHub repository of ours. It is also not on every RPM-based system |
+| Secret scanners (gitleaks, trufflehog, detect-secrets) | no | None is installed on the development machine [measured], none is in the Python standard library, and Asterism installs nothing. The redaction patterns follow the token shapes such tools look for |
+| The standard library: the traceback object, `platform`, `pwd`, `socket.gethostname`, `ast` | yes | Frames are read from the traceback object (file, line, function). `platform` gives the Python version, the kernel release and the machine type. `pwd` and `socket.gethostname` give the names the redaction pass looks for. `ast` checks that a function name is real. `platform.node()` and `uname -n` are the host name, and `uname -v` can hold the host a kernel was built on, so none of them goes into a report. `socket.getfqdn()` asks DNS and is never called |
+| Claude Code permission rules (an `ask` or `deny` rule for `Bash(asterism issue send*)`) | no | See 11.2 |
+
+### 11.2 The user decides: drafting is local, sending needs the user at a terminal
+
+Two facts make this the hard part:
+
+- `.asterism/claude-settings.json` allows `Bash(asterism *)`, so any `asterism` subcommand runs without a prompt when an agent calls it. A subcommand that sends would send with nobody asked.
+- Opening a prefilled new-issue page sends the title and the body in the address. Opening it is sending, so it has to be the user's own action as well.
+
+What a command started by Claude Code looks like, on the development machine with Claude Code 2.1.352 [measured from the Bash tool of an interactive session inside Orca]:
+
+- standard input, output and error are not terminals;
+- there is no controlling terminal: opening `/dev/tty` fails with `ENXIO`;
+- the environment has `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT` and `CLAUDE_PID`;
+- a process named `claude` is among its ancestors.
+
+The shell of the Orca terminal in which that session was started has none of the four variables [measured, from its `/proc/<pid>/environ`, names only]. Claude Code sets them for what it starts, so a person typing in a terminal is not refused because of them.
+
+The mechanisms that were considered:
+
+| Mechanism | Verdict |
+| --- | --- |
+| A send command that an agent may call, with a Claude Code permission prompt (an `ask` rule) as the user's confirmation | Rejected. The prompt shows a command line, not the text of the report. The rule would live in `.asterism/claude-settings.json`, which position sessions load and the assistant does not, and which `asterism init` never rewrites in a project that was set up earlier. In a mode that answers prompts by itself, the user is not the one who decides |
+| Print a `gh issue create` command for the user to paste | Rejected as the main way. The body would sit in a file between the review and the sending, where anything can change it, and the command is long. It is what filing by hand comes to when `gh` is missing |
+| `gh issue create --web`, or a prefilled address | Rejected: opening is sending |
+| Drafting is local and may be called by an agent; sending is a command that only runs for a person at an interactive terminal, who reads the text and types a one-time code | Chosen |
+
+How `asterism issue send [id]` works:
+
+1. It refuses when the environment has any of `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_PID`, `CLAUDE_JOB_DIR`, `CLAUDE_PLUGIN_ROOT`, `CLAUDE_PROJECT_DIR` or `ASTERISM_SESSION`. The first four were measured. `CLAUDE_JOB_DIR` marks a background session (5.1), and `ASTERISM_SESSION` is set for every position session Asterism spawns (4.2). `CLAUDE_PLUGIN_ROOT` and `CLAUDE_PROJECT_DIR` are expected in hook commands and were not measured [unverified].
+2. It refuses unless standard input and standard output are both terminals.
+3. It refuses when a `claude` process is among its ancestors, read from `/proc`. A pseudo-terminal with the markers removed from its environment, started from the Bash tool, was stopped here [measured, against the `gh` stub].
+4. It prints the complete title and body, and the repository they would go to.
+5. It asks for a four-digit code that is new on every run. Anything else, an empty line included, cancels.
+6. Only then it runs `gh issue create`, and pipes it the same string it printed.
+
+No flag, environment variable or configuration key skips a step. `ASTERISM_GH_BIN` only names the `gh` executable; the tests use it for the stub. The MCP server has no tool that sends, and no hook sends.
+
+When `gh` is not installed, the command prints the text and the plain address `https://<host>/<owner>/<name>/issues/new/choose`, which carries nothing, and the user pastes the report there. When `gh` is not logged in (exit code 4), nothing is filed and the user is told to run `gh auth login` themselves.
+
+What this guarantees, and what it does not. No `asterism` command, hook or MCP tool makes report data leave the machine without the user. It cannot stop a process that runs as the user from faking a terminal: tmux, `expect`, or a new Orca terminal with typed keystrokes would pass the checks. Each of those needs a command other than `asterism`, which the `Bash(asterism *)` rule does not allow, and typing into a terminal, which Asterism never does (5.3); the skill forbids them in so many words. An agent that is allowed to run `gh` freely can also file an issue without Asterism. Claude Code's permissions govern that, not this tool.
+
+One false refusal is known: a shell in a tmux server that was first started from inside a Claude Code session inherits that server's environment, the markers included. Running the command from another terminal works.
+
+### 11.3 No confidential information: an allowlist first, redaction second
+
+**The first layer is an allowlist.** A report is assembled from these fields and from nothing else:
+
+| Field | Source | What it may be |
+| --- | --- | --- |
+| Component | the error path that recorded it, or `--component` | one of a fixed list: `hook:<event>`, `launcher:<name>`, `cli:<subcommand>`, `courier`, `monitor`, `mailbox`, `registry`, `hr`, `assistant`, `lifecycle`, `table`, `mcp`, `other` |
+| Kind | the error path, or `--symptom` | one of a fixed list, such as `unhandled-exception`, `spawn-failed`, `mail-not-delivered` |
+| Error type | the class of the exception | a builtin exception, `asterism.core.AsterismError`, or one of a dozen named standard-library exceptions |
+| Errno | `OSError.errno` | a name from `errno.errorcode`, such as `ENOENT` |
+| Exit code | the external command that failed | an integer from -255 to 255 |
+| Traceback | the traceback object | per frame: a file of Asterism's package or of the Python standard library, relative to it; a line number; a function that this file defines. Any other frame is only counted |
+| Occurrences | the counter of the record | an integer |
+| Asterism, Python and Claude Code versions | `core.VERSION`, `platform`, `claude --version` | digits and dots; a Python version may end in `a1`, `rc2` or `+` |
+| OS | `ID` and `VERSION_ID` in `/etc/os-release` | a distribution from a fixed list, otherwise `other`; a version of digits and dots |
+| Kernel and machine | `platform.release()`, `platform.machine()` | the numeric start of the release, such as `7.3.10-300`; an architecture from a fixed list |
+| Inside Orca, inside tmux, default launcher, MCP switch | the environment and `config.json` | yes or no; a launcher name from the list; on or off |
+
+What never enters: exception messages, mail (bodies, subjects, ids), task text, transcripts, session ids, position names (an added position can be named after the project), paths, the project's name, the values of environment variables, host names, user names, email addresses, timestamps, and the output of external commands.
+
+Capture already keeps only these fields, so `.asterism/issues/` holds no free text either. The record on disk is still not trusted, because any session can write files there. Every value is checked again when a report is rendered:
+
+- a component or a kind that is not on its list becomes `other`;
+- an exception type has to be found in `builtins` or in the fixed set;
+- a frame's file has to exist in the installed package or in the standard library, and its function has to be defined in that file, which is checked by parsing the file with `ast`;
+- a version has to match its shape, and whatever fails becomes a fixed word such as `unknown`.
+
+The tests rewrite a stored record with secrets in every field and check that none of them reaches the text.
+
+There is no free-text field. A problem that was not recorded is described with `asterism issue draft --component <from the list> --symptom <from the list>`. A description in the user's own words belongs in the issue after it is filed, where the user writes it themselves.
+
+**The second layer is a redaction pass** over the finished title and body, in this order:
+
+1. private-key blocks, from `-----BEGIN ... PRIVATE KEY-----` to the matching end line, or to the end of the text when there is none;
+2. anything with a URL scheme (`scheme://...`), credentials included;
+3. tokens in known shapes: GitHub (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), Anthropic (`sk-ant-`), other `sk-` keys, GitLab, Slack, AWS access key ids, Google API keys, npm, Hugging Face, Stripe, JSON Web Tokens, and the value after `Bearer` or `Basic`;
+4. the value in `NAME=value` or `NAME: value` when the name contains `token`, `secret`, `password`, `api_key`, `access_key`, `private_key` or `credential`;
+5. email addresses;
+6. this project's root path with everything under it, then the home directory with everything under it;
+7. as whole words, in any letter case: the name of the project directory, the login name, the real name from the password database, the host name and its short form. Names shorter than three characters are skipped, and so are a few that identify nobody (`localhost`, `fedora`, `root` and the like) and the tool's own name;
+8. any other absolute path, IPv4 addresses, UUIDs, hexadecimal strings of 32 characters or more, and any unbroken run of 40 or more letters, digits and `+/_=-`.
+
+Each hit becomes `[redacted:<kind>]`. After that, every character that is not printable ASCII or a newline becomes `?`, so that a terminal shows exactly what is sent, and `@` becomes `(at)`, so that a report can never notify a GitHub account. The pass reads the machine's names locally (`pwd`, `socket.gethostname`, `/etc/hostname`) and asks no network. On an ordinary report it finds nothing; `draft` says so when it did replace something, because that means the first layer let something through.
+
+Its limits are why it is the second layer and not the first: it knows this machine's names, not the names of other machines. A bare internal host name with no scheme in front of it is not recognized.
+
+**The user sees the final text.** `draft` and `show` print it. `send` renders it again from the validated record, prints it, and pipes that same string to `gh`.
+
+### 11.4 Where problems are captured
+
+| Error path | Recorded as |
+| --- | --- |
+| An exception other than `AsterismError` anywhere under `asterism <command>` | `cli:<command>`, `unhandled-exception`. The traceback is printed as before, followed by one line that names the report id |
+| A hook handler: an unexpected exception, or an `AsterismError` that the hook swallows | `hook:<event>`, `unhandled-exception` or `error` |
+| `launchers.start`: the external command failed, or Orca returned no handle | `launcher:<name>`, `spawn-failed` or `resume-failed`, with the exit code |
+| `launchers.wake`: `orca orchestration send` failed | `launcher:<name>`, `wake-failed`, with the exit code |
+| `hr.sync`: a session that is still `starting` after 120 seconds and has no process | `launcher:<name>`, `session-never-started` |
+| `courier.sweep_acks`: mail given up on after `max_attempts` deliveries | `courier`, `delivery-gave-up` |
+| The monitor loop catching an `AsterismError` | `monitor`, `error` |
+
+Not recorded: an `AsterismError` from a command somebody typed (a wrong mail id is the caller's error, not a problem in Asterism); a failed close (closing a session that has already exited is expected to fail; real sessions were not observed [unverified]); a broken pipe.
+
+The state is `.asterism/issues/reports.json`, written under a file lock:
+
+- One record per distinct problem. The id is the first ten hex digits of a SHA-256 over the Asterism version, the component, the kind, the exception types with their frames, and the exit code. The same problem again only raises a counter.
+- At most 20 records. When the store is full, filed reports go first, then the oldest problems nobody drafted; drafts go last. A record keeps at most 3 chained exceptions with 25 frames each.
+- A record is `recorded`, then `drafted` (the facts about the environment are added, and the user can review it), then `sent` (with the URL of the issue). A problem that recurs after it was filed is counted and not offered again.
+- The directory holds its own `.gitignore` with `*`, so it is also ignored in projects that were set up before this feature. New projects get `issues/` in `.asterism/.gitignore` as well.
+- Recording never raises. A failure path must not fail a second time because of it.
+
+So that a recorded problem gets seen, a crashed command says so on standard error, and the assistant's position brief at `SessionStart` gets one line when there are problems nobody has looked at. Whether a real session shows either one is [unverified].
+
+### 11.5 The target repository
+
+The target is read from the `repository` field of the plugin's own `.claude-plugin/plugin.json` (`https://<host>/<owner>/<name>`) each time it is needed. It is passed to `gh` as `--repo <host>/<owner>/<name>`, host included, so that `GH_HOST` cannot move it, and `GH_REPO` is removed from the environment `gh` gets. A fork that changes its manifest reports to itself. A manifest without a usable `repository` makes drafting and sending fail with a message.
+
+`plugin.json` now declares `network.hosts: ["api.github.com"]`. That is the host `gh` is expected to talk to for a repository on github.com; no request was made, so it was not observed [unverified]. `claude plugin validate` accepts the field and lists the host as declared [measured]. Nothing reaches it except `gh issue create`, after the user's confirmation.
+
+### 11.6 Surfaces
+
+- Command line: `asterism issue list|draft|show|send|discard`.
+- Skill: `skills/asterism-issue/SKILL.md` tells an agent to draft, to hand the send command to the user, and what never to do.
+- MCP: `issue_list` and `issue_draft`. They need no position. There is no tool that sends.
+- Tests: `gh` is the stub `tests/stubs/gh`, reached through `ASTERISM_GH_BIN`. A pseudo-terminal from the standard library's `pty` stands in for the user's terminal.
