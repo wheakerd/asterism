@@ -22,8 +22,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(REPO / "lib"))
 
-from asterism import (assistant, cli, core, courier, hooks, hr, issue, launchers, lifecycle,  # noqa: E402
-                      mailbox, mcp_server, registry, table)
+from asterism import (assistant, cli, core, courier, doctor, hooks, hr, issue, launchers,  # noqa: E402
+                      lifecycle, mailbox, mcp_server, registry, table)
 
 STUBS = HERE / "stubs"
 ARTIFACTS = os.environ.get("ASTERISM_TEST_ARTIFACTS")   # optional directory: the QuickIssue tests leave examples there
@@ -48,6 +48,8 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.assertEqual(self.run_cli("init", "--root", str(self.root))[0], 0)
+        if self.log.exists():                     # init ends with the doctor checks, which run `claude --version`;
+            self.log.unlink()                     # what the setup called is not part of any test
 
     # ---- helpers ----
     def run_cli(self, *argv, sid=None, stdin=""):
@@ -1127,6 +1129,375 @@ class QuickIssue(Base):
         skill = (REPO / "skills/asterism-issue/SKILL.md").read_text(encoding="utf-8")
         for words in ("asterism issue draft", "asterism issue send", "Never"):
             self.assertIn(words, skill)
+
+
+# The start of GNOME Orca's launcher, the screen reader that owns the name `orca` on a Linux desktop. The copy
+# the tests plant leaves a marker file behind if anything ever runs it.
+SCREEN_READER = ("#!/usr/bin/python3\n#\n# Orca\n#\n# Copyright 2010-2012 The Orca Team\n#\n"
+                 "open(%r, 'w').close()\n")
+
+
+class Doctor(Base):
+    """asterism doctor: read-only checks of the machine and of a project, and what "ready" means."""
+
+    def doctor(self, *argv, facts=None, unset=(), **env):
+        """Run `asterism doctor --json`. Returns (exit code, report, checks by id). The platform facts are
+        fixed to a supported machine unless a test replaces them."""
+        base = dict(doctor._platform(), system="Linux", machine="x86_64")
+        with mock.patch.dict(os.environ, env), mock.patch.object(doctor, "_platform", return_value=facts or base):
+            for name in unset:
+                os.environ.pop(name, None)
+            rc, out, err = self.run_cli("doctor", "--json", *argv)
+        self.assertEqual(err, "")
+        report = json.loads(out)
+        return rc, report, {c["id"]: c for c in report["checks"]}
+
+    def tools(self, **files):
+        """A directory of fake commands for PATH: name -> text of the script."""
+        d = Path(tempfile.mkdtemp(prefix="bin-", dir=str(self.tmp)))
+        for name, text in files.items():
+            (d / name).write_text(text, encoding="utf-8")
+            (d / name).chmod(0o755)
+        return d
+
+    def bare_path(self, *real):
+        """A PATH directory that holds python3 (the stubs need it) and the named real commands only."""
+        d = self.tools()
+        for name in ("python3",) + real:
+            os.symlink(shutil.which(name), d / name)
+        return d
+
+    def snapshot(self):
+        out = {}
+        for p in sorted(self.root.rglob("*")):
+            st = p.lstat()
+            out[str(p)] = (st.st_mode, st.st_mtime_ns, p.read_bytes() if p.is_file() else None)
+        return out
+
+    @contextlib.contextmanager
+    def changed(self, rel, text):
+        """Rewrite a file of the project (None deletes it) and put it back afterwards."""
+        path = self.root / rel
+        before = path.read_bytes()
+        if text is None:
+            path.unlink()
+        else:
+            path.write_text(text, encoding="utf-8")
+        try:
+            yield
+        finally:
+            path.write_bytes(before)
+
+    def test_ready_project_and_the_run_changes_nothing(self):
+        before = self.snapshot()
+        rc, report, checks = self.doctor()
+        self.assertEqual((rc, report["ready"], report["missing"]), (0, True, []), report)
+        self.assertEqual((report["project"], report["project_source"]), (str(self.root), "ASTERISM_ROOT"))
+        self.assertEqual(report["asterism"], core.VERSION)
+        for cid in ("linux", "x86_64", "python", "bash", "claude", "plugin", "table", "state-dir", "config",
+                    "claude-settings", "mailboxes", "gitignore"):
+            self.assertEqual((checks[cid]["status"], checks[cid]["required"]), ("ready", True), checks[cid])
+        self.assertEqual([c["id"] for c in report["checks"] if c["group"] == "optional"],
+                         ["orca", "tmux", "gh", "systemd"])
+        for c in report["checks"]:
+            self.assertEqual(sorted(c), ["fix", "group", "id", "name", "note", "observed", "required", "status"])
+            self.assertIn(c["status"], ("ready", "missing", "warning"))
+            self.assertTrue(c["observed"], c)
+            self.assertEqual(c["fix"] is None, c["status"] == "ready", c)   # how to fix it, whenever it is not ready
+        self.assertIn("9.8.7", checks["claude"]["observed"])
+        self.assertEqual(checks["launchers"]["observed"], "claude-bg: manager, supervisor, lead, staff")
+        self.assertEqual(self.snapshot(), before)                          # nothing written, nothing created
+        self.assertEqual([(c["tool"], c["argv"]) for c in self.calls()], [("claude", ["--version"])])
+        with mock.patch.object(doctor, "_platform", return_value=dict(doctor._platform(), system="Linux",
+                                                                      machine="x86_64")):
+            rc, out, _ = self.run_cli("doctor")
+        self.assertEqual(rc, 0)
+        self.assertIn("Result: ready (this machine and the project at %s)" % self.root, out)
+        self.assertRegex(out, r"(?m)^  ready    required  Claude Code 2\.1\.345\+ +9\.8\.7 ")
+        # through the entry script, with the real facts of this machine and the project named by --root
+        env = {k: v for k, v in os.environ.items() if k != "ASTERISM_ROOT"}
+        r = subprocess.run([str(REPO / "bin/asterism"), "doctor", "--json", "--root", str(self.root)],
+                           capture_output=True, text=True, env=env, cwd=str(self.tmp))
+        real = json.loads(r.stdout)
+        self.assertEqual((real["project"], real["project_source"]), (str(self.root), "--root"))
+        self.assertEqual(r.returncode, 0 if real["ready"] else 1)
+        if (doctor._platform()["system"], doctor._platform()["machine"]) == ("Linux", "x86_64"):
+            self.assertEqual(real["missing"], [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_each_missing_requirement_of_the_environment_makes_it_not_ready(self):
+        base = dict(doctor._platform(), system="Linux", machine="x86_64")
+        for cid, facts in (("linux", dict(base, system="Darwin")), ("x86_64", dict(base, machine="aarch64")),
+                           ("python", dict(base, python=(3, 8, 18)))):
+            rc, report, checks = self.doctor(facts=facts)
+            self.assertEqual((rc, report["ready"], report["missing"]), (1, False, [cid]))
+            self.assertEqual(checks[cid]["status"], "missing")
+            self.assertTrue(checks[cid]["fix"])
+        for env, words in (({"ASTERISM_CLAUDE_BIN": str(self.tmp / "no-such-claude")}, "was not found"),
+                           ({"STUB_CLAUDE_VERSION": "2.1.344 (Claude Code)"}, "is older than 2.1.345"),
+                           ({"STUB_CLAUDE_VERSION": "no version in here"}, "printed no version")):
+            rc, report, checks = self.doctor(**env)
+            self.assertEqual((rc, report["missing"]), (1, ["claude"]), env)
+            self.assertIn(words, checks["claude"]["observed"])
+            self.assertIn("Claude Code", checks["claude"]["fix"])
+        self.assertEqual(self.doctor(STUB_CLAUDE_VERSION="2.1.345 (Claude Code)")[0], 0)   # the minimum itself
+        # no bash on PATH; git is absent too, which is a warning and not a failure
+        rc, report, checks = self.doctor(PATH=str(self.bare_path()))
+        self.assertEqual((rc, report["missing"]), (1, ["bash"]))
+        self.assertEqual((checks["git"]["status"], checks["git"]["required"]), ("warning", False))
+        rc, report, checks = self.doctor(PATH=str(self.bare_path("bash")))
+        self.assertEqual((rc, report["missing"]), (0, []))
+        self.assertIn("git", report["warnings"])
+        # bin/asterism runs `python3` from PATH: none there is missing, another one is a warning
+        rc, report, checks = self.doctor(PATH=str(self.tools()))
+        self.assertIn("python", report["missing"])
+        self.assertIn("no `python3` on PATH", checks["python"]["observed"])
+        other = self.tools(python3="#!/bin/sh\nexec %s \"$@\"\n" % shutil.which("python3"))
+        rc, report, checks = self.doctor(PATH="%s%s%s" % (other, os.pathsep, os.environ["PATH"]))
+        self.assertEqual((rc, checks["python"]["status"]), (0, "warning"))
+        # the plugin's own files
+        with mock.patch.object(core, "PACKAGE_ROOT", self.tmp / "no-plugin-here"):
+            rc, report, checks = self.doctor()
+        self.assertEqual((rc, report["missing"]), (1, ["plugin"]))
+        self.assertIn("bin/asterism is missing", checks["plugin"]["observed"])
+
+    def test_a_distribution_outside_the_rpm_family_is_a_warning_not_a_failure(self):
+        for osr, status in (({"ID": "ubuntu", "ID_LIKE": "debian", "VERSION_ID": "24.04"}, "warning"),
+                            ({}, "warning"),
+                            ({"ID": "fedora", "VERSION_ID": "45"}, "ready"),
+                            ({"ID": "nobara", "ID_LIKE": "fedora", "VERSION_ID": "42"}, "ready"),
+                            ({"ID": "sled", "ID_LIKE": "suse opensuse"}, "ready")):
+            with mock.patch.object(doctor, "_os_release", return_value=osr):
+                rc, report, checks = self.doctor()
+            self.assertEqual((rc, report["ready"], checks["distribution"]["status"]), (0, True, status), osr)
+            self.assertFalse(checks["distribution"]["required"])
+            self.assertEqual("distribution" in report["warnings"], status == "warning")
+        with mock.patch.object(doctor, "_os_release", return_value={"ID": "ubuntu", "VERSION_ID": "24.04"}):
+            self.assertIn("ubuntu 24.04 (not RPM family)", self.doctor()[2]["distribution"]["observed"])
+
+    def test_project_checks_and_init_repairs_what_is_missing(self):
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(elsewhere)                      # no position table from here upward, and no ASTERISM_ROOT
+        rc, report, checks = self.doctor(unset=("ASTERISM_ROOT",))
+        self.assertEqual((rc, report["ready"], report["project"]), (0, True, None))
+        self.assertFalse([c for c in report["checks"] if c["group"] == "project"])
+        self.assertFalse([c for c in report["checks"] if c["group"] == "optional" and c["required"]])
+        with mock.patch.dict(os.environ):
+            del os.environ["ASTERISM_ROOT"]
+            out = self.run_cli("doctor")[1]
+        self.assertIn("no project was checked", out)
+        self.assertIn("not checked: no POSITIONS.md was found", out)
+        os.chdir(self.root / ".asterism")        # found from a directory below the project root
+        rc, report, _ = self.doctor(unset=("ASTERISM_ROOT",))
+        self.assertEqual((rc, report["project"], report["project_source"]),
+                         (0, str(self.root), "the current directory"))
+        os.chdir(cwd)
+        # a root that was named and holds nothing: everything init sets up is missing, and nothing is created
+        rc, report, checks = self.doctor("--root", str(elsewhere))
+        self.assertEqual((rc, report["missing"]), (1, ["table", "state-dir", "config", "claude-settings",
+                                                       "mailboxes", "gitignore"]))
+        self.assertIn("asterism init --root %s" % elsewhere, checks["table"]["fix"])
+        self.assertEqual(os.listdir(elsewhere), [])
+        self.assertEqual(self.run_cli("init", "--root", str(elsewhere))[0], 0)
+        self.assertEqual(self.doctor("--root", str(elsewhere))[0], 0)
+
+        tbl = (self.root / core.TABLE_NAME).read_text(encoding="utf-8")
+        staff = next(line for line in tbl.splitlines() if line.startswith("| staff |"))
+        cases = (
+            # file, new content (None deletes), exit code, checks that are missing, warnings, words observed
+            (core.TABLE_NAME, None, 1, ["table", "mailboxes"], [], "does not exist"),
+            (core.TABLE_NAME, tbl.replace("| staff | built-in | lead |", "| staff | built-in | nobody |"),
+             1, ["table"], [], "superior nobody is not in the table"),
+            (core.TABLE_NAME, tbl.replace(staff, staff + "\n" + staff), 1, ["table", "mailboxes"], [],
+             "Duplicate position"),
+            (".asterism/config.json", None, 1, ["config"], [], "does not exist"),
+            (".asterism/config.json", "{ not json", 1, ["config"], [], "is not valid JSON (line 1, column 3)"),
+            (".asterism/config.json", "[]", 1, ["config"], [], "is not a JSON object"),
+            (".asterism/config.json", '{"launcher": "orca", "max_attempts": 0, "mcp": "yes"}', 1, ["config"], [],
+             '`launcher` must be one of auto, claude-bg, orca-tab, tmux, not "orca"; `max_attempts` must be a '
+             'whole number, 1 or more, not 0; `mcp` must be true or false, not "yes"'),
+            (".asterism/config.json", '{"wait_max_seconds": 3600}', 1, ["config"], [],
+             "`wait_max_seconds` must stay below the 3600 seconds"),
+            (".asterism/config.json", '{"retire_pct": 70, "retire_pc": 60}', 0, [], ["config"],
+             "retire at 70%, MCP off; unknown key(s): retire_pc"),
+            (".asterism/config.json", '{"wait_poll_seconds": 0.05, "wait_max_seconds": 0.2}', 0, [], [],
+             "launcher auto"),
+            (".asterism/claude-settings.json", None, 1, ["claude-settings"], [], "does not exist"),
+            (".asterism/claude-settings.json", "{", 1, ["claude-settings"], [], "is not valid JSON"),
+            (".asterism/claude-settings.json", '{"env": [], "permissions": {"allow": "x"}}', 1,
+             ["claude-settings"], [], "`env` must be an object; `permissions.allow` must be a list"),
+            (".asterism/claude-settings.json", '{"permissions": {"allow": []}}', 0, [], ["claude-settings"],
+             "`Bash(asterism *)` is not allowed"),
+            (".asterism/.gitignore", None, 1, ["gitignore"], [], "does not exist"),
+            (".asterism/.gitignore", "mail/\nissues/\n*.lock\n", 1, ["gitignore"], [],
+             "does not ignore: run/, handoff/, registry.json, journal.jsonl"),
+            (".asterism/.gitignore", "mail/\nrun/\nhandoff/\nregistry.json\njournal.jsonl\n*.lock\n", 0, [], [],
+             "ignores mail/"),            # a project set up before issues/ was added: that directory ignores itself
+        )
+        for rel, text, want_rc, missing, warnings, words in cases:
+            with self.changed(rel, text):
+                rc, report, checks = self.doctor()
+            self.assertEqual((rc, report["missing"]), (want_rc, missing), (rel, text))
+            for cid in warnings:
+                self.assertIn(cid, report["warnings"])
+            cid = (missing or warnings or [{core.TABLE_NAME: "table", ".asterism/config.json": "config",
+                                            ".asterism/.gitignore": "gitignore"}[rel]])[0]
+            self.assertIn(words, checks[cid]["observed"], (rel, text))
+        shutil.rmtree(self.root / ".asterism/mail/staff/new")
+        rc, report, checks = self.doctor()
+        self.assertEqual((rc, report["missing"]), (1, ["mailboxes"]))
+        self.assertEqual(checks["mailboxes"]["observed"], "no complete mailbox for: staff")
+        shutil.rmtree(self.root / ".asterism")
+        rc, report, checks = self.doctor()
+        self.assertEqual((rc, report["missing"]),
+                         (1, ["state-dir", "config", "claude-settings", "mailboxes", "gitignore"]))
+        self.assertFalse((self.root / ".asterism").exists())                # doctor reports, it does not repair
+        self.assertEqual(self.run_cli("init", "--root", str(self.root))[0], 0)   # the fix every one of them names
+        self.assertEqual(self.doctor()[0], 0)
+        self.assertEqual((self.root / core.TABLE_NAME).read_text(encoding="utf-8"), tbl)
+        self.assertFalse([c for c in self.calls() if c["argv"] != ["--version"]])
+
+    def test_git_repository_is_a_warning_only(self):
+        rc, report, checks = self.doctor()
+        self.assertEqual((rc, checks["git-repository"]["status"], checks["git-repository"]["required"]),
+                         (0, "warning", False))
+        (self.root / ".git").mkdir()
+        rc, report, checks = self.doctor()
+        self.assertEqual((checks["git-repository"]["status"], checks["git-repository"]["observed"]),
+                         ("ready", str(self.root.resolve())))
+
+    def test_orca_is_required_only_when_a_launcher_reaches_it_and_is_never_executed(self):
+        marker = self.tmp / "the-screen-reader-ran"
+        fake = self.tools(orca=SCREEN_READER % str(marker), **{"orca-ide": "#!/bin/sh\nexit 0\n"})
+        path = "%s%s%s" % (fake, os.pathsep, os.environ["PATH"])
+        inside = {"ORCA_TERMINAL_HANDLE": "term_me"}
+        self.assertTrue(doctor._is_screen_reader(fake / "orca"))
+        self.assertFalse(doctor._is_screen_reader(fake / "orca-ide"))
+        self.assertFalse(doctor._is_screen_reader(STUBS / "orca"))
+        # outside Orca with `auto`: every position is a background session and Orca is optional
+        rc, report, checks = self.doctor()
+        self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "ready", False))
+        self.assertIn("Not needed here", checks["orca"]["note"])
+        # inside Orca `auto` opens tabs, so the Orca CLI is required; the variable names it
+        rc, report, checks = self.doctor(**inside)
+        self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "ready", True))
+        self.assertEqual(checks["launchers"]["observed"], "orca-tab: manager, supervisor, lead, staff")
+        self.assertIn("the orca-tab launcher opens manager, supervisor, lead, staff", checks["orca"]["note"])
+        self.assertIn("(from ASTERISM_ORCA_BIN)", checks["orca"]["observed"])
+        rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), ORCA_CLI_COMMAND=str(fake / "orca-ide"),
+                                         **inside)
+        self.assertEqual((rc, checks["orca"]["observed"]), (0, "%s (from ORCA_CLI_COMMAND)" % (fake / "orca-ide")))
+        # No variable: core.tool falls back to the bare name `orca`, which is the screen reader on this PATH.
+        # doctor does not take that fallback, and says that the launchers would.
+        rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path, **inside)
+        self.assertEqual((rc, report["missing"]), (1, ["orca"]))
+        self.assertIn("would run the bare name `orca`, which is %s here: the GNOME Orca screen reader"
+                      % (fake / "orca"), checks["orca"]["observed"])
+        self.assertIn("The Orca CLI is at %s." % (fake / "orca-ide"), checks["orca"]["observed"])
+        self.assertIn("export ORCA_CLI_COMMAND=%s" % (fake / "orca-ide"), checks["orca"]["fix"])
+        rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path)       # the same, outside Orca
+        self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "warning", False))
+        # a variable that names the screen reader, by path or by the bare name, is not the Orca CLI either
+        for named in (str(fake / "orca"), "orca"):
+            rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path, ORCA_CLI_COMMAND=named,
+                                             **inside)
+            self.assertEqual((rc, report["missing"]), (1, ["orca"]), named)
+            self.assertIn("is the GNOME Orca screen reader, not the Orca CLI", checks["orca"]["observed"])
+        # the orca-tab launcher set in the configuration needs it outside Orca as well
+        with self.changed(".asterism/config.json", '{"launcher": "orca-tab"}'):
+            self.assertEqual(self.doctor()[2]["orca"]["required"], True)
+            rc, report, checks = self.doctor(ASTERISM_ORCA_BIN=str(self.tmp / "no-such-orca"))
+            self.assertEqual((rc, report["missing"]), (1, ["orca"]))
+            self.assertIn("is not an executable file", checks["orca"]["observed"])
+            self.assertIn("claude-bg or tmux", checks["orca"]["fix"])
+        # no Orca on the machine at all: optional and missing, and the result is still ready
+        rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=str(self.bare_path("bash")))
+        self.assertEqual((rc, checks["orca"]["status"], checks["orca"]["required"]), (0, "missing", False))
+        self.assertIn("orca", report["optional_missing"])
+        self.assertIn("`orca-ide` is not on PATH either", checks["orca"]["observed"])
+        # once the launchers look for `orca-ide` themselves, that name on PATH is the Orca CLI
+        real_tool = core.tool
+        with mock.patch.object(core, "tool", lambda name: "orca-ide" if name == "orca" else real_tool(name)):
+            rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=path, **inside)
+            self.assertEqual((rc, checks["orca"]["observed"]), (0, "%s (`orca-ide` on PATH)" % (fake / "orca-ide")))
+            rc, report, checks = self.doctor(unset=("ASTERISM_ORCA_BIN",), PATH=str(self.bare_path("bash")), **inside)
+            self.assertEqual((rc, report["missing"]), (1, ["orca"]))
+        self.assertFalse(marker.exists())                                   # the planted screen reader never ran
+        self.assertEqual(self.calls("orca"), [])                            # and neither did the stub of the Orca CLI
+        self.assertEqual({tuple(c["argv"]) for c in self.calls()}, {("--version",)})
+
+    def test_tmux_gh_and_systemd_are_judged_against_the_project(self):
+        gone = str(self.tmp / "no-such-tool")
+        rc, report, checks = self.doctor(ASTERISM_TMUX_BIN=gone, ASTERISM_GH_BIN=gone)
+        self.assertEqual(rc, 0)                                             # optional and missing: still ready
+        for cid in ("tmux", "gh"):
+            self.assertEqual((checks[cid]["status"], checks[cid]["required"]), ("missing", False))
+            self.assertIn(cid, report["optional_missing"])
+            self.assertTrue(checks[cid]["fix"])
+        self.assertIn("Not needed here", checks["tmux"]["note"])
+        with self.changed(".asterism/config.json", '{"launcher": "tmux"}'):
+            rc, report, checks = self.doctor()
+            self.assertEqual((rc, checks["tmux"]["status"], checks["tmux"]["required"]), (0, "ready", True))
+            self.assertEqual(checks["launchers"]["observed"], "tmux: manager, supervisor, lead, staff")
+            rc, report, checks = self.doctor(ASTERISM_TMUX_BIN=gone)
+            self.assertEqual((rc, report["missing"]), (1, ["tmux"]))
+        tbl = (self.root / core.TABLE_NAME).read_text(encoding="utf-8")       # one position, in the table
+        with self.changed(core.TABLE_NAME, tbl.replace("| 2 | close | resume | auto | - |",
+                                                       "| 2 | close | resume | tmux | - |")):
+            rc, report, checks = self.doctor(ASTERISM_TMUX_BIN=gone)
+            self.assertEqual((rc, report["missing"]), (1, ["tmux"]))
+            self.assertEqual(checks["tmux"]["note"], "Needed here: the tmux launcher opens supervisor.")
+            self.assertEqual(checks["launchers"]["observed"], "claude-bg: manager, lead, staff; tmux: supervisor")
+        # gh is never required, and its login is not asked about: that would contact GitHub
+        self.assertIn("was not checked", self.doctor()[2]["gh"]["note"])
+        # the systemd user session: `systemctl` on PATH and the user manager's socket
+        path = "%s%s%s" % (self.tools(systemctl="#!/bin/sh\nexit 0\n"), os.pathsep, os.environ["PATH"])
+        runtime = self.tmp / "rt"
+        (runtime / "systemd").mkdir(parents=True)
+        rc, report, checks = self.doctor(PATH=path, XDG_RUNTIME_DIR=str(runtime))
+        self.assertEqual((rc, checks["systemd"]["status"], checks["systemd"]["required"]), (0, "missing", False))
+        self.assertIn("no user manager socket", checks["systemd"]["observed"])
+        sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(sock.close)
+        sock.bind(str(runtime / "systemd" / "private"))
+        rc, report, checks = self.doctor(PATH=path, XDG_RUNTIME_DIR=str(runtime))
+        self.assertEqual((rc, checks["systemd"]["status"]), (0, "ready"))
+        rc, report, checks = self.doctor(PATH=str(self.bare_path("bash")), XDG_RUNTIME_DIR=str(runtime))
+        self.assertIn("no `systemctl` on PATH", checks["systemd"]["observed"])
+        self.assertEqual({(c["tool"], tuple(c["argv"])) for c in self.calls()}, {("claude", ("--version",))})
+
+    def test_init_prints_the_summary_and_keeps_its_own_exit_code(self):
+        facts = dict(doctor._platform(), system="Linux", machine="x86_64")
+        fresh = self.tmp / "fresh"
+        fresh.mkdir()
+        with mock.patch.object(doctor, "_platform", return_value=facts):
+            rc, out, _ = self.run_cli("init", "--root", str(fresh))
+            self.assertEqual(rc, 0)
+            self.assertLess(out.index("Created: "), out.index("Doctor: "))
+            self.assertIn("Doctor: ready (this machine and the project at %s)" % fresh, out)
+            self.assertIn("`asterism doctor` lists every check", out)
+            with mock.patch.dict(os.environ, {"ASTERISM_CLAUDE_BIN": str(self.tmp / "no-such-claude")}):
+                rc, out, _ = self.run_cli("init", "--root", str(fresh))
+        self.assertEqual(rc, 0)                                             # init did its own work
+        self.assertIn("Created: nothing", out)
+        self.assertIn("Doctor: NOT READY. Required and missing: Claude Code 2.1.345+.", out)
+        self.assertRegex(out, r"(?m)^  missing  required  Claude Code 2\.1\.345\+ +`.*` was not found$")
+        self.assertIn("fix: Install Claude Code 2.1.345 or later", out)
+        self.assertNotIn("GitHub CLI", out)                                 # the summary lists what needs attention only
+
+    def test_documents_name_the_same_requirements(self):
+        need = doctor._dotted(doctor.MIN_CLAUDE)
+        readme = (REPO / "README.md").read_text(encoding="utf-8")
+        self.assertIn("Claude Code %s or later" % need, readme)
+        self.assertIn("3.%d" % doctor.MIN_PYTHON[1], readme)
+        for path in ("README.md", "README.zh-CN.md", "docs/design.md", "docs/design.zh-CN.md",
+                     "skills/asterism-doctor/SKILL.md"):
+            self.assertTrue("asterism doctor" in (REPO / path).read_text(encoding="utf-8"), path)
+        sub = next(a for a in cli.build_parser()._actions if a.dest == "cmd")
+        self.assertIn("doctor", sub.choices)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ asterism whoami         # position, superior and subordinates of the current ses
 asterism init --root <project root>
 ```
 
-This puts the default table in the project root and creates the `.asterism/` state directory. Existing files are not overwritten.
+This puts the default table in the project root and creates the `.asterism/` state directory. Existing files are not overwritten. It ends with the summary of the `asterism doctor` checks; whether the machine and the project are ready is what `asterism doctor` says, see `asterism-doctor`.
 
 ## Add a position
 

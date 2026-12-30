@@ -282,7 +282,7 @@ Precedence from high to low: managed settings, `--settings`, `.claude/settings.l
 
 ## 9. What is unverified
 
-All of these need a real session. None was started during development; only stubs were used to test that the scripts issue the right commands and that state moves correctly.
+All of these need a real session. None was started during development; only stubs were used to test that the scripts issue the right commands and that state moves correctly. `asterism doctor` (section 12) checks that the prerequisites for trying them are in place; it verifies none of them.
 
 1. Whether `claude --bg --session-id <UUID>` accepts a session ID chosen in advance.
 2. Whether the `env` in `--settings` really reaches the hooks and the Bash environment of a background session. The implementation also identifies the position through the pre-registered session ID, and one working route is enough.
@@ -301,6 +301,7 @@ All of these need a real session. None was started during development; only stub
 15. Whether `claude --version`, which drafting runs, makes a network request when a network is available. In a network namespace with nothing but a loopback interface it prints the version and exits with 0 [measured]; `strace` is not installed, so the ordinary case was not traced.
 16. Whether the agent markers of 11.2 are in the environment of every kind of session (background sessions, other Claude Code versions), and whether the process keeps the name `claude`. They were measured in one interactive session of 2.1.352 inside Orca.
 17. Whether the line about recorded problems reaches the user in a real session: the standard error of a failed command or hook, and the assistant's position brief.
+18. Whether what `asterism doctor` reads holds inside the sessions Asterism spawns. It sees `PATH`, `ORCA_CLI_COMMAND` and the Orca markers of the shell it runs in; what a background session, or a session in a new Orca tab, sees was not observed (section 12).
 
 ## 10. What is not implemented
 
@@ -460,3 +461,99 @@ The target is read from the `repository` field of the plugin's own `.claude-plug
 - Skill: `skills/asterism-issue/SKILL.md` tells an agent to draft, to hand the send command to the user, and what never to do.
 - MCP: `issue_list` and `issue_draft`. They need no position. There is no tool that sends.
 - Tests: `gh` is the stub `tests/stubs/gh`, reached through `ASTERISM_GH_BIN`. A pseudo-terminal from the standard library's `pty` stands in for the user's terminal.
+
+## 12. Doctor: what "ready" means
+
+`asterism doctor` answers one question before any real session is started: can Asterism's expected behavior run on this machine and in this project? The behaviors of section 9 can only be verified where the prerequisites hold, so the command that says whether they hold has to be reliable and must not disturb anything. The implementation is `lib/asterism/doctor.py`. `asterism init` runs the same checks when it has finished and prints their summary; its exit code stays its own (non-zero only when the position table has problems).
+
+### 12.1 Read-only and local
+
+- It changes nothing: no file is written, nothing is installed, no service and no session is started. The tests compare the project tree before and after a run [measured].
+- It asks nothing of the network. One external command is run, `claude --version`, the same one drafting a report runs (item 15 of section 9). Everything else is answered by finding a command on `PATH` or by reading a file: `/etc/os-release`, the plugin's own files, the project's files, the type of the user manager's socket, and the first 16 KiB of a candidate for the Orca CLI.
+- No other tool is executed, not even with `--version`. A version is only needed where a minimum is stated, and that is Claude Code alone.
+
+Established means that were looked at:
+
+| Means | Used | Why |
+| --- | --- | --- |
+| `claude doctor` | no | It checks "the health of your Claude Code installation" [docs: `claude --help`]. That is a different question: it knows nothing of Asterism's minimum version, launchers or project files. It was not run during development |
+| `gh auth status` | no | It contacts GitHub. `gh` is only used by `asterism issue send`, which already reports a missing login at the moment it matters (exit code 4, section 11.2). There is no flag that turns such a check on |
+| `systemctl --user is-system-running` | no | A request to the user manager. The file type of `$XDG_RUNTIME_DIR/systemd/private`, its socket, answers the same question by reading |
+| `git check-ignore` | no | It needs git and a repository. The lines of `.asterism/.gitignore` are compared with the ones `init` writes |
+| `rpm`, `dnf` | no | The distribution family is read from `ID` and `ID_LIKE` in `/etc/os-release` |
+| `shutil.which`, `platform`, `sys.version_info`, `os.access`, `os.stat` | yes | The standard library answers everything else without running anything |
+
+### 12.2 The definition
+
+Every check ends in one of three states, with what was observed and, when it is not ready, how to fix it:
+
+| State | Meaning |
+| --- | --- |
+| `ready` | the check passed |
+| `warning` | usable, but something may not behave the way Asterism was developed and tested |
+| `missing` | absent or unusable |
+
+A check is also required or optional. Required means that Asterism's expected behavior needs it on this machine or in this project.
+
+**The result is ready when no required check is `missing`.** A `warning` never changes the result, and neither does an optional check that is `missing`. `asterism doctor` exits with 0 when the result is ready and with 1 when it is not; `--json` prints the same report with `ready`, `project`, `missing`, `warnings`, `optional_missing` and the list of checks.
+
+The project is the root given with `--root`, otherwise `ASTERISM_ROOT`, otherwise the nearest position table from the current directory upward. A root that was named is checked even when it holds nothing. When there is no project, only the machine is checked, the optional components stay optional, and the result says that no project was checked.
+
+### 12.3 The checks
+
+| Check | Required | Ready when |
+| --- | --- | --- |
+| Linux | yes | the system is Linux |
+| x86_64 | yes | the machine type is `x86_64` |
+| Distribution | no | `/etc/os-release` names an RPM-family distribution. Anything else is a warning: Asterism was not run there |
+| Python 3.9+ | yes | the running interpreter is 3.9 or later and `python3` is on `PATH`, because `bin/asterism`, which the hooks start, runs that name. A `python3` on `PATH` that is another interpreter is a warning |
+| bash | yes | `bash` is on `PATH` |
+| Claude Code 2.1.345+ | yes | `claude --version` prints 2.1.345 or later, the minimum the README states |
+| git | no | `git` is on `PATH`. Asterism never calls it; a `claude --bg` session moves into a git worktree before it changes files [docs]. Missing is a warning |
+| Asterism plugin files | yes | `bin/asterism` is executable, `hooks/hooks.json` and `.claude-plugin/plugin.json` parse, and the three templates exist |
+| Orca CLI | when a position opens in an Orca tab from this environment, or the command runs in an Orca terminal | see 12.4 |
+| tmux | when a position uses the `tmux` launcher | `tmux` is on `PATH` |
+| GitHub CLI | no | `gh` is on `PATH`. Only `asterism issue send` uses it |
+| systemd user session | no | `systemctl` is on `PATH` and the user manager's socket exists. Only the monitor unit needs it |
+| Position table | yes | it exists, it parses, and the checks behind `asterism table check` find no problem |
+| State directory | yes | `.asterism/` exists and can be written to |
+| `config.json` | yes | it exists, it is a JSON object, and every known key has a valid value. An unknown key is a warning |
+| `claude-settings.json` | yes | it exists, it is a JSON object, and `env`, `permissions` and `permissions.allow` have the right shape. Without a `Bash(asterism ...)` rule it is a warning |
+| Mailboxes | yes | every position in the table has its `tmp`, `new`, `cur` and `done` |
+| Runtime state ignored | yes | `.asterism/.gitignore` has the lines `init` writes. `issues/` is not asked for, because that directory ignores itself (11.4) |
+| Launchers in use | no | always; it lists which launcher opens which position |
+| Git repository | no | the project is inside a git repository. Outside one it is a warning: what a background session does there is [unverified] |
+
+Notes on a few of them:
+
+- The project checks are exactly what `asterism init` sets up. A file or directory that is absent names `asterism init` as its fix, and `init` creates it without overwriting anything. A file that exists but is wrong (a table with problems, a configuration file that does not parse, a `.gitignore` that lacks lines) is left alone by `init`; its fix says what to correct.
+- `core.read_json` returns the default for a file it cannot parse, so a broken `config.json` silently becomes the defaults and an invalid `launcher` silently becomes `auto`. `doctor` parses the two configuration files itself and reports exactly that.
+- Whether a launcher is needed is decided the way the courier decides it: the Launcher column first, then `launcher` in the configuration, and for `auto` the environment (4.1). `doctor` can only resolve `auto` for the environment it runs in, and says which one that is. Run inside Orca it reports `orca-tab`; run in a plain shell it reports `claude-bg`.
+- Run in an Orca terminal, the Orca CLI is also required when no position opens a tab: an idle assistant session there is woken with `orca orchestration send` (3.3).
+
+### 12.4 The Orca CLI is never executed
+
+On a Linux desktop `/usr/bin/orca` is GNOME's screen reader, a Python script that starts speaking when it is run [measured: read, not run, on the development machine]. The Orca CLI is installed as `orca-ide`; inside an Orca terminal `ORCA_CLI_COMMAND` names Orca's own shim for it, and the directory of that shim comes first on `PATH` [measured, Orca 1.4.326]. `core.tool("orca")` returns what `ASTERISM_ORCA_BIN` or `ORCA_CLI_COMMAND` names, and the bare name `orca` when neither is set. In a shell outside Orca that bare name is the screen reader.
+
+So `doctor`:
+
+- takes as the Orca CLI what `ASTERISM_ORCA_BIN` or `ORCA_CLI_COMMAND` names, and never the bare name as a fallback;
+- executes no candidate at all. It resolves the path and reads the start of the file. A Python script that carries the header of the Orca project or imports the `orca` package is reported as the screen reader, also when a variable names it;
+- compares that with what the launchers would run. When neither variable is set and the launchers would fall back to a bare name other than `orca-ide`, it says so, says what that name is on this machine, and names `orca-ide` if that is on `PATH`. This is `missing` when the Orca CLI is required and a `warning` when it is not, because `asterism session spawn --launcher orca-tab` would still reach it.
+
+Recognising the screen reader by its content is a guard, not a proof: a build of it that looks different would not be recognised. That is why nothing is executed either way.
+
+### 12.5 What ready does not say
+
+Ready is about prerequisites. It verifies none of the behaviors of section 9. It also does not check:
+
+- that Claude Code is logged in, or that `claude --bg` works on this machine;
+- that the Orca application is running, or that `gh` is logged in;
+- the environment of the sessions Asterism spawns. `PATH`, `ORCA_CLI_COMMAND` and the Orca markers are read from the shell `doctor` runs in; a background session may see other values [unverified, item 18 of section 9].
+
+### 12.6 Surfaces
+
+- Command line: `asterism doctor [--root <project>] [--json]`, and the summary at the end of `asterism init`.
+- Skill: `skills/asterism-doctor/SKILL.md`.
+- MCP: none. The checks are meant to run before any session exists, and a session without the Bash tool has no use for them.
+- Tests: the group `Doctor` in `tests/test_asterism.py`, with the usual stubs. The screen reader is a planted file that would leave a marker if anything ran it.

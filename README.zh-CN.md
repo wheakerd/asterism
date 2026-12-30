@@ -29,6 +29,8 @@
 
 没有其他依赖，不需要安装任何包。
 
+`asterism doctor` 在它运行的这台机器上检查这些要求，不改动任何东西；见[检查是否就绪](#检查是否就绪)。
+
 ## 结构
 
 ```text
@@ -45,10 +47,11 @@ lib/asterism/             实现（Python 标准库）
   hr.py                   hr：登记册维护、驻守、增设岗位、hr 邮箱
   assistant.py            assistant：后台会话检查、启动、交接
   issue.py                快速 Issue：记录 Asterism 自身的问题、起草报告、交给用户发送
+  doctor.py               doctor：对机器和项目的只读检查
   mcp_server.py           可选的 MCP server
   cli.py                  子命令
 hooks/hooks.json          插件的 hook 配置（exec 形式，插件路径带空格也能用）
-skills/                   13 份给智能体用的 skill 文档
+skills/                   14 份给智能体用的 skill 文档
 templates/                默认岗位表、config.json、claude-settings.json
 scripts/init-project.sh   初始化目标项目
 scripts/run-tests.sh      运行测试
@@ -102,6 +105,30 @@ scripts/init-project.sh /path/to/project      # 或者在项目根目录运行 `
 2. 建立 `.asterism/`：`config.json`（Asterism 的配置）、`claude-settings.json`（所有岗位会话共用的 Claude 配置）、各岗位的邮箱。
 3. 在 `.asterism/.gitignore` 里忽略运行时状态。两个配置文件可以提交。
 
+做完之后，`init` 会运行 `asterism doctor` 的那些检查并打印摘要：结论，以及每一项需要留意的检查。它的退出码还是它自己的，和以前一样：只有岗位表有问题时才非零。
+
+### 检查是否就绪
+
+```bash
+asterism doctor                            # 这台机器，以及从当前目录找到的项目
+asterism doctor --root /path/to/project    # 指定项目
+asterism doctor --json                     # 同一份报告，给脚本用
+```
+
+`doctor` 只回答一个问题：Asterism 的预期行为能不能在这里运行？它只读。不写任何文件，不安装任何东西，不启动任何服务和会话，也不访问网络。它只运行一条命令 `claude --version`；其余的都靠在 `PATH` 里找命令或者读文件得出。
+
+每项检查的结果是 `ready`（就绪）、`missing`（缺失）或 `warning`（警告）之一，附带观察到的值；不是就绪时还附带修复办法。每项检查要么是必需的（required），要么是可选的（optional）。
+
+**就绪（ready）的定义：没有任何一项必需的检查是 `missing`。** `warning` 不改变结论，可选检查的 `missing` 也不改变结论。结论为就绪时 `asterism doctor` 以 0 退出，否则以 1 退出。不在项目里时只检查机器，结论里会写明。
+
+- **环境**，必需：Linux、x86_64、Python 3.9 或更高且 `PATH` 里有 `python3`、`bash`、Claude Code 2.1.345 或更高，以及 Asterism 自己的插件文件。发行版不属于 RPM 系只是警告，没有 `git` 也只是警告。
+- **可选组件**，对照项目来判断：有岗位会从当前环境开 Orca 标签页（`orca-tab` 启动器，或者在 Orca 里的 `auto`），或者 `doctor` 本身运行在 Orca 终端里（那里空闲的 `assistant` 会话靠它唤醒）时，Orca CLI 是必需的；有岗位用 `tmux` 启动器时，`tmux` 是必需的。`gh` 和 systemd 用户会话从来不是必需的。没有项目时这四项都是可选的。
+- **项目**，必需：岗位表存在，并且 `asterism table check` 查不出问题；`.asterism/` 存在并且可写；`config.json` 和 `claude-settings.json` 有效；每个岗位都有邮箱；`.asterism/.gitignore` 忽略了运行时状态。这里不存在的东西都是 `asterism init` 会建立的：再运行一次就能补上，不会覆盖任何文件。文件存在但内容不对时要手动改，它的 `fix:` 一行会说明怎么改。项目不在 git 仓库里只是警告。
+
+Orca CLI 指的是 `ORCA_CLI_COMMAND` 指向的那个命令；Orca 在它自己的终端里会设置这个变量。在 Linux 上，裸名字 `orca` 同时也是 GNOME 的屏幕阅读器，一运行就开始朗读。所以 `doctor` 从不把这个裸名字当作 Orca CLI，也从不执行任何候选命令。变量没有设置、启动器会退回到这个裸名字时，它会明说，说出这个名字在这台机器上是什么；如果 `PATH` 里有 `orca-ide`，也会一并指出。
+
+就绪说的是前提条件，不代表真实会话的表现符合设计；那份清单在 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节，每一项检查列在第 12 节。
+
 然后在项目里打开 `assistant` 会话：
 
 ```bash
@@ -130,7 +157,8 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 
 | 命令 | 用途 |
 | --- | --- |
-| `asterism init` | 初始化项目 |
+| `asterism init` | 初始化项目，然后打印 `doctor` 检查的摘要 |
+| `asterism doctor` | 只读检查：Asterism 的预期行为能不能在这台机器、这个项目里运行 |
 | `asterism table show\|check` | 查看、校验岗位表 |
 | `asterism whoami` | 当前会话的岗位、上级、下级、未结任务 |
 | `asterism mail send\|reply\|ack\|show\|open\|inbox` | 邮箱 |
