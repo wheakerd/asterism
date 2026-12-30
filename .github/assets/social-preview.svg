@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title description">
+  <title id="title">Asterism social preview</title>
+  <desc id="description">Asterism, a position-based workflow for Claude Code, with the tagline Every position, its own session. Three asterisks joined in a triangle are labeled positions, sessions, and mail.</desc>
+  <rect width="1280" height="640" fill="#111827"/>
+  <g stroke="#1F2A3C" stroke-width="1">
+    <path d="M32 0V640" opacity="0.35"/>
+    <path d="M64 0V640" opacity="0.35"/>
+    <path d="M96 0V640" opacity="0.35"/>
+    <path d="M128 0V640" opacity="0.35"/>
+    <path d="M160 0V640" opacity="0.7"/>
+    <path d="M192 0V640" opacity="0.35"/>
+    <path d="M224 0V640" opacity="0.35"/>
+    <path d="M256 0V640" opacity="0.35"/>
+    <path d="M288 0V640" opacity="0.35"/>
+    <path d="M320 0V640" opacity="0.7"/>
+    <path d="M352 0V640" opacity="0.35"/>
+    <path d="M384 0V640" opacity="0.35"/>
+    <path d="M416 0V640" opacity="0.35"/>
+    <path d="M448 0V640" opacity="0.35"/>
+    <path d="M480 0V640" opacity="0.7"/>
+    <path d="M512 0V640" opacity="0.35"/>
+    <path d="M544 0V640" opacity="0.35"/>
+    <path d="M576 0V640" opacity="0.35"/>
+    <path d="M608 0V640" opacity="0.35"/>
+    <path d="M640 0V640" opacity="0.7"/>
+    <path d="M672 0V640" opacity="0.35"/>
+    <path d="M704 0V640" opacity="0.35"/>
+    <path d="M736 0V640" opacity="0.35"/>
+    <path d="M768 0V640" opacity="0.35"/>
+    <path d="M800 0V640" opacity="0.7"/>
+    <path d="M832 0V640" opacity="0.35"/>
+    <path d="M864 0V640" opacity="0.35"/>
+    <path d="M896 0V640" opacity="0.35"/>
+    <path d="M928 0V640" opacity="0.35"/>
+    <path d="M960 0V640" opacity="0.7"/>
+    <path d="M992 0V640" opacity="0.35"/>
+    <path d="M1024 0V640" opacity="0.35"/>
+    <path d="M1056 0V640" opacity="0.35"/>
+    <path d="M1088 0V640" opacity="0.35"/>
+    <path d="M1120 0V640" opacity="0.7"/>
+    <path d="M1152 0V640" opacity="0.35"/>
+    <path d="M1184 0V640" opacity="0.35"/>
+    <path d="M1216 0V640" opacity="0.35"/>
+    <path d="M1248 0V640" opacity="0.35"/>
+    <path d="M0 32H1280" opacity="0.35"/>
+    <path d="M0 64H1280" opacity="0.35"/>
+    <path d="M0 96H1280" opacity="0.35"/>
+    <path d="M0 128H1280" opacity="0.35"/>
+    <path d="M0 160H1280" opacity="0.7"/>
+    <path d="M0 192H1280" opacity="0.35"/>
+    <path d="M0 224H1280" opacity="0.35"/>
+    <path d="M0 256H1280" opacity="0.35"/>
+    <path d="M0 288H1280" opacity="0.35"/>
+    <path d="M0 320H1280" opacity="0.7"/>
+    <path d="M0 352H1280" opacity="0.35"/>
+    <path d="M0 384H1280" opacity="0.35"/>
+    <path d="M0 416H1280" opacity="0.35"/>
+    <path d="M0 448H1280" opacity="0.35"/>
+    <path d="M0 480H1280" opacity="0.7"/>
+    <path d="M0 512H1280" opacity="0.35"/>
+    <path d="M0 544H1280" opacity="0.35"/>
+    <path d="M0 576H1280" opacity="0.35"/>
+    <path d="M0 608H1280" opacity="0.35"/>
+  </g>
+
+  <g fill="none" stroke="#5EEAD4" stroke-width="1.5" stroke-dasharray="6 8" opacity="0.45">
+    <path d="M724 440H1200"/>
+    <path d="M962 60V470"/>
+  </g>
+  <path d="M962 180L812 440L1112 440Z" fill="none" stroke="#5EEAD4" stroke-width="3" stroke-linejoin="round" opacity="0.6"/>
+  <g fill="none" stroke="#F1F5F9" stroke-width="14" stroke-linecap="round">
+    <path d="M962.00 242.00L962.00 118.00M908.31 211.00L1015.69 149.00M1015.69 211.00L908.31 149.00"/>
+    <path d="M812.00 502.00L812.00 378.00M758.31 471.00L865.69 409.00M865.69 471.00L758.31 409.00"/>
+    <path d="M1112.00 502.00L1112.00 378.00M1058.31 471.00L1165.69 409.00M1165.69 471.00L1058.31 409.00"/>
+  </g>
+  <circle cx="962" cy="180" r="88" fill="none" stroke="#FBBF24" stroke-width="2.5" opacity="0.6"/>
+  <g stroke="#111827" stroke-width="4">
+    <circle cx="812" cy="440" r="10" fill="#5EEAD4"/>
+    <circle cx="1112" cy="440" r="10" fill="#38BDF8"/>
+    <circle cx="962" cy="180" r="13" fill="#FBBF24"/>
+  </g>
+
+  <g font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="16" font-weight="600" letter-spacing="2.5" stroke="#111827" stroke-width="8" stroke-linejoin="round" paint-order="stroke">
+    <text x="962" y="74" text-anchor="middle"><tspan fill="#64748B">I</tspan><tspan dx="9" fill="#FBBF24">POSITIONS</tspan></text>
+    <text x="812" y="544" text-anchor="middle"><tspan fill="#64748B">II</tspan><tspan dx="9" fill="#5EEAD4">SESSIONS</tspan></text>
+    <text x="1112" y="544" text-anchor="middle"><tspan fill="#64748B">III</tspan><tspan dx="9" fill="#38BDF8">MAIL</tspan></text>
+  </g>
+
+  <text x="96" y="152" fill="#E2E8F0" font-family="Noto Serif, DejaVu Serif, serif" font-size="30" font-weight="600" letter-spacing="14">ASTERISM</text>
+  <path d="M97 176H157" stroke="#5EEAD4" stroke-width="3"/>
+  <g fill="#F8FAFC" font-family="Noto Sans, DejaVu Sans, sans-serif" font-size="48" font-weight="700">
+    <text x="92" y="268">Position-based workflow</text>
+    <text x="92" y="330">for Claude Code</text>
+  </g>
+  <text x="94" y="430" fill="#FBBF24" font-family="Noto Serif, DejaVu Serif, serif" font-size="34" font-style="italic" font-weight="500">Every position, its own session.</text>
+</svg>

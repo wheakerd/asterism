@@ -1,0 +1,16 @@
+{
+  "name": "asterism",
+  "owner": {
+    "name": "wheakerd",
+    "url": "https://github.com/wheakerd"
+  },
+  "description": "The Asterism plugin for Claude Code: a position-based multi-session AI workflow.",
+  "plugins": [
+    {
+      "name": "asterism",
+      "source": "./",
+      "description": "Position-based multi-session AI workflow: position table, mailboxes, courier, registry and automatic session retirement.",
+      "category": "productivity"
+    }
+  ]
+}

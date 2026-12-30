@@ -55,19 +55,36 @@ mcp/asterism.mcp.json     MCP 配置示例
 systemd/                  监视器的 systemd 用户单元模板（不会自动安装）
 tests/                    自动化测试和 claude、orca、tmux 的替身
 assets/                   项目图标：asterism-mark.svg，以及插件清单用的 asterism-icon.png
-.github/                  每天记录 Star 历史的工作流和它的脚本（只用于仓库维护）
+.claude-plugin/           plugin.json（插件清单）和 marketplace.json（把本仓库作为插件市场）
+.github/                  每天记录 Star 历史的工作流和它的脚本，以及分享链接的预览图（只用于仓库维护）
 docs/design.md            设计说明：取舍、推断顺序、未核实清单（中文版是 docs/design.zh-CN.md）
 ```
 
 ## 安装
 
-本仓库本身就是一个 Claude Code 插件，按会话加载即可，不需要安装：
+Asterism 是一个 Claude Code 插件，本仓库同时也是它的插件市场。装不装由你决定：装好的插件会在你的会话里加载，在没有 `POSITIONS.md` 的项目里，它的 hook 会立即返回。
+
+一步安装，在会话里（Claude Code 2.1.275 或更高）或在 shell 里（2.1.292 或更高）：
+
+```text
+/plugin install asterism --marketplace wheakerd/asterism
+claude plugin install asterism --marketplace wheakerd/asterism
+```
+
+也可以先添加插件市场，再从中安装：
+
+```text
+/plugin marketplace add wheakerd/asterism
+/plugin install asterism@asterism
+```
+
+不想安装的话，可以从克隆的仓库按会话加载：
 
 ```bash
 claude --plugin-dir /path/to/asterism
 ```
 
-由 Asterism 拉起的岗位会话会自动带上这个参数。想长期启用的话，可以自己把它加进 Claude Code 的插件配置，这一步由你决定。
+由 Asterism 拉起的岗位会话会自动带上 `--plugin-dir`。
 
 想在普通 shell 里直接用命令行，把 `bin/` 加进 `PATH`，或者用完整路径调用 `bin/asterism`。
 
@@ -171,6 +188,7 @@ claude plugin validate "$PWD"   # 校验插件清单（只读，不会启动会�
 - 真实会话被拉起、唤醒、关闭之后的表现还没有在真机上验证过。测试覆盖的是脚本调用了正确的命令、状态流转正确。清单见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节。
 - 会话不能自己执行 `/bg` 和 `/clear`，这两步需要用户来敲。
 - 只支持 Claude Code 作为会话运行时。
+- 从插件市场安装还没有在真实会话里试过。岗位会话总会同时带上 `--plugin-dir`，同一个插件既已安装、又经 `--plugin-dir` 加载时 Claude Code 怎么处理，还没有核实。
 - 命令行入口放在 `bin/` 目录。Claude Code 接受带 `bin/` 的插件，claude.ai 不接受。目前不打算发布到 claude.ai，所以没有调整结构；要发布到那里的话，需要把入口移到别的目录并按路径调用。
 
 ## Star 历史
