@@ -1,8 +1,20 @@
+<div align="center">
+
+<img src="assets/asterism-mark.svg" alt="Asterism logo: three asterisks joined in a triangle" width="112">
+
 # Asterism
+
+**Every position, its own session.**
 
 **English** | [简体中文](README.zh-CN.md)
 
-A position-based multi-session AI workflow. Positions work together through separate Claude Code sessions and mail, not through subagents.
+[![Version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fwheakerd%2Fasterism%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=version&style=for-the-badge&color=0f766e)](.claude-plugin/plugin.json) [![Claude Code 2.1.345 or later](https://img.shields.io/badge/Claude%20Code-2.1.345%2B-6d28d9?style=for-the-badge)](#requirements) [![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-0369a1?style=for-the-badge)](#requirements) [![Python 3, standard library only](https://img.shields.io/badge/python-3%20%C2%B7%20stdlib%20only-3776ab?style=for-the-badge)](#requirements) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-b45309?style=for-the-badge)](LICENSE)
+
+A position-based multi-session AI workflow for Claude Code. Positions work together through separate sessions and mail, not through subagents.
+
+[![Star Asterism on GitHub](https://img.shields.io/github/stars/wheakerd/asterism?style=for-the-badge&logo=github&label=star&color=f59e0b)](https://github.com/wheakerd/asterism/stargazers)
+
+</div>
 
 The built-in positions are assistant, manager, supervisor, lead and staff, plus hr, which keeps the registry and is automation with no model session. Positions are defined in `POSITIONS.md` in the root of the target project, and more can be added.
 
@@ -42,6 +54,8 @@ scripts/run-tests.sh      run the tests
 mcp/asterism.mcp.json     example MCP configuration
 systemd/                  systemd user unit template for the monitor (never installed automatically)
 tests/                    automated tests and the stubs for claude, orca and tmux
+assets/                   project icon: asterism-mark.svg, and asterism-icon.png for the plugin manifest
+.github/                  the daily Record star history workflow and its script (repository upkeep only)
 docs/design.md            design notes: trade-offs, inference orders, what is unverified
                           (Chinese version: docs/design.zh-CN.md)
 ```
@@ -159,6 +173,12 @@ In the tests, `claude`, `orca` and `tmux` are the stubs under `tests/stubs/`. Th
 - A session cannot run `/bg` or `/clear` itself; the user has to type them.
 - Claude Code is the only supported session runtime.
 - The command-line entry point lives in `bin/`. Claude Code accepts plugins with a `bin/` directory and claude.ai does not. There is no plan to publish on claude.ai, so the layout was left as it is; publishing there would mean moving the entry point elsewhere and calling it by path.
+
+## Star history
+
+The `Record star history` workflow (`.github/workflows/record-star-history.yml`) redraws this chart every day and commits it to the `stats` branch.
+
+![Star history of wheakerd/asterism](https://raw.githubusercontent.com/wheakerd/asterism/stats/stars.svg)
 
 ## License
 

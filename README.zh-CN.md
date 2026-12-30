@@ -1,8 +1,20 @@
+<div align="center">
+
+<img src="assets/asterism-mark.svg" alt="Asterism 图标：三个星号连成三角形" width="112">
+
 # Asterism
+
+**每个岗位，一个独立会话。**
 
 [English](README.md) | **简体中文**
 
-岗位制多会话 AI 工作流。岗位之间靠独立的 Claude Code 会话和信件协作，不靠子代理。
+[![Version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fwheakerd%2Fasterism%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=version&style=for-the-badge&color=0f766e)](.claude-plugin/plugin.json) [![Claude Code 2.1.345 or later](https://img.shields.io/badge/Claude%20Code-2.1.345%2B-6d28d9?style=for-the-badge)](#运行要求) [![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-0369a1?style=for-the-badge)](#运行要求) [![Python 3, standard library only](https://img.shields.io/badge/python-3%20%C2%B7%20stdlib%20only-3776ab?style=for-the-badge)](#运行要求) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-b45309?style=for-the-badge)](LICENSE)
+
+面向 Claude Code 的岗位制多会话 AI 工作流。岗位之间靠独立的会话和信件协作，不靠子代理。
+
+[![在 GitHub 上给 Asterism 点 Star](https://img.shields.io/github/stars/wheakerd/asterism?style=for-the-badge&logo=github&label=star&color=f59e0b)](https://github.com/wheakerd/asterism/stargazers)
+
+</div>
 
 固有岗位是 `assistant`（助理）、`manager`（经理）、`supervisor`（主管）、`lead`（组长）、`staff`（员工），以及负责登记册的 `hr`（人事，自动化，不占模型会话）。岗位定义在目标项目根目录的 `POSITIONS.md` 里，可以增设。
 
@@ -42,6 +54,8 @@ scripts/run-tests.sh      运行测试
 mcp/asterism.mcp.json     MCP 配置示例
 systemd/                  监视器的 systemd 用户单元模板（不会自动安装）
 tests/                    自动化测试和 claude、orca、tmux 的替身
+assets/                   项目图标：asterism-mark.svg，以及插件清单用的 asterism-icon.png
+.github/                  每天记录 Star 历史的工作流和它的脚本（只用于仓库维护）
 docs/design.md            设计说明：取舍、推断顺序、未核实清单（中文版是 docs/design.zh-CN.md）
 ```
 
@@ -158,6 +172,12 @@ claude plugin validate "$PWD"   # 校验插件清单（只读，不会启动会�
 - 会话不能自己执行 `/bg` 和 `/clear`，这两步需要用户来敲。
 - 只支持 Claude Code 作为会话运行时。
 - 命令行入口放在 `bin/` 目录。Claude Code 接受带 `bin/` 的插件，claude.ai 不接受。目前不打算发布到 claude.ai，所以没有调整结构；要发布到那里的话，需要把入口移到别的目录并按路径调用。
+
+## Star 历史
+
+`Record star history` 工作流（`.github/workflows/record-star-history.yml`）每天重新生成这张图，提交到 `stats` 分支。
+
+![wheakerd/asterism 的 Star 历史](https://raw.githubusercontent.com/wheakerd/asterism/stats/stars.svg)
 
 ## 许可证
 
