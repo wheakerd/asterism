@@ -1,0 +1,164 @@
+# Asterism
+
+English version: [README.md](README.md)
+
+岗位制多会话 AI 工作流。岗位之间靠独立的 Claude Code 会话和信件协作，不靠子代理。
+
+固有岗位是 `assistant`（助理）、`manager`（经理）、`supervisor`（主管）、`lead`（组长）、`staff`（员工），以及负责登记册的 `hr`（人事，自动化，不占模型会话）。岗位定义在目标项目根目录的 `POSITIONS.md` 里，可以增设。
+
+设计依据和取舍见 [docs/design.zh-CN.md](docs/design.zh-CN.md)。
+
+## 运行要求
+
+- Linux x86_64。在 Fedora 45 上开发，RPM 系发行版均可。
+- `python3`（只用标准库，按 3.9 的语法写；全部测试在 3.13 和 3.15 上跑过，其余版本没有实际运行过）和 `bash`。
+- Claude Code 2.1.345 或更高（hook 输入里的 `context_window` 字段、`asyncRewake`、后台会话）。
+- 可选：Orca（在新标签页打开会话）和 tmux。
+
+没有其他依赖，不需要安装任何包。
+
+## 结构
+
+```text
+bin/asterism              命令行入口；插件启用时在 Bash 工具的 PATH 里
+lib/asterism/             实现（Python 标准库）
+  core.py                 路径、配置、文件锁、外部命令
+  table.py                岗位表的解析、校验、增设岗位
+  registry.py             登记册和流水账
+  mailbox.py              邮箱：发信、领取、确认、回复
+  courier.py              投递员和监视器
+  launchers.py            拉起、恢复、关闭、唤醒会话（claude-bg、orca-tab、tmux）
+  lifecycle.py            上下文占用的计算
+  hooks.py                Claude Code hook 处理器
+  hr.py                   hr：登记册维护、驻守、增设岗位、hr 邮箱
+  assistant.py            assistant：后台会话检查、启动、交接
+  mcp_server.py           可选的 MCP server
+  cli.py                  子命令
+hooks/hooks.json          插件的 hook 配置（exec 形式，插件路径带空格也能用）
+skills/                   12 份给智能体用的 skill 文档
+templates/                默认岗位表、config.json、claude-settings.json
+scripts/init-project.sh   初始化目标项目
+scripts/run-tests.sh      运行测试
+mcp/asterism.mcp.json     MCP 配置示例
+systemd/                  监视器的 systemd 用户单元模板（不会自动安装）
+tests/                    自动化测试和 claude、orca、tmux 的替身
+docs/design.md            设计说明：取舍、推断顺序、未核实清单（中文版是 docs/design.zh-CN.md）
+```
+
+## 安装
+
+本仓库本身就是一个 Claude Code 插件，按会话加载即可，不需要安装：
+
+```bash
+claude --plugin-dir /path/to/asterism
+```
+
+由 Asterism 拉起的岗位会话会自动带上这个参数。想长期启用的话，可以自己把它加进 Claude Code 的插件配置，这一步由你决定。
+
+想在普通 shell 里直接用命令行，把 `bin/` 加进 `PATH`，或者用完整路径调用 `bin/asterism`。
+
+## 在项目里启用
+
+```bash
+scripts/init-project.sh /path/to/project      # 或者在项目根目录运行 `asterism init`
+```
+
+它做三件事，已有的文件都不会被覆盖：
+
+1. 把默认的 `POSITIONS.md` 放到项目根目录。
+2. 建立 `.asterism/`：`config.json`（Asterism 的配置）、`claude-settings.json`（所有岗位会话共用的 Claude 配置）、各岗位的邮箱。
+3. 在 `.asterism/.gitignore` 里忽略运行时状态。两个配置文件可以提交。
+
+然后在项目里打开 `assistant` 会话：
+
+```bash
+cd /path/to/project
+claude --plugin-dir /path/to/asterism           # 普通方式
+/path/to/asterism/bin/asterism assistant start  # 或者：让 assistant 一开始就是后台会话，并自动接入
+```
+
+用户在这个项目里打开的会话就是 `assistant`。把请求告诉它，它会发信给 `manager`；`manager`、`supervisor`、`lead`、`staff` 的会话由投递员按需拉起。
+
+## 工作方式
+
+- **邮箱**：每个岗位一个目录 `.asterism/mail/<岗位>/`，一封信一个 JSON 文件。`new` 未领取，`cur` 已领取，`done` 已办结。
+- **投递员**：发信、回信、每个会话一轮结束时都会运行。它给每封信挑一个会话：回信优先原会话，其次是空闲会话、可恢复的会话、新建会话。
+- **送进会话**：会话忙时等它这一轮结束（Stop hook）；空闲时由它自带的等信进程唤醒（`asyncRewake` hook）；进程已关时用 `claude --resume` 带着信恢复。
+- **登记册**：`.asterism/registry.json`，由 hook 自动维护；`.asterism/journal.jsonl` 是只追加的流水账。
+- **退役**：上下文占用到自动压缩窗口的 80%，或发生压缩的会话，做完手上的任务后退役并关闭。不补人，下次来任务再新建。`assistant` 不退役。
+- **任务结束**：名下没有未回复任务的会话会被关闭，对话保留。被指派驻守的岗位，或 After task 列填 `keep` 的岗位不关。
+- **打开方式**：在 Orca 里运行时开新标签页，否则开 `claude --bg` 后台会话。可以按岗位或按次指定。
+- **不做的事**：不用子代理；不往任何终端里敲键。
+
+## 命令
+
+每个子命令都带 `--help`。
+
+| 命令 | 用途 |
+| --- | --- |
+| `asterism init` | 初始化项目 |
+| `asterism table show\|check` | 查看、校验岗位表 |
+| `asterism whoami` | 当前会话的岗位、上级、下级、未结任务 |
+| `asterism mail send\|reply\|ack\|show\|open\|inbox` | 邮箱 |
+| `asterism monitor once\|run\|start\|stop\|status` | 投递员和监视器 |
+| `asterism hr list\|add-position\|station\|unstation\|retire\|register\|sync` | hr 和登记册 |
+| `asterism session spawn\|resume\|close` | 手动管理会话 |
+| `asterism assistant status\|background\|start\|resume-bg\|handoff` | assistant |
+| `asterism statusline` | 可选：接进状态栏，记录 Claude Code 算好的上下文占用率 |
+| `asterism mcp` | 以 MCP server 方式运行 |
+| `asterism hook <事件>` | hook 入口，由插件调用 |
+
+不在会话里调用时，用 `--as <岗位>` 指定身份，例如 `asterism mail inbox --as manager`。
+
+## 配置
+
+`.asterism/config.json`：
+
+| 键 | 默认 | 含义 |
+| --- | --- | --- |
+| `retire_pct` | 80 | 退役阈值（百分比） |
+| `context_limit_tokens` | 空 | 这个百分比的分母。留空时：设了 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 就取它；否则模型窗口不小于 1M 时取 400K；再否则取模型窗口。用 `/autocompact` 改过窗口的话要填这里 |
+| `launcher` | `auto` | 默认打开方式：`auto`、`claude-bg`、`orca-tab` 或 `tmux` |
+| `ack_timeout_seconds` | 300 | 已送出但没确认的信多久后重投 |
+| `max_attempts` | 3 | 一封信最多投递几次 |
+| `mcp` | false | 拉起岗位会话时是否带上 MCP server |
+
+`.asterism/claude-settings.json` 是所有岗位会话共用的 Claude Code 配置，拉起时通过 `--settings` 传入。默认只放行 `asterism` 命令，不改变权限模式。想统一调整权限就改这一个文件，例如加 `permissions.defaultMode` 或 `permissions.denyInsteadOfPrompting`。它不影响你自己手动打开的会话，也不会改动项目的 `.claude/settings.json`。岗位表的 Permission mode 列可以按岗位覆盖权限模式。
+
+## MCP server（可选）
+
+`asterism mcp` 是命令行的薄包装，提供九个工具：`mail_send`、`mail_reply`、`mail_ack`、`mail_show`、`mail_open`、`mail_inbox`、`positions`、`registry_list`、`station`。适合没有 Bash 工具的会话和其他支持 MCP 的智能体。`mcp/asterism.mcp.json` 是配置示例；把 `config.json` 的 `mcp` 设为 `true` 后，拉起的岗位会话会自动带上它。
+
+## 监视器（可选）
+
+监视器不是必需的。它让会话崩溃后的重投更及时，并把卡在权限确认上的会话报告给上级。
+
+```bash
+asterism monitor start      # 后台启动
+asterism monitor stop
+```
+
+想随登录自动运行，可以用 `systemd/asterism-monitor@.service`，安装步骤写在文件开头。
+
+## 测试
+
+```bash
+scripts/run-tests.sh            # 全部测试
+scripts/run-tests.sh -v         # 逐条显示
+PYTHON=python3.13 scripts/run-tests.sh    # 换一个解释器跑（测试进程、bin/asterism、替身都用它）
+PYTHONPATH=lib python3 -m unittest tests.test_asterism.Lifecycle    # 只跑一组
+claude plugin validate "$PWD"   # 校验插件清单（只读，不会启动会话）
+```
+
+测试里 `claude`、`orca`、`tmux` 都是 `tests/stubs/` 下的替身，只记录被调用的参数，不会拉起任何真实会话。
+
+## 已知限制
+
+- 真实会话被拉起、唤醒、关闭之后的表现还没有在真机上验证过。测试覆盖的是脚本调用了正确的命令、状态流转正确。清单见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节。
+- 会话不能自己执行 `/bg` 和 `/clear`，这两步需要用户来敲。
+- 只支持 Claude Code 作为会话运行时。
+- 命令行入口放在 `bin/` 目录。Claude Code 接受带 `bin/` 的插件，claude.ai 不接受。目前不打算发布到 claude.ai，所以没有调整结构；要发布到那里的话，需要把入口移到别的目录并按路径调用。
+
+## 许可证
+
+本项目按 Apache License 2.0 授权，全文见 `LICENSE`。

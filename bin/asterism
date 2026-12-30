@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Asterism command-line entry point. Usage: asterism --help
+# Needs only python3 (standard library). With the plugin enabled this directory is on the PATH of the
+# Bash tool, so a session can run asterism directly.
+set -euo pipefail
+src="${BASH_SOURCE[0]}"
+while [ -h "$src" ]; do
+  dir="$(cd -P "$(dirname "$src")" && pwd)"
+  src="$(readlink "$src")"
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+here="$(cd -P "$(dirname "$src")/.." && pwd)"
+export PYTHONPATH="$here/lib${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m asterism "$@"

@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "asterism": {
+      "command": "/path/to/asterism/bin/asterism",
+      "args": [
+        "mcp"
+      ],
+      "env": {
+        "ASTERISM_ROOT": "/path/to/your/project",
+        "ASTERISM_POSITION": "manager"
+      }
+    }
+  }
+}

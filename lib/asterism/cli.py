@@ -1,0 +1,425 @@
+"""The asterism command line. Every subcommand is a reusable script entry point with --help."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import sys
+import uuid
+
+from . import assistant, core, courier, hooks, hr, launchers, lifecycle, mailbox, registry, table as table_mod
+from .core import AsterismError
+
+GITIGNORE = ("# runtime state stays out of version control; config.json and claude-settings.json may be committed\n"
+             "mail/\nrun/\nhandoff/\nregistry.json\njournal.jsonl\n*.lock\n")
+
+
+def _print(obj, as_json=False) -> None:
+    if as_json or not isinstance(obj, str):
+        print(json.dumps(obj, ensure_ascii=False, indent=2))
+    else:
+        print(obj)
+
+
+def whoami(root, args=None) -> dict:
+    """Who is calling: session ID and position. Detected inside a session; by hand, --as names the position."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ASTERISM_SESSION")
+    rec = registry.get(root, sid) if sid else None
+    position = getattr(args, "as_position", None) or (rec or {}).get("position") or os.environ.get("ASTERISM_POSITION")
+    if not position:
+        raise AsterismError("Cannot tell the current position: this is not a registered session. "
+                            "When calling by hand, add --as <position>.")
+    table_mod.load(root).get(position)
+    return {"session": sid if rec or not getattr(args, "as_position", None) else None, "position": position}
+
+
+# ---- init / table ---------------------------------------------------------
+
+def cmd_init(args) -> int:
+    root = os.path.abspath(args.root or os.getcwd())
+    tpl = core.PACKAGE_ROOT / "templates"
+    dst = os.path.join(root, core.table_name())
+    made = []
+    if not os.path.exists(dst) or args.force:
+        shutil.copyfile(tpl / core.TABLE_NAME, dst)
+        made.append(dst)
+    st = core.state(root)
+    st.mkdir(parents=True, exist_ok=True)
+    for name, text in ((".gitignore", GITIGNORE),):
+        if not (st / name).exists():
+            core.atomic_write(st / name, text)
+            made.append(str(st / name))
+    for name in ("config.json", "claude-settings.json"):
+        if not (st / name).exists():
+            shutil.copyfile(tpl / name, st / name)
+            made.append(str(st / name))
+    tbl = table_mod.load(root)
+    for p in tbl.positions:
+        mailbox.ensure(root, p)
+    probs = tbl.problems()
+    print("Project root: %s" % root)
+    print("Created: %s" % (", ".join(made) if made else "nothing (everything already exists, nothing overwritten)"))
+    for p in probs:
+        print("Table problem: %s" % p)
+    return 1 if probs else 0
+
+
+def cmd_table(args) -> int:
+    root = core.require_root()
+    tbl = table_mod.load(root)
+    if args.action == "check":
+        probs = tbl.problems()
+        print("\n".join(probs) if probs else "The position table has no problems (%d positions)." % len(tbl.positions))
+        return 1 if probs else 0
+    _print([p.to_dict() for p in tbl.positions.values()], True)
+    return 0
+
+
+def cmd_whoami(args) -> int:
+    root = core.require_root()
+    me = whoami(root, args)
+    tbl = table_mod.load(root)
+    pos = tbl.get(me["position"])
+    me.update(superior=pos.parent, duties=pos.duty, subordinates=[k.name for k in tbl.children(pos.name)],
+              open_tasks=[m["id"] for m in mailbox.open_tasks(root, pos.name, me["session"] or "")])
+    _print(me, True)
+    return 0
+
+
+# ---- mail -----------------------------------------------------------------
+
+def cmd_mail(args) -> int:
+    root = core.require_root()
+    a = args.action
+    if a == "show":
+        mail, b = mailbox.find(root, args.id)
+        print("[%s] %s" % (b, mailbox.render(mail)))
+        return 0
+    me = whoami(root, args)
+    if a == "send":
+        body = core.read_text_arg(args.body, args.body_file)
+        mail = mailbox.send(root, me["position"], me["session"], args.to, args.subject, body,
+                            type=args.type, force=args.force)
+        acts = courier.route_all(root)
+        print("Sent %s -> %s" % (mail["id"], args.to))
+        for x in acts:
+            if x.get("mail") == mail["id"]:
+                print("Delivery: %s%s" % (x["action"], " (session %s)" % x["session"] if x.get("session") else ""))
+    elif a == "reply":
+        body = core.read_text_arg(args.body, args.body_file)
+        rep = mailbox.reply(root, args.id, me["position"], me["session"], body, subject=args.subject)
+        courier.route_all(root)
+        print("Replied to %s -> %s (reply %s); the original task is finished."
+              % (args.id, rep["to"]["position"], rep["id"]))
+    elif a == "ack":
+        mailbox.ack(root, args.id, me["session"])
+        print("Acknowledged %s" % args.id)
+    elif a == "open":
+        rows = mailbox.open_tasks(root, me["position"], me["session"] or "")
+        _print([{"id": m["id"], "subject": m["subject"], "from": m["from"]["position"], "state": m["state"]}
+                for m in rows], True)
+    elif a == "inbox":
+        position = args.position or me["position"]
+        boxes = ("new", "cur", "done") if args.all else ("new", "cur")
+        rows = []
+        for b in boxes:
+            for m in mailbox.listing(root, position, b):
+                rows.append({"box": b, "id": m["id"], "type": m["type"], "subject": m["subject"],
+                             "from": m["from"]["position"], "state": m["state"], "claimed_by": m.get("claimed_by")})
+        _print(rows, True)
+    return 0
+
+
+# ---- courier / monitor ----------------------------------------------------
+
+def cmd_monitor(args) -> int:
+    root = core.require_root()
+    a = args.action
+    if a == "once":
+        hr.sync(root)
+        _print({"acks": courier.sweep_acks(root), "route": courier.route_all(root)}, True)
+    elif a == "run":
+        courier.monitor_loop(root)
+    elif a == "start":
+        import subprocess
+        if courier.monitor_status(root)["running"]:
+            print("The monitor is already running.")
+            return 0
+        env = dict(os.environ, ASTERISM_ROOT=str(root), PYTHONPATH=str(core.PACKAGE_ROOT / "lib"))
+        log = open(core.run_dir(root) / "monitor.log", "a")
+        p = subprocess.Popen([sys.executable, "-m", "asterism", "monitor", "run"], env=env, cwd=str(root),
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        print("Monitor started, pid %d." % p.pid)
+    elif a == "stop":
+        r = courier.monitor_stop(root)
+        print("The monitor is not running." if r is None else "Monitor stopped." if r
+              else "The monitor did not stop in time.")
+        return 0 if r is not False else 1
+    else:
+        _print(courier.monitor_status(root), True)
+    return 0
+
+
+# ---- hr -------------------------------------------------------------------
+
+def cmd_hr(args) -> int:
+    root = core.require_root()
+    a = args.action
+    if a == "list":
+        rows = registry.sessions(root, position=args.position)
+        if args.json:
+            _print({"sessions": rows, "stations": registry.load(root)["stations"]}, True)
+        else:
+            print("%-11s %-9s %-8s %-6s %-10s %s" % ("position", "state", "activity", "ctx%", "launcher", "session"))
+            for s in rows:
+                flag = " retiring" if s.get("retiring") and s.get("state") != "retired" else ""
+                flag += " stationed" if registry.is_stationed(root, s) else ""
+                print("%-11s %-9s %-8s %-6s %-10s %s%s" % (s["position"], s["state"], s.get("activity"),
+                      s.get("ctx_pct") if s.get("ctx_pct") is not None else "-", s.get("launcher"), s["id"], flag))
+    elif a == "add-position":
+        pos = hr.add_position(root, args.name, args.parent, args.duty, cap=args.cap, after=args.after,
+                              reuse=args.reuse, launcher=args.launcher, mode=args.mode, model=args.model)
+        print("Added position %s to %s." % (pos.name, core.table_name()))
+    elif a == "station":
+        hr.station(root, args.position, by=args.by, session=args.session)
+        print("Stationed: %s%s" % (args.position, " (session %s)" % args.session if args.session else ""))
+    elif a == "unstation":
+        registry.unstation(root, args.position, session=args.session)
+        print("No longer stationed: %s" % args.position)
+    elif a == "retire":
+        hr.retire(root, args.session, args.reason)
+        print("Session %s is retired." % args.session)
+    elif a == "register":
+        registry.register(root, args.session, args.position, state=args.state, launcher=args.launcher)
+        print("Registered %s -> %s" % (args.session, args.position))
+    elif a == "sync":
+        _print(hr.sync(root), True)
+    return 0
+
+
+# ---- session --------------------------------------------------------------
+
+def cmd_session(args) -> int:
+    root = core.require_root()
+    a = args.action
+    if a == "close":
+        ok, detail = launchers.do_close(root, args.session, delay=args.delay)
+        print("Closed." if ok else "No close was run: %s" % detail)
+        return 0 if ok else 1
+    tbl = table_mod.load(root)
+    if a == "spawn":
+        pos = tbl.get(args.position)
+        if pos.is_system or pos.launcher in ("script", "current"):
+            raise AsterismError("Sessions of position %s are not spawned by scripts." % pos.name)
+        sid = str(uuid.uuid4())
+        launcher = args.launcher or launchers.choose(root, pos)
+        registry.register(root, sid, pos.name, state="starting", activity="busy", launcher=launcher)
+        prompt = args.prompt or ('This session belongs to the Asterism position "%s". Run `asterism whoami` for '
+                                 "the position brief, then wait for mail." % pos.name)
+        ok, handle, detail = launchers.start(root, pos, sid, prompt, launcher)
+        if not ok:
+            registry.retire(root, sid, "spawn failed: %s" % detail[:200])
+            raise AsterismError("Spawn failed: %s" % detail)
+        registry.set_fields(root, sid, handle=handle)
+        _print({"session": sid, "position": pos.name, "launcher": launcher, "handle": handle}, True)
+    elif a == "resume":
+        s = registry.get(root, args.session)
+        if not s:
+            raise AsterismError("No such session in the registry: %s" % args.session)
+        if s.get("state") == "retired":
+            raise AsterismError("The session is retired and is not brought back.")
+        ok, handle, detail = launchers.start(root, tbl.get(s["position"]), s["id"], args.prompt or "",
+                                             s.get("launcher"), resume=True)
+        if not ok:
+            raise AsterismError("Resume failed: %s" % detail)
+        registry.set_fields(root, s["id"], state="starting", handle=handle or s.get("handle"))
+        print("Resumed %s" % s["id"])
+    return 0
+
+
+# ---- assistant ------------------------------------------------------------
+
+def cmd_assistant(args) -> int:
+    a = args.action
+    if a == "status":
+        _print(assistant.status_checked(), True)
+        return 0
+    if a == "background":
+        st = assistant.status_checked()
+        print("The current session is already a background session." if st["background"] else
+              "The current session is interactive (session ID: %s).\n%s" % (st["session"], assistant.BACKGROUND_HELP))
+        return 0
+    if a == "resume-bg":
+        print(assistant.resume_bg(args.session, core.find_root()))
+        return 0
+    root = core.require_root()
+    if a == "start":
+        sid, handle, detail = assistant.start(root, prompt=args.prompt, attach=not args.no_attach)
+        print("%s\nAssistant background session: %s (short ID %s). Attach with: claude attach %s"
+              % (detail, sid, handle, handle))
+    elif a == "handoff":
+        position = getattr(args, "position", None) or core.ASSISTANT
+        if args.op == "write":
+            p = assistant.handoff_write(root, position, core.read_text_arg(args.body, args.body_file),
+                                        os.environ.get("CLAUDE_CODE_SESSION_ID"))
+            print("Handoff note written to %s. It is injected into the new session after a compaction or /clear." % p)
+        elif args.op == "show":
+            print(assistant.handoff_read(root, position) or "(no handoff note)")
+        else:
+            print("Cleared." if assistant.handoff_clear(root, position) else "There was no handoff note.")
+    return 0
+
+
+def cmd_statusline(args) -> int:
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        data = {}
+    root = core.find_root(data.get("cwd"))
+    pct = (data.get("context_window") or {}).get("used_percentage")
+    if root is not None:
+        lifecycle.record_statusline(root, data)
+    print("context %s%%" % (int(pct) if pct is not None else "--"))
+    return 0
+
+
+def cmd_hook(args) -> int:
+    return hooks.main(args.event)
+
+
+def cmd_mcp(args) -> int:
+    from . import mcp_server
+    return mcp_server.serve()
+
+
+# ---- argument parsing -----------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="asterism", description="Asterism: command-line tool of the position-based multi-session AI workflow.")
+    p.add_argument("--version", action="version", version=core.VERSION)
+    sub = p.add_subparsers(dest="cmd", metavar="<command>")
+
+    def who(sp):
+        sp.add_argument("--as", dest="as_position", metavar="POSITION",
+                        help="when calling by hand, act as this position")
+
+    def body(sp):
+        sp.add_argument("--body", help="body text")
+        sp.add_argument("--body-file", metavar="FILE", help="read the body from a file; - means standard input")
+
+    s = sub.add_parser("init", help="put the default position table in the project root and create .asterism/")
+    s.add_argument("--root", help="project root; the current directory by default")
+    s.add_argument("--force", action="store_true", help="overwrite an existing position table")
+    s.set_defaults(fn=cmd_init)
+
+    s = sub.add_parser("table", help="show or check the position table")
+    s.add_argument("action", choices=["show", "check"])
+    s.set_defaults(fn=cmd_table)
+
+    s = sub.add_parser("whoami", help="position, superior, subordinates and open tasks of the current session")
+    who(s)
+    s.set_defaults(fn=cmd_whoami)
+
+    s = sub.add_parser("mail", help="mailbox: send, list, acknowledge, reply to the superior")
+    ms = s.add_subparsers(dest="action", metavar="<action>", required=True)
+    x = ms.add_parser("send", help="send mail to a position's mailbox (direct superior or subordinate, or hr)")
+    x.add_argument("--to", required=True, metavar="POSITION")
+    x.add_argument("--subject", required=True, metavar="SUBJECT")
+    x.add_argument("--type", default="task", choices=["task", "notice"], help="task (default) or notice")
+    x.add_argument("--force", action="store_true", help="skip the superior/subordinate check")
+    body(x); who(x)
+    x = ms.add_parser("reply", help="reply to the superior: answer the sending position and finish the task")
+    x.add_argument("id", metavar="MAIL_ID")
+    x.add_argument("--subject", metavar="SUBJECT")
+    body(x); who(x)
+    x = ms.add_parser("ack", help="acknowledge a piece of mail")
+    x.add_argument("id", metavar="MAIL_ID"); who(x)
+    x = ms.add_parser("show", help="show the full text of a piece of mail")
+    x.add_argument("id", metavar="MAIL_ID")
+    x = ms.add_parser("open", help="tasks the current session has claimed and not replied to yet"); who(x)
+    x = ms.add_parser("inbox", help="list a position's mailbox")
+    x.add_argument("--position", metavar="POSITION", help="the current position by default")
+    x.add_argument("--all", action="store_true", help="include finished mail"); who(x)
+    s.set_defaults(fn=cmd_mail)
+
+    s = sub.add_parser("monitor", help="monitor and courier: once runs one pass, run loops in the foreground, "
+                                       "start/stop/status manage the background process")
+    s.add_argument("action", choices=["once", "run", "start", "stop", "status"])
+    s.set_defaults(fn=cmd_monitor)
+
+    s = sub.add_parser("hr", help="hr: registry, stationing, retirement, adding positions")
+    hs = s.add_subparsers(dest="action", metavar="<action>", required=True)
+    x = hs.add_parser("list", help="list the registry")
+    x.add_argument("--position", metavar="POSITION"); x.add_argument("--json", action="store_true")
+    x = hs.add_parser("add-position", help="add a position (written into the position table)")
+    x.add_argument("name", metavar="NAME"); x.add_argument("--parent", required=True, metavar="SUPERIOR")
+    x.add_argument("--duty", required=True, metavar="DUTIES")
+    x.add_argument("--cap", type=int, default=1, metavar="MAX_SESSIONS")
+    x.add_argument("--after", default="close", choices=sorted(table_mod.AFTER))
+    x.add_argument("--reuse", default="resume", choices=sorted(table_mod.REUSE))
+    x.add_argument("--launcher", default="auto", choices=sorted(table_mod.LAUNCHERS))
+    x.add_argument("--mode", metavar="PERMISSION_MODE"); x.add_argument("--model", metavar="MODEL")
+    x = hs.add_parser("station", help="station a position: its sessions stay open after their tasks end")
+    x.add_argument("position", metavar="POSITION")
+    x.add_argument("--session", metavar="SESSION_ID", help="station this one session only")
+    x.add_argument("--by", metavar="POSITION", help="the position giving the order")
+    x = hs.add_parser("unstation", help="withdraw a station order")
+    x.add_argument("position", metavar="POSITION"); x.add_argument("--session", metavar="SESSION_ID")
+    x = hs.add_parser("retire", help="retire a session")
+    x.add_argument("session", metavar="SESSION_ID"); x.add_argument("--reason", default="retired manually")
+    x = hs.add_parser("register", help="register a session by hand (hooks normally do this)")
+    x.add_argument("session", metavar="SESSION_ID"); x.add_argument("position", metavar="POSITION")
+    x.add_argument("--state", default="live", choices=registry.VALID_STATES)
+    x.add_argument("--launcher", default="current")
+    hs.add_parser("sync", help="check the registry against `claude agents --json`")
+    s.set_defaults(fn=cmd_hr)
+
+    s = sub.add_parser("session", help="sessions: spawn, resume, close")
+    ss = s.add_subparsers(dest="action", metavar="<action>", required=True)
+    x = ss.add_parser("spawn", help="spawn a new session for a position")
+    x.add_argument("position", metavar="POSITION"); x.add_argument("--prompt", metavar="PROMPT")
+    x.add_argument("--launcher", choices=launchers.NAMES,
+                   help="claude-bg: background session; orca-tab: new Orca tab; tmux: new window")
+    x = ss.add_parser("resume", help="resume a closed session that is not retired")
+    x.add_argument("session", metavar="SESSION_ID"); x.add_argument("--prompt", metavar="PROMPT")
+    x = ss.add_parser("close", help="close a session's process (the conversation remains)")
+    x.add_argument("session", metavar="SESSION_ID"); x.add_argument("--delay", type=float, default=0.0, metavar="SECONDS")
+    s.set_defaults(fn=cmd_session)
+
+    s = sub.add_parser("assistant", help="assistant: background-session check, background start, handoff")
+    as_ = s.add_subparsers(dest="action", metavar="<action>", required=True)
+    as_.add_parser("status", help="whether the current session is a background session")
+    as_.add_parser("background", help="explain the official ways to move the current session to the background")
+    x = as_.add_parser("start", help="start the assistant as a background session and attach to it")
+    x.add_argument("--prompt", metavar="PROMPT")
+    x.add_argument("--no-attach", action="store_true", help="start only, do not attach")
+    x = as_.add_parser("resume-bg", help="after a session has exited, continue it in the background")
+    x.add_argument("session", metavar="SESSION_ID")
+    x = as_.add_parser("handoff", help="handoff note: write, show or clear it")
+    x.add_argument("op", choices=["write", "show", "clear"]); x.add_argument("--position", metavar="POSITION")
+    body(x)
+    s.set_defaults(fn=cmd_assistant)
+
+    s = sub.add_parser("hook", help="Claude Code hook entry point (called from hooks/hooks.json)")
+    s.add_argument("event", choices=sorted(hooks.HANDLERS))
+    s.set_defaults(fn=cmd_hook)
+    s = sub.add_parser("statusline", help="optional status line helper: records the context usage Claude Code computed")
+    s.set_defaults(fn=cmd_statusline)
+    s = sub.add_parser("mcp", help="run as an MCP server (stdio)")
+    s.set_defaults(fn=cmd_mcp)
+    return p
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "fn", None):
+        parser.print_help()
+        return 2
+    try:
+        return int(args.fn(args) or 0)
+    except AsterismError as e:
+        sys.stderr.write("asterism: %s\n" % e)
+        return 1

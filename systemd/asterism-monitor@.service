@@ -1,0 +1,22 @@
+# systemd user unit template for the Asterism monitor (optional). This repository never installs or
+# enables it for you.
+#
+# Install (the instance name is the systemd-escaped path of the project root):
+#   mkdir -p ~/.config/systemd/user
+#   cp systemd/asterism-monitor@.service ~/.config/systemd/user/
+#   edit ExecStart below and replace /path/to/asterism with the real path of this repository
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now "asterism-monitor@$(systemd-escape --path /your/project/root).service"
+[Unit]
+Description=Asterism monitor for %f
+
+[Service]
+Type=simple
+WorkingDirectory=%f
+Environment=ASTERISM_ROOT=%f
+ExecStart=/path/to/asterism/bin/asterism monitor run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
