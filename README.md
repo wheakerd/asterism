@@ -55,20 +55,37 @@ mcp/asterism.mcp.json     example MCP configuration
 systemd/                  systemd user unit template for the monitor (never installed automatically)
 tests/                    automated tests and the stubs for claude, orca and tmux
 assets/                   project icon: asterism-mark.svg, and asterism-icon.png for the plugin manifest
-.github/                  the daily Record star history workflow and its script (repository upkeep only)
+.claude-plugin/           plugin.json (the plugin manifest) and marketplace.json (this repository as a marketplace)
+.github/                  the daily Record star history workflow and its script, and the social preview image (repository upkeep only)
 docs/design.md            design notes: trade-offs, inference orders, what is unverified
                           (Chinese version: docs/design.zh-CN.md)
 ```
 
 ## Install
 
-This repository is itself a Claude Code plugin. Load it per session; nothing needs installing:
+Asterism is a Claude Code plugin, and this repository is also its marketplace. Installing it is your decision: an installed plugin is loaded in your sessions, and its hooks return at once in a project without `POSITIONS.md`.
+
+Install in one step, in a session (Claude Code 2.1.275 or later) or from a shell (2.1.292 or later):
+
+```text
+/plugin install asterism --marketplace wheakerd/asterism
+claude plugin install asterism --marketplace wheakerd/asterism
+```
+
+Or add the marketplace first, then install from it:
+
+```text
+/plugin marketplace add wheakerd/asterism
+/plugin install asterism@asterism
+```
+
+To try it without installing, load it for one session from a clone:
 
 ```bash
 claude --plugin-dir /path/to/asterism
 ```
 
-Position sessions spawned by Asterism get this argument automatically. To enable the plugin permanently, add it to your Claude Code plugin configuration yourself; that step is your decision.
+Position sessions spawned by Asterism get `--plugin-dir` automatically.
 
 To use the command line from a plain shell, add `bin/` to `PATH` or call `bin/asterism` by its full path.
 
@@ -172,6 +189,7 @@ In the tests, `claude`, `orca` and `tmux` are the stubs under `tests/stubs/`. Th
 - What real sessions do after being spawned, woken or closed has not been verified on a real machine. The tests cover that the scripts issue the right commands and that state moves correctly. The list is in section 9 of [docs/design.md](docs/design.md).
 - A session cannot run `/bg` or `/clear` itself; the user has to type them.
 - Claude Code is the only supported session runtime.
+- Installing from the marketplace has not been tried in a real session. Position sessions always get `--plugin-dir` as well, and how Claude Code treats the same plugin from an installation and from `--plugin-dir` at once has not been verified.
 - The command-line entry point lives in `bin/`. Claude Code accepts plugins with a `bin/` directory and claude.ai does not. There is no plan to publish on claude.ai, so the layout was left as it is; publishing there would mean moving the entry point elsewhere and calling it by path.
 
 ## Star history
