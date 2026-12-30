@@ -308,7 +308,7 @@ All of these need a real session. None was started during development; only stub
 - `inotify`: polling is used instead, see 1.2.
 - Installing and enabling the systemd unit: only the template `systemd/asterism-monitor@.service` is provided.
 - Other agents, such as Codex, as the runtime of position sessions: the requirements do not ask for it.
-- Publishing on claude.ai: the `bin/` directory is not accepted there, and no icon has been prepared. There is no plan to publish there.
+- Publishing on claude.ai: the `bin/` directory is not accepted there. There is no plan to publish there. (The plugin icon now exists: `assets/asterism-icon.png`, named in `plugin.json`.)
 - A free-text field in a report: decided against, see 11.3.
 - Looking for an existing issue with the same report id before filing: it would be a request to GitHub before the user has confirmed.
 - Labels on the filed issue: whether `gh issue create --label` works for a label the repository lacks, or for a reporter without the right to set labels, is [unverified]. The title starts with `[report]` instead.
