@@ -21,7 +21,7 @@ import signal
 import time
 import uuid
 
-from . import core, launchers, mailbox, registry, table as table_mod
+from . import core, issue, launchers, mailbox, registry, table as table_mod
 
 
 def waiter_alive(root, sid: str) -> bool:
@@ -195,6 +195,7 @@ def sweep_acks(root) -> list:
                     except core.AsterismError:
                         pass
                 out.append({"mail": mail["id"], "action": "gave up"})
+                issue.record(root, "courier", "delivery-gave-up")
             else:
                 mailbox.requeue(root, mail)
                 out.append({"mail": mail["id"], "action": "requeued"})
@@ -239,6 +240,7 @@ def monitor_loop(root, once=False, ticks=None) -> int:
                 route_all(root)
             except core.AsterismError as e:
                 registry.journal(root, "monitor-error", error=str(e))
+                issue.record(root, "monitor", "error", exc=e)
             n += 1
             if once or (ticks and n >= ticks):
                 break

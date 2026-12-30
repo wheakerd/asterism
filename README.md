@@ -23,9 +23,9 @@ The reasoning behind the design is in [docs/design.md](docs/design.md).
 ## Requirements
 
 - Linux x86_64. Developed on Fedora 45; any RPM-based distribution should do.
-- `python3` (standard library only, written to the 3.9 grammar; the full test suite has run on 3.13 and 3.15, and no other version has actually been run) and `bash`.
+- `python3` (standard library only, written to the 3.9 grammar; the full test suite has run on 3.12, 3.13 and 3.15, and no other version has actually been run) and `bash`.
 - Claude Code 2.1.345 or later (the `context_window` field in hook input, `asyncRewake`, background sessions).
-- Optional: Orca (to open sessions in new tabs) and tmux.
+- Optional: Orca (to open sessions in new tabs), tmux, and the GitHub CLI `gh` (to send a report about a problem in Asterism itself).
 
 There are no other dependencies and no packages to install.
 
@@ -44,19 +44,21 @@ lib/asterism/             the implementation (Python standard library)
   hooks.py                Claude Code hook handlers
   hr.py                   hr: registry upkeep, stationing, adding positions, the hr mailbox
   assistant.py            the assistant: background-session check, start, handoff
+  issue.py                Quick Issue: record problems in Asterism itself, draft a report, let the user send it
   mcp_server.py           the optional MCP server
   cli.py                  subcommands
 hooks/hooks.json          the plugin's hooks (exec form, so a plugin path with spaces works)
-skills/                   12 skill documents for agents
+skills/                   13 skill documents for agents
 templates/                default position table, config.json, claude-settings.json
 scripts/init-project.sh   set up a target project
 scripts/run-tests.sh      run the tests
 mcp/asterism.mcp.json     example MCP configuration
 systemd/                  systemd user unit template for the monitor (never installed automatically)
-tests/                    automated tests and the stubs for claude, orca and tmux
+tests/                    automated tests and the stubs for claude, orca, tmux and gh
 assets/                   project icon: asterism-mark.svg, and asterism-icon.png for the plugin manifest
 .claude-plugin/           plugin.json (the plugin manifest) and marketplace.json (this repository as a marketplace)
-.github/                  the daily Record star history workflow and its script, and the social preview image (repository upkeep only)
+.github/                  the issue form for filing a problem report by hand (ISSUE_TEMPLATE/); for repository upkeep only,
+                          the daily Record star history workflow and its script, and the social preview image
 docs/design.md            design notes: trade-offs, inference orders, what is unverified
                           (Chinese version: docs/design.zh-CN.md)
 ```
@@ -120,7 +122,8 @@ The session the user opens in this project is the assistant. Tell it what you wa
 - **Retirement**: a session whose context usage reaches 80% of the auto-compact window, or that is compacted, retires and is closed once its current tasks are finished. Nobody replaces it; a new session is created when the next task arrives. The assistant does not retire.
 - **End of task**: a session with no unanswered task is closed, and its conversation remains. A stationed position, or one whose After task is `keep`, is not closed.
 - **How sessions are opened**: in a new tab when running inside Orca, otherwise as a `claude --bg` background session. This can be set per position or per call.
-- **What it never does**: use subagents, or type keystrokes into any terminal.
+- **Problems in Asterism itself**: the error paths record them in `.asterism/issues/`, as a fixed list of fields with no free text. A report can be drafted from a record; only the user can send it. See "Report a problem in Asterism" below.
+- **What it never does**: use subagents, type keystrokes into any terminal, or send anything off the machine without the user.
 
 ## Commands
 
@@ -136,6 +139,7 @@ Every subcommand has `--help`.
 | `asterism hr list\|add-position\|station\|unstation\|retire\|register\|sync` | hr and the registry |
 | `asterism session spawn\|resume\|close` | manage sessions by hand |
 | `asterism assistant status\|background\|start\|resume-bg\|handoff` | the assistant |
+| `asterism issue list\|draft\|show\|send\|discard` | report a problem in Asterism itself; `send` only runs for the user at a terminal |
 | `asterism statusline` | optional: wire it into the status line to record the context usage Claude Code computed |
 | `asterism mcp` | run as an MCP server |
 | `asterism hook <event>` | hook entry point, called by the plugin |
@@ -157,9 +161,27 @@ Outside a session, name the position with `--as <position>`, for example `asteri
 
 `.asterism/claude-settings.json` holds the Claude Code settings shared by all position sessions; it is passed with `--settings` when they are spawned. By default it only allows the `asterism` command and leaves the permission mode alone. To adjust permissions for all of them, edit this one file, for example by adding `permissions.defaultMode` or `permissions.denyInsteadOfPrompting`. It does not affect sessions you open by hand, and it never touches the project's `.claude/settings.json`. The Permission mode column of the position table can override the mode per position.
 
+## Report a problem in Asterism (Quick Issue)
+
+When Asterism itself fails (a hook error, mail that never arrives, a session that does not spawn, an `asterism` command that crashes), a report can be filed in Asterism's own repository, the one named in `.claude-plugin/plugin.json`. It is not for problems in your project.
+
+```bash
+asterism issue list              # problems recorded in this project
+asterism issue draft [<id>]      # build the report and print its complete text; sends nothing
+asterism issue draft --component courier --symptom mail-not-delivered    # something that was not recorded
+asterism issue send [<id>]       # you, in your own terminal: read the text, type the code shown, and it is filed
+asterism issue discard <id>      # forget a report
+```
+
+- **No confidential information.** A report holds a fixed list of fields: the component, the kind of problem, the exception type, an exit code, file, line and function of each frame, and the versions of Asterism, Python, Claude Code, the OS and the kernel. It never holds an exception message, mail, task text, a transcript, a path, the project's name, an environment value, a host or user name. There is no free-text field. A redaction pass then runs over the finished text as a second layer.
+- **You decide.** An agent can record and draft. It cannot send: `asterism issue send` refuses unless a person is at an interactive terminal outside any agent session, shows the final text, and files it with `gh issue create` only after you typed the four-digit code it shows. Anything else cancels.
+- **Without `gh`.** The command prints the text and the address of the new-issue page; paste the report into the "Problem report" form there.
+
+Issues in a public repository can be read by anyone. The design, with what it does and does not guarantee, is in section 11 of [docs/design.md](docs/design.md).
+
 ## MCP server (optional)
 
-`asterism mcp` is a thin wrapper over the command line with nine tools: `mail_send`, `mail_reply`, `mail_ack`, `mail_show`, `mail_open`, `mail_inbox`, `positions`, `registry_list` and `station`. It suits sessions without the Bash tool and other agents that speak MCP. `mcp/asterism.mcp.json` is an example configuration; with `mcp` set to `true` in `config.json`, spawned position sessions get the server automatically.
+`asterism mcp` is a thin wrapper over the command line with eleven tools: `mail_send`, `mail_reply`, `mail_ack`, `mail_show`, `mail_open`, `mail_inbox`, `positions`, `registry_list`, `station`, `issue_list` and `issue_draft`. None of them sends a report. It suits sessions without the Bash tool and other agents that speak MCP. `mcp/asterism.mcp.json` is an example configuration; with `mcp` set to `true` in `config.json`, spawned position sessions get the server automatically.
 
 ## Monitor (optional)
 
@@ -182,12 +204,13 @@ PYTHONPATH=lib python3 -m unittest tests.test_asterism.Lifecycle    # one group
 claude plugin validate "$PWD"   # validate the plugin manifest (read-only, starts no session)
 ```
 
-In the tests, `claude`, `orca` and `tmux` are the stubs under `tests/stubs/`. They only record the arguments they were called with and start no real session.
+In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs/`. They only record what they were called with; no real session starts, no issue is filed and nothing reaches the network.
 
 ## Known limitations
 
 - What real sessions do after being spawned, woken or closed has not been verified on a real machine. The tests cover that the scripts issue the right commands and that state moves correctly. The list is in section 9 of [docs/design.md](docs/design.md).
 - A session cannot run `/bg` or `/clear` itself; the user has to type them.
+- `asterism issue send` has only run against a stub of `gh`. No real issue was filed during development, and the issue form was never rendered by GitHub.
 - Claude Code is the only supported session runtime.
 - Installing from the marketplace has not been tried in a real session. Position sessions always get `--plugin-dir` as well, and how Claude Code treats the same plugin from an installation and from `--plugin-dir` at once has not been verified.
 - The command-line entry point lives in `bin/`. Claude Code accepts plugins with a `bin/` directory and claude.ai does not. There is no plan to publish on claude.ai, so the layout was left as it is; publishing there would mean moving the entry point elsewhere and calling it by path.

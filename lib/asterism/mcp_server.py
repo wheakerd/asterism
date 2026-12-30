@@ -12,7 +12,7 @@ import json
 import os
 import sys
 
-from . import core, courier, hr, mailbox, registry, table as table_mod
+from . import core, courier, hr, issue, mailbox, registry, table as table_mod
 
 PROTOCOL = "2025-06-18"
 
@@ -42,6 +42,14 @@ TOOLS = {
         "registry", position=_str("only this position"))),
     "station": ("Station a position, so that its sessions stay open after their tasks end", _s(
         "station", position=_str("position", True))),
+    "issue_list": ("Problems Asterism recorded in itself in this project, and the reports drafted from them",
+                   _s("issue list")),
+    "issue_draft": ("Draft a report about a problem in Asterism itself, from allowlisted fields only, and return "
+                    "its complete text. Nothing is sent: only the user can send, from their own terminal", _s(
+                        "issue draft", id=_str("report id from issue_list; the most recent unreported problem by "
+                                               "default"),
+                        component=_str("for a problem that was not recorded: one of %s" % ", ".join(sorted(issue.COMPONENTS))),
+                        symptom=_str("for a problem that was not recorded: one of %s" % ", ".join(issue.SYMPTOMS)))),
 }
 
 
@@ -56,6 +64,10 @@ def _me(root, args):
 
 def call(name: str, args: dict) -> str:
     root = core.require_root()
+    if name == "issue_list":                     # the issue tools need no position; there is none that sends
+        return json.dumps(issue.reports(root), ensure_ascii=False)
+    if name == "issue_draft":
+        return issue.review(root, *issue.draft(root, args.get("id"), args.get("component"), args.get("symptom")))
     position, sid = _me(root, args)
     if name == "mail_send":
         m = mailbox.send(root, position, sid, args["to"], args["subject"], args["body"], type=args.get("type") or "task")

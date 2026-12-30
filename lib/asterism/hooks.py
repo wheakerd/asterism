@@ -9,7 +9,7 @@ import os
 import sys
 import time
 
-from . import assistant, core, courier, launchers, lifecycle, mailbox, registry, table as table_mod
+from . import assistant, core, courier, issue, launchers, lifecycle, mailbox, registry, table as table_mod
 
 
 def _out(obj) -> None:
@@ -80,6 +80,11 @@ def brief(root, position: str, sid: str, source: str) -> str:
         note = assistant.handoff_read(root, position)
         if note and source in ("clear", "compact", "startup", "resume", "fork"):
             lines += ["Handoff note left by the previous stretch of this conversation:", note]
+        problems = issue.pending(root)
+        if problems:
+            lines.append("Asterism recorded %d problem(s) in itself that nobody has looked at (`asterism issue "
+                         "list`). The asterism-issue skill says how to draft a report. Whether to file it is "
+                         "the user's decision, and only the user can send it." % problems)
     elif source == "compact":
         lines.append("This session has just been compacted. Under the workflow's rules it retires once the tasks "
                      "it holds are finished, and it takes no new ones.")
@@ -283,5 +288,9 @@ def main(event: str, stdin=None) -> int:
     try:
         return HANDLERS[event](root, data)
     except core.AsterismError as e:
+        issue.record(root, "hook:%s" % event, "error", exc=e)
         sys.stderr.write("asterism hook %s: %s\n" % (event, e))
         return 0 if event != "wait-mail" else 1
+    except Exception as e:                        # recorded here, where the project root is known; cli.main reports it
+        issue.mark_recorded(e, issue.record(root, "hook:%s" % event, "unhandled-exception", exc=e))
+        raise

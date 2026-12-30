@@ -23,9 +23,9 @@
 ## 运行要求
 
 - Linux x86_64。在 Fedora 45 上开发，RPM 系发行版均可。
-- `python3`（只用标准库，按 3.9 的语法写；全部测试在 3.13 和 3.15 上跑过，其余版本没有实际运行过）和 `bash`。
+- `python3`（只用标准库，按 3.9 的语法写；全部测试在 3.12、3.13 和 3.15 上跑过，其余版本没有实际运行过）和 `bash`。
 - Claude Code 2.1.345 或更高（hook 输入里的 `context_window` 字段、`asyncRewake`、后台会话）。
-- 可选：Orca（在新标签页打开会话）和 tmux。
+- 可选：Orca（在新标签页打开会话）、tmux，以及 GitHub CLI `gh`（用来发送关于 Asterism 自身问题的报告）。
 
 没有其他依赖，不需要安装任何包。
 
@@ -44,19 +44,21 @@ lib/asterism/             实现（Python 标准库）
   hooks.py                Claude Code hook 处理器
   hr.py                   hr：登记册维护、驻守、增设岗位、hr 邮箱
   assistant.py            assistant：后台会话检查、启动、交接
+  issue.py                快速 Issue：记录 Asterism 自身的问题、起草报告、交给用户发送
   mcp_server.py           可选的 MCP server
   cli.py                  子命令
 hooks/hooks.json          插件的 hook 配置（exec 形式，插件路径带空格也能用）
-skills/                   12 份给智能体用的 skill 文档
+skills/                   13 份给智能体用的 skill 文档
 templates/                默认岗位表、config.json、claude-settings.json
 scripts/init-project.sh   初始化目标项目
 scripts/run-tests.sh      运行测试
 mcp/asterism.mcp.json     MCP 配置示例
 systemd/                  监视器的 systemd 用户单元模板（不会自动安装）
-tests/                    自动化测试和 claude、orca、tmux 的替身
+tests/                    自动化测试和 claude、orca、tmux、gh 的替身
 assets/                   项目图标：asterism-mark.svg，以及插件清单用的 asterism-icon.png
 .claude-plugin/           plugin.json（插件清单）和 marketplace.json（把本仓库作为插件市场）
-.github/                  每天记录 Star 历史的工作流和它的脚本，以及分享链接的预览图（只用于仓库维护）
+.github/                  手动提交问题报告用的 issue 表单（ISSUE_TEMPLATE/）；只用于仓库维护的：
+                          每天记录 Star 历史的工作流和它的脚本，以及分享链接的预览图
 docs/design.md            设计说明：取舍、推断顺序、未核实清单（中文版是 docs/design.zh-CN.md）
 ```
 
@@ -119,7 +121,8 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 - **退役**：上下文占用到自动压缩窗口的 80%，或发生压缩的会话，做完手上的任务后退役并关闭。不补人，下次来任务再新建。`assistant` 不退役。
 - **任务结束**：名下没有未回复任务的会话会被关闭，对话保留。被指派驻守的岗位，或 After task 列填 `keep` 的岗位不关。
 - **打开方式**：在 Orca 里运行时开新标签页，否则开 `claude --bg` 后台会话。可以按岗位或按次指定。
-- **不做的事**：不用子代理；不往任何终端里敲键。
+- **Asterism 自身的问题**：出错路径把它们记在 `.asterism/issues/` 里，只有固定的一组字段，没有自由文本。可以据此起草一份报告；只有用户能把它发出去。见下面的“报告 Asterism 自身的问题”。
+- **不做的事**：不用子代理；不往任何终端里敲键；不在用户不知情时把任何东西发出本机。
 
 ## 命令
 
@@ -135,6 +138,7 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 | `asterism hr list\|add-position\|station\|unstation\|retire\|register\|sync` | hr 和登记册 |
 | `asterism session spawn\|resume\|close` | 手动管理会话 |
 | `asterism assistant status\|background\|start\|resume-bg\|handoff` | assistant |
+| `asterism issue list\|draft\|show\|send\|discard` | 报告 Asterism 自身的问题；`send` 只为坐在终端前的用户运行 |
 | `asterism statusline` | 可选：接进状态栏，记录 Claude Code 算好的上下文占用率 |
 | `asterism mcp` | 以 MCP server 方式运行 |
 | `asterism hook <事件>` | hook 入口，由插件调用 |
@@ -156,9 +160,27 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 
 `.asterism/claude-settings.json` 是所有岗位会话共用的 Claude Code 配置，拉起时通过 `--settings` 传入。默认只放行 `asterism` 命令，不改变权限模式。想统一调整权限就改这一个文件，例如加 `permissions.defaultMode` 或 `permissions.denyInsteadOfPrompting`。它不影响你自己手动打开的会话，也不会改动项目的 `.claude/settings.json`。岗位表的 Permission mode 列可以按岗位覆盖权限模式。
 
+## 报告 Asterism 自身的问题（快速 Issue）
+
+Asterism 自己出问题时（hook 报错、信一直没送到、会话拉不起来、`asterism` 命令崩溃），可以向 Asterism 自己的仓库提交一份报告，仓库地址取自 `.claude-plugin/plugin.json`。它不是用来报告你的项目里的问题的。
+
+```bash
+asterism issue list              # 本项目里记录下来的问题
+asterism issue draft [<编号>]    # 生成报告并打印完整文本；不发送任何东西
+asterism issue draft --component courier --symptom mail-not-delivered    # 报告没被记录下来的问题
+asterism issue send [<编号>]     # 由你在自己的终端里运行：看完文本，输入显示的确认码，才会提交
+asterism issue discard <编号>    # 丢弃一份报告
+```
+
+- **不含隐秘信息。** 报告只有固定的一组字段：组件、问题类别、异常类型、退出码、每一帧的文件、行号和函数，以及 Asterism、Python、Claude Code、操作系统和内核的版本。它不会包含异常消息、信件、任务内容、对话转录、路径、项目名、环境变量的值、主机名或用户名。没有自由文本字段。拼好的文本还会再过一遍脱敏，作为第二层。
+- **由你决定。** 智能体可以记录和起草，但发不出去：`asterism issue send` 只在有人坐在交互终端前、而且不在任何智能体会话里时才运行；它先显示最终文本，等你输入它给出的四位确认码之后，才用 `gh issue create` 提交。输入别的内容就是取消。
+- **没有 `gh` 时。** 命令会打印文本和新建 Issue 页面的地址，把报告粘贴进那里的“Problem report”表单即可。
+
+公开仓库里的 Issue 任何人都能看到。设计细节，以及它能保证什么、不能保证什么，见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 11 节。
+
 ## MCP server（可选）
 
-`asterism mcp` 是命令行的薄包装，提供九个工具：`mail_send`、`mail_reply`、`mail_ack`、`mail_show`、`mail_open`、`mail_inbox`、`positions`、`registry_list`、`station`。适合没有 Bash 工具的会话和其他支持 MCP 的智能体。`mcp/asterism.mcp.json` 是配置示例；把 `config.json` 的 `mcp` 设为 `true` 后，拉起的岗位会话会自动带上它。
+`asterism mcp` 是命令行的薄包装，提供十一个工具：`mail_send`、`mail_reply`、`mail_ack`、`mail_show`、`mail_open`、`mail_inbox`、`positions`、`registry_list`、`station`、`issue_list`、`issue_draft`。它们都不会发送报告。适合没有 Bash 工具的会话和其他支持 MCP 的智能体。`mcp/asterism.mcp.json` 是配置示例；把 `config.json` 的 `mcp` 设为 `true` 后，拉起的岗位会话会自动带上它。
 
 ## 监视器（可选）
 
@@ -181,12 +203,13 @@ PYTHONPATH=lib python3 -m unittest tests.test_asterism.Lifecycle    # 只跑一�
 claude plugin validate "$PWD"   # 校验插件清单（只读，不会启动会话）
 ```
 
-测试里 `claude`、`orca`、`tmux` 都是 `tests/stubs/` 下的替身，只记录被调用的参数，不会拉起任何真实会话。
+测试里 `claude`、`orca`、`tmux`、`gh` 都是 `tests/stubs/` 下的替身，只记录被调用的内容；不会拉起任何真实会话，不会提交任何 Issue，也不访问网络。
 
 ## 已知限制
 
 - 真实会话被拉起、唤醒、关闭之后的表现还没有在真机上验证过。测试覆盖的是脚本调用了正确的命令、状态流转正确。清单见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节。
 - 会话不能自己执行 `/bg` 和 `/clear`，这两步需要用户来敲。
+- `asterism issue send` 只对着 `gh` 的替身运行过。开发期间没有提交过真实的 Issue，issue 表单也没有被 GitHub 渲染过。
 - 只支持 Claude Code 作为会话运行时。
 - 从插件市场安装还没有在真实会话里试过。岗位会话总会同时带上 `--plugin-dir`，同一个插件既已安装、又经 `--plugin-dir` 加载时 Claude Code 怎么处理，还没有核实。
 - 命令行入口放在 `bin/` 目录。Claude Code 接受带 `bin/` 的插件，claude.ai 不接受。目前不打算发布到 claude.ai，所以没有调整结构；要发布到那里的话，需要把入口移到别的目录并按路径调用。
