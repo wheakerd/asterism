@@ -533,13 +533,13 @@ Notes on a few of them:
 
 ### 12.4 The Orca CLI is never executed
 
-On a Linux desktop `/usr/bin/orca` is GNOME's screen reader, a Python script that starts speaking when it is run [measured: read, not run, on the development machine]. The Orca CLI is installed as `orca-ide`; inside an Orca terminal `ORCA_CLI_COMMAND` names Orca's own shim for it, and the directory of that shim comes first on `PATH` [measured, Orca 1.4.326]. `core.tool("orca")` returns what `ASTERISM_ORCA_BIN` or `ORCA_CLI_COMMAND` names, and the bare name `orca` when neither is set. In a shell outside Orca that bare name is the screen reader.
+On a Linux desktop `/usr/bin/orca` is GNOME's screen reader, a Python script that starts speaking when it is run [measured: read, not run, on the development machine]. The Orca CLI is installed as `orca-ide`; inside an Orca terminal `ORCA_CLI_COMMAND` names Orca's own shim for it, and the directory of that shim comes first on `PATH` [measured, Orca 1.4.326]. `core.tool("orca")` returns what `ASTERISM_ORCA_BIN` or `ORCA_CLI_COMMAND` names, and `orca-ide` when neither is set. It never returns the bare name `orca`, which in a shell outside Orca is the screen reader. (Before version 0.3.0 it fell back to that bare name, so a launcher or the monitor running outside an Orca terminal could start the screen reader.)
 
 So `doctor`:
 
-- takes as the Orca CLI what `ASTERISM_ORCA_BIN` or `ORCA_CLI_COMMAND` names, and never the bare name as a fallback;
+- takes as the Orca CLI what `ASTERISM_ORCA_BIN` or `ORCA_CLI_COMMAND` names, otherwise `orca-ide` on `PATH`, and never the bare name `orca`;
 - executes no candidate at all. It resolves the path and reads the start of the file. A Python script that carries the header of the Orca project or imports the `orca` package is reported as the screen reader, also when a variable names it;
-- compares that with what the launchers would run. When neither variable is set and the launchers would fall back to a bare name other than `orca-ide`, it says so, says what that name is on this machine, and names `orca-ide` if that is on `PATH`. This is `missing` when the Orca CLI is required and a `warning` when it is not, because `asterism session spawn --launcher orca-tab` would still reach it.
+- compares that with what the launchers would run. They run `orca-ide` when neither variable is set; should they ever resolve to another bare name, `doctor` says so, says what that name is on this machine, and names `orca-ide` if that is on `PATH`. That is `missing` when the Orca CLI is required and a `warning` when it is not, because `asterism session spawn --launcher orca-tab` would still reach it.
 
 Recognising the screen reader by its content is a guard, not a proof: a build of it that looks different would not be recognised. That is why nothing is executed either way.
 

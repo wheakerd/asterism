@@ -242,7 +242,7 @@ def _orca(uses) -> dict:
                         "%s is the GNOME Orca screen reader, not the Orca CLI; it was not run" % path,
                         "Set ORCA_CLI_COMMAND to the Orca CLI.%s" % other)
         return item(READY, "%s (`%s` on PATH)" % (path, ORCA_IDE))
-    # Neither variable names the Orca CLI, so the launchers fall back to a bare name that is not `orca-ide`.
+    # Defensive: core.tool falls back to `orca-ide`; if it ever returned another bare name, say what that is.
     used_path = _which(used)
     if used_path is None:
         reach = "which is not on PATH"

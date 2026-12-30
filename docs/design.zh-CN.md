@@ -533,13 +533,13 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 ### 12.4 Orca CLI 从不被执行
 
-在 Linux 桌面上，`/usr/bin/orca` 是 GNOME 的屏幕阅读器，一个 Python 脚本，一运行就开始朗读【实测：在开发机上读过这个文件，没有运行】。Orca CLI 安装成 `orca-ide`；在 Orca 终端里，`ORCA_CLI_COMMAND` 指向 Orca 自己为它准备的垫片，垫片所在的目录排在 `PATH` 最前面【实测，Orca 1.4.326】。`core.tool("orca")` 返回 `ASTERISM_ORCA_BIN` 或 `ORCA_CLI_COMMAND` 指向的命令，两个都没设置时返回裸名字 `orca`。在 Orca 之外的 shell 里，这个裸名字就是屏幕阅读器。
+在 Linux 桌面上，`/usr/bin/orca` 是 GNOME 的屏幕阅读器，一个 Python 脚本，一运行就开始朗读【实测：在开发机上读过这个文件，没有运行】。Orca CLI 安装成 `orca-ide`；在 Orca 终端里，`ORCA_CLI_COMMAND` 指向 Orca 自己为它准备的垫片，垫片所在的目录排在 `PATH` 最前面【实测，Orca 1.4.326】。`core.tool("orca")` 返回 `ASTERISM_ORCA_BIN` 或 `ORCA_CLI_COMMAND` 指向的命令，两个都没设置时返回 `orca-ide`。它从不返回裸名字 `orca`，因为在 Orca 之外的 shell 里，这个裸名字就是屏幕阅读器。（0.3.0 之前它会退回到这个裸名字，所以在 Orca 终端之外运行的启动器或监视器可能启动屏幕阅读器。）
 
 所以 `doctor`：
 
-- 只把 `ASTERISM_ORCA_BIN` 或 `ORCA_CLI_COMMAND` 指向的命令当作 Orca CLI，从不退回到那个裸名字；
+- 把 `ASTERISM_ORCA_BIN` 或 `ORCA_CLI_COMMAND` 指向的命令当作 Orca CLI，没有设置时用 `PATH` 里的 `orca-ide`，从不用裸名字 `orca`；
 - 不执行任何候选命令。它只解析出路径，读文件的开头。带有 Orca 项目文件头、或者导入了 `orca` 包的 Python 脚本会被报告为屏幕阅读器，哪怕是变量指向的；
-- 把这个结果和启动器实际会运行的命令对比。两个变量都没设置、启动器会退回到 `orca-ide` 以外的裸名字时，它会明说，说出这个名字在这台机器上是什么；如果 `PATH` 里有 `orca-ide`，也会一并指出。Orca CLI 是必需的时候这算 `missing`，不是必需的时候算 `warning`，因为 `asterism session spawn --launcher orca-tab` 仍然会碰到它。
+- 把这个结果和启动器实际会运行的命令对比。两个变量都没设置时启动器运行的是 `orca-ide`；万一它们解析成别的裸名字，`doctor` 会明说，说出这个名字在这台机器上是什么；如果 `PATH` 里有 `orca-ide`，也会一并指出。Orca CLI 是必需的时候这算 `missing`，不是必需的时候算 `warning`，因为 `asterism session spawn --launcher orca-tab` 仍然会碰到它。
 
 靠文件内容认出屏幕阅读器只是一道防护，不是证明：换一种长相的构建就认不出来。这也是无论如何都不执行的原因。
 
