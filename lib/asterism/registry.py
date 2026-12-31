@@ -2,16 +2,23 @@
 busy, and its context usage. Maintained by hr, which is automation.
 
 Session state:
-  starting  spawned, its SessionStart has not arrived yet
+  starting  spawned or resumed, its SessionStart has not arrived yet
   live      the process is running
   closed    the process is gone, the conversation remains and can be brought back with --resume
   retired   retired: takes no new tasks and is never brought back
+
+A session that scripts spawn has a spawn token. For an interactive launcher the token is the session ID,
+which `claude --session-id` accepts. `claude --bg` picks the session ID itself, so a background session is
+registered under its token first (`pending`) and re-keyed to its real ID by adopt() as soon as that is
+known. "spawns" maps every token to the session that runs it now; "holds" counts the failed starts of a
+position. See docs/design.md 4.2 and 3.7.
 """
 from __future__ import annotations
 
 import json
+import os
 
-from . import core
+from . import core, mailbox
 
 VALID_STATES = ("starting", "live", "closed", "retired")
 
@@ -25,6 +32,8 @@ def load(root) -> dict:
     data.setdefault("version", 1)
     data.setdefault("sessions", {})
     data.setdefault("stations", {})
+    data.setdefault("spawns", {})
+    data.setdefault("holds", {})
     return data
 
 
@@ -50,6 +59,24 @@ def journal(root, event: str, **fields) -> None:
 
 def get(root, sid):
     return load(root)["sessions"].get(sid)
+
+
+def _current(data, key):
+    """The record of the session that is current for a session ID or a spawn token: the token's session,
+    then along the succession chain."""
+    by_id = data["sessions"]
+    sid = data["spawns"].get(key, key)
+    seen = set()
+    while sid in by_id and by_id[sid].get("successor") and sid not in seen:
+        seen.add(sid)
+        sid = by_id[sid]["successor"]
+    return by_id.get(sid)
+
+
+def current(root, key):
+    """Like get, for a session ID or a spawn token, following a replacement (/clear, a copy) to the session
+    that holds the position now."""
+    return _current(load(root), key) if key else None
 
 
 def sessions(root, position=None, states=None):
@@ -85,14 +112,143 @@ def register(root, sid, position, **fields) -> dict:
 
 
 def set_fields(root, sid, **fields):
+    """Update a session. sid may be the spawn token of a session that has got its real ID in the meantime."""
     def fn(data):
-        s = data["sessions"].get(sid)
+        s = data["sessions"].get(sid) or data["sessions"].get(data["spawns"].get(sid))
         if s is None:
             return None
         s.update(fields)
         s["updated"] = core.iso()
         return dict(s)
     return update(root, fn)
+
+
+def caller(root, env=None, follow=False):
+    """(session ID, record) of the session a command was started from; the record is None when the registry
+    does not know it. The session ID in the environment comes first. A session that is not registered under
+    it (a background session whose SessionStart has not run) is found through its spawn token. With follow,
+    for a process that outlives /clear, the token and the succession chain win over an ID gone stale."""
+    env = os.environ if env is None else env
+    data = load(root)
+    ids = [env.get("CLAUDE_CODE_SESSION_ID"), env.get("ASTERISM_SESSION")]     # the second: spawned by 0.3.0
+    held = _current(data, env["ASTERISM_SPAWN"]) if env.get("ASTERISM_SPAWN") else None
+    if follow and held:
+        return held["id"], held
+    for sid in ids:
+        rec = (_current(data, sid) if follow else data["sessions"].get(sid)) if sid else None
+        if rec:
+            return rec["id"], rec
+    if held:
+        return held["id"], held
+    return next((sid for sid in ids if sid), None), None
+
+
+def remove(root, sid):
+    """Forget a session that never came to exist: a spawn that failed, or one that never started. Returns
+    the removed record."""
+    def fn(data):
+        s = data["sessions"].pop(sid, None)
+        for token in [t for t, cur in data["spawns"].items() if cur == sid]:
+            del data["spawns"][token]
+        return s
+    return update(root, fn)
+
+
+def adopt(root, token, sid, pid=None, reason="replaced", **fields):
+    """Session `sid` runs spawn `token` from now on. Returns (record, how):
+
+      "bound"      the spawn was registered under its token and now has its real session ID
+      "succeeded"  sid replaces the session that ran the spawn before (/clear, or a copy Claude Code made)
+      "same"       sid already was that session
+      None         nothing was adopted: the registry does not know the token, or the session that runs it is
+                   alive as another process (a session that merely inherited the token is not the position)
+
+    Mail claimed by or assigned to the earlier ID moves to sid under the same lock that claim_mail takes, so
+    mail is never left on an ID that no session has."""
+    if pid is not None:
+        fields = dict(fields, pid=pid)
+
+    def fn(data, fields=fields):
+        by_id = data["sessions"]
+        cur = _current(data, token)
+        if cur is None or (sid in by_id and cur["id"] != sid):
+            return None, None
+        if cur["id"] == sid:
+            cur.update(fields)
+            cur["updated"] = core.iso()
+            return dict(cur), "same"
+        old = cur["id"]
+        if cur.get("pending"):
+            del by_id[old]
+            cur.update(id=sid, pending=False)
+            rec, how = cur, "bound"
+        else:
+            other = cur.get("pid") not in (None, pid) and core.pid_alive(cur.get("pid"))
+            if cur.get("state") == "live" and other:
+                return None, None
+            rec = {"id": sid, "position": cur["position"], "state": "starting", "activity": "idle",
+                   "created": core.iso(), "launcher": cur.get("launcher"), "handle": cur.get("handle"),
+                   "pid": None, "ctx_pct": None, "ctx_tokens": None, "compacted": False, "retiring": False,
+                   "stationed": cur.get("stationed", False), "pending": False, "spawn": cur.get("spawn"),
+                   "settings": cur.get("settings"), "successor_of": old}
+            if cur.get("state") == "retired":         # a retired session that comes back stays retired
+                rec.update(retiring=True, retire_reason=cur.get("retire_reason"))
+                fields = dict(fields, state="retired")
+            else:
+                cur.update(state="retired", retiring=True, retire_reason=reason, activity="idle")
+            cur.update(successor=sid, updated=core.iso())
+            how = "succeeded"
+        rec.update(fields)
+        rec["updated"] = core.iso()
+        by_id[sid] = rec
+        data["spawns"][token] = sid
+        mailbox.repoint(root, rec["position"], old, sid)
+        return dict(rec), how
+    rec, how = update(root, fn)
+    if how in ("bound", "succeeded"):
+        journal(root, "adopt", session=sid, position=rec.get("position"), spawn=token, how=how,
+                launcher=rec.get("launcher"), **({"successor_of": rec["successor_of"]} if how == "succeeded" else {}))
+    return rec, how
+
+
+def claim_mail(root, mail: dict, key):
+    """Claim mail for the session that is current for a session ID or spawn token. It takes the lock adopt()
+    takes, so a spawn that gets its real ID at this very moment still ends up holding the mail."""
+    with core.locked(_path(root)):
+        cur = _current(load(root), key)
+        return mailbox.claim(root, mail, cur["id"] if cur else key)
+
+
+def hold(root, position):
+    """The record of a position's failed starts, or None."""
+    return load(root)["holds"].get(position)
+
+
+def hold_failed(root, position, **fields) -> dict:
+    """Count one more failed start of a position. Returns the hold; "failures" is the count in a row."""
+    def fn(data):
+        h = data["holds"].setdefault(position, {"failures": 0, "notified": False, "since": core.iso()})
+        h["failures"] = int(h.get("failures") or 0) + 1
+        h.update(fields)
+        h["last"] = core.iso()
+        return dict(h)
+    return update(root, fn)
+
+
+def hold_update(root, position, **fields):
+    def fn(data):
+        h = data["holds"].get(position)
+        if h is not None:
+            h.update(fields)
+        return dict(h) if h is not None else None
+    return update(root, fn)
+
+
+def hold_clear(root, position):
+    """Forget a position's failed starts. Returns the hold that was there, or None."""
+    if position not in load(root)["holds"]:
+        return None
+    return update(root, lambda data: data["holds"].pop(position, None))
 
 
 def retire(root, sid, reason: str):

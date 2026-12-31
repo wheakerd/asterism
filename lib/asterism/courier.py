@@ -5,8 +5,13 @@ mail and delivers it.
 The monitor (monitor_loop) loops over three jobs: sync the registry, run the courier, and requeue mail that
 was delivered but never acknowledged.
 
+A position whose sessions fail to start is not tried on every pass: launchers.held says when the next try
+is due, and after `spawn_max_attempts` failures in a row the courier stops until `asterism session retry`
+(docs/design.md 3.7).
+
 How a session is picked (docs/design.md 3.2):
-  1. a reply goes back to the original session (affinity); another one takes it only if that one retired
+  1. a reply goes back to the original session (affinity), or to the session that holds its place now;
+     another one takes it only if that one retired
   2. a session of the position that is idle and has no open task
   3. when the position's Reuse is resume, the most recently closed session that is not retired
   4. a new session, while the position is below its session limit
@@ -19,7 +24,6 @@ from __future__ import annotations
 import os
 import signal
 import time
-import uuid
 
 from . import core, issue, launchers, mailbox, registry, table as table_mod
 
@@ -29,19 +33,13 @@ def waiter_alive(root, sid: str) -> bool:
     return core.pid_alive(data.get("pid"))
 
 
-def _successor(by_id: dict, sid):
-    """Follow the /clear succession chain to the session that is current now."""
-    seen = set()
-    while sid in by_id and by_id[sid].get("successor") and sid not in seen:
-        seen.add(sid)
-        sid = by_id[sid]["successor"]
-    return by_id.get(sid)
-
-
 def _pick(root, pos, mail, sess):
     """Returns ("session", session) | ("spawn", None) | ("wait", None)."""
     by_id = {s["id"]: s for s in sess}
-    aff = _successor(by_id, mail.get("affinity")) if mail.get("affinity") else None
+    # the session the sender named, or whichever session holds its place now: its real ID after a background
+    # spawn, its successor after /clear or after a copy Claude Code made
+    aff = registry.current(root, mail["affinity"]) if mail.get("affinity") else None
+    aff = by_id.get(aff["id"]) if aff else None
     if aff and aff.get("state") != "retired" and aff.get("position") == pos.name:
         return "session", aff
     cands = [s for s in sess if registry.eligible(s)]
@@ -81,46 +79,47 @@ def _deliver(root, pos, mail, kind, target, cfg, actions, self_sid=None):
         actions.append(rec)
         registry.journal(root, "deliver", **rec)
 
+    def failed(action, res, **kw):
+        note(action, launcher=res["launcher"], cause=res["cause"], detail=res["detail"][:200],
+             advice=res["advice"], **kw)
+
+    def claim(key):
+        """Claim for the session that holds this ID or spawn token now; returns the ID it was claimed for."""
+        return (registry.claim_mail(root, mail, key) or {}).get("claimed_by") or key
+
     if kind == "wait":
         note("wait", reason="no session available and the position is at its session limit")
         return
-    if kind == "spawn":
-        sid = str(uuid.uuid4())
-        launcher = launchers.choose(root, pos, cfg)
-        registry.register(root, sid, pos.name, state="starting", activity="busy", launcher=launcher)
-        ok, handle, detail = launchers.start(root, pos, sid, _first_prompt(pos, mail), launcher)
-        if not ok:
-            registry.retire(root, sid, "spawn failed: %s" % detail[:200])
-            note("spawn failed", session=sid, launcher=launcher, detail=detail[:200])
-            return
-        registry.set_fields(root, sid, handle=handle)
-        mailbox.claim(root, mail, sid)
-        note("spawned", session=sid, launcher=launcher, handle=handle)
-        return
     s = target
+    if kind == "spawn" or s.get("state") == "closed":
+        why = launchers.held(root, pos.name)     # failed starts are not repeated on every pass
+        if why:
+            note("wait", reason=why, **({"session": s["id"]} if s else {}))
+            return
+    if kind == "spawn":
+        res = launchers.spawn(root, pos, _first_prompt(pos, mail), cfg=cfg)
+        if not res["ok"]:
+            failed("spawn failed", res)
+            return
+        note("spawned", session=claim(res["session"]), launcher=res["launcher"], handle=res["handle"])
+        return
     sid = s["id"]
     if s.get("state") == "closed":
-        launcher = s.get("launcher")
-        ok, handle, detail = launchers.start(root, pos, sid, mailbox.render(mail), launcher, resume=True)
-        if not ok:
-            note("resume failed", session=sid, detail=detail[:200])
+        res = launchers.resume(root, pos, s, mailbox.render(mail))
+        if not res["ok"]:
+            failed("resume failed", res, session=sid)
             return
-        registry.set_fields(root, sid, state="starting", activity="busy", handle=handle or s.get("handle"))
-        mailbox.claim(root, mail, sid)
-        note("resumed", session=sid, launcher=launcher)
+        note("resumed", session=claim(sid), launcher=res["launcher"])
         return
     if mail["to"].get("session") != sid:
         mail = mailbox.assign(root, mail, sid)
     if sid == self_sid:
         note("assigned")                         # the caller is this very session; it claims the mail itself
     elif s.get("state") == "live" and s.get("activity") == "idle" and not waiter_alive(root, sid):
-        ok, handle = launchers.wake(root, pos, s, mailbox.render(mail))
+        ok, _ = launchers.wake(root, pos, s, mailbox.render(mail))
         if ok:
-            fields = {"activity": "busy"}
-            if handle:
-                fields["handle"] = handle
-            registry.set_fields(root, sid, **fields)
-            mailbox.claim(root, mail, sid)
+            sid = claim(sid)                     # a copy that Claude Code started holds the position by now
+            registry.set_fields(root, sid, activity="busy")
             note("woken", session=sid)
         else:
             note("assigned, waiting for the session to claim it", session=sid)
@@ -141,7 +140,8 @@ def route_all(root, self_sid=None) -> list:
             return bool(pos and (pos.is_system or pos.launcher == "script"))
         # script-run positions (hr) go first: handling their mail produces replies, and those replies must be
         # routed in this same pass whatever the alphabetical order of the position names is
-        names = sorted(mailbox.positions_with_mail(root), key=lambda n: not by_script(n))
+        # the assistant goes last: a failed start earlier in the pass sends it a notice
+        names = sorted(mailbox.positions_with_mail(root), key=lambda n: (not by_script(n), n == core.ASSISTANT))
         for name in names:
             pos = tbl.positions.get(name)
             if pos is None:

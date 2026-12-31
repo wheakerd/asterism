@@ -12,7 +12,8 @@ asterism session spawn <position>                       # spawn a new session fo
 asterism session spawn <position> --launcher orca-tab   # choose how it is opened
 asterism session resume <session ID> --prompt <prompt>  # resume a closed session that is not retired
 asterism session close <session ID>                     # close the process; the conversation remains
-asterism hr list                                        # see which sessions exist
+asterism session retry <position>                       # after failed starts: forget them and deliver the waiting mail now
+asterism hr list                                        # see which sessions exist, and which positions are on hold
 ```
 
 ## Launchers
@@ -23,7 +24,20 @@ asterism hr list                                        # see which sessions exi
 | `orca-tab` | runs in a new Orca tab; see `asterism-orca-tab` |
 | `tmux` | a new tmux window |
 
-When a position's Launcher is `auto`: inside Orca a new tab is opened, otherwise a background session.
+When a position's Launcher is `auto`: inside Orca a new tab is opened, otherwise a background session. Inside a background session `auto` is always a background session.
+
+## Session IDs
+
+Claude Code assigns the ID of a background session itself. Such a session is spawned under a spawn token and shows in `asterism hr list` under that token, marked "no session ID yet", until its real ID is known; that takes a moment at most. Use the ID `asterism hr list` shows, never one you made up. A session in an Orca tab or a tmux window keeps the ID it was started with. A closed background session is resumed with `claude --bg --resume <session ID>` and no other flag, because any flag makes Claude Code start a copy under a new ID; `asterism session resume` does that for you.
+
+## When a session cannot be started
+
+The mail stays in the position's mailbox, and nothing is left in the registry. `asterism mail send` prints why and what to do, and the assistant gets a notice.
+
+- The workspace was never trusted (`claude --bg` refuses it), Orca does not know the project as a workspace, or a command is missing: these are conditions of the environment. They are not recorded as problems in Asterism, and the fix is the user's. `asterism doctor` checks the first and the last beforehand.
+- Anything else is recorded as a problem in Asterism itself (see `asterism-issue`).
+
+The courier does not try again on every delivery. It waits `spawn_retry_seconds` (60 by default), twice as long after every further failure, and stops after `spawn_max_attempts` failures in a row (5 by default). When the cause is fixed, run `asterism session retry <position>`.
 
 ## Reuse
 

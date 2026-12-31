@@ -5,9 +5,11 @@ description: The monitor - a background process that checks mailboxes on a timer
 
 # The monitor
 
-The monitor loops over three jobs: sync the registry (a session whose process is gone is marked closed), requeue mail that was not acknowledged in time, and run the courier.
+The monitor loops over three jobs: sync the registry (a session whose process is gone is marked closed; a spawn that never became a session is dropped and its mail requeued), requeue mail that was not acknowledged in time, and run the courier.
 
-It is optional: sending mail and every session's hooks already run the courier. The monitor makes redelivery after a crashed session faster, and it notices sessions stuck on a permission prompt and tells their superior.
+It is optional: sending mail and every session's hooks already run the courier. The monitor makes redelivery after a crashed session faster, and it tells a session's superior when `claude agents` lists that session as waiting.
+
+That notice repeats what the listing says and no more. A session listed as `blocked` is not necessarily at a permission prompt: one that ended its turn saying it could not go on is listed the same way. Look at the session (`claude attach <short ID>`, `claude logs <short ID>`) before assuming a prompt.
 
 ```bash
 asterism monitor status    # is it running

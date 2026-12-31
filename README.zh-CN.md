@@ -115,15 +115,17 @@ asterism doctor --root /path/to/project    # 指定项目
 asterism doctor --json                     # 同一份报告，给脚本用
 ```
 
-`doctor` 只回答一个问题：Asterism 的预期行为能不能在这里运行？它只读。不写任何文件，不安装任何东西，不启动任何服务和会话，也不访问网络。它只运行一条命令 `claude --version`；其余的都靠在 `PATH` 里找命令或者读文件得出。
+`doctor` 只回答一个问题：Asterism 的预期行为能不能在这里运行？它只读。不写任何文件，不安装任何东西，不启动任何服务和会话，也不访问网络。它只运行一条命令 `claude --version`；其余的都靠在 `PATH` 里找命令或者读文件得出。其中一个文件是 Claude Code 自己的配置文件（`~/.claude.json`）：`doctor` 只读里面记录“项目的工作区是否被信任过”的那一个键，文件里的其他内容一概不报告，也从不写这个文件。
 
 每项检查的结果是 `ready`（就绪）、`missing`（缺失）或 `warning`（警告）之一，附带观察到的值；不是就绪时还附带修复办法。每项检查要么是必需的（required），要么是可选的（optional）。
 
 **就绪（ready）的定义：没有任何一项必需的检查是 `missing`。** `warning` 不改变结论，可选检查的 `missing` 也不改变结论。结论为就绪时 `asterism doctor` 以 0 退出，否则以 1 退出。不在项目里时只检查机器，结论里会写明。
 
 - **环境**，必需：Linux、x86_64、Python 3.9 或更高且 `PATH` 里有 `python3`、`bash`、Claude Code 2.1.345 或更高，以及 Asterism 自己的插件文件。发行版不属于 RPM 系只是警告，没有 `git` 也只是警告。
-- **可选组件**，对照项目来判断：有岗位会从当前环境开 Orca 标签页（`orca-tab` 启动器，或者在 Orca 里的 `auto`），或者 `doctor` 本身运行在 Orca 终端里（那里空闲的 `assistant` 会话靠它唤醒）时，Orca CLI 是必需的；有岗位用 `tmux` 启动器时，`tmux` 是必需的。`gh` 和 systemd 用户会话从来不是必需的。没有项目时这四项都是可选的。
+- **可选组件**，对照项目来判断：有岗位会从当前环境开 Orca 标签页（`orca-tab` 启动器，或者在 Orca 里的 `auto`）时，Orca CLI 是必需的；有岗位用 `tmux` 启动器时，`tmux` 是必需的。`gh` 和 systemd 用户会话从来不是必需的。没有项目时这四项都是可选的。
 - **项目**，必需：岗位表存在，并且 `asterism table check` 查不出问题；`.asterism/` 存在并且可写；`config.json` 和 `claude-settings.json` 有效；每个岗位都有邮箱；`.asterism/.gitignore` 忽略了运行时状态。这里不存在的东西都是 `asterism init` 会建立的：再运行一次就能补上，不会覆盖任何文件。文件存在但内容不对时要手动改，它的 `fix:` 一行会说明怎么改。项目不在 git 仓库里只是警告。
+- **工作区信任**（Workspace trust），必需：Claude Code 里有这个项目的信任记录。工作区从没被信任过时，`claude --bg` 拒绝启动会话，而脚本没法替你接受信任提示。这项检查是 `missing` 时，在项目里运行一次 `claude` 并接受提示。只有项目上层的某个目录有记录时是警告，因为这对 `claude --bg` 意味着什么还没有验证过。
+- **Orca 工作区**（Orca workspace），只有岗位会开 Orca 标签页时才列出：`orca-tab` 启动器要求项目是 Orca 已知的工作区。这一点只有 Orca CLI 说得清，而 `doctor` 从不运行它，所以它总是一条写明“没有检查”的警告。
 
 Orca CLI 指的是 `ORCA_CLI_COMMAND` 指向的那个命令（Orca 在它自己的终端里会设置这个变量），没有设置时是 `PATH` 里的 `orca-ide`。Asterism 从不运行裸名字 `orca`：在 Linux 上，它同时也是 GNOME 的屏幕阅读器，一运行就开始朗读。`doctor` 用同样的方式找 Orca CLI，不执行任何候选命令；找不到 `orca-ide`、或者找到的是屏幕阅读器时，它会报告出来。
 
@@ -137,6 +139,8 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 /path/to/asterism/bin/asterism assistant start  # 或者：让 assistant 一开始就是后台会话，并自动接入
 ```
 
+第一次用普通方式打开时，Claude Code 会显示这个项目的信任提示；在那里接受它。`asterism assistant start` 和每个岗位会话都要求这件事已经做过：工作区从没被信任过时，`claude --bg` 不会启动。
+
 用户在这个项目里打开的会话就是 `assistant`。把请求告诉它，它会发信给 `manager`；`manager`、`supervisor`、`lead`、`staff` 的会话由投递员按需拉起。
 
 ## 工作方式
@@ -147,7 +151,8 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 - **登记册**：`.asterism/registry.json`，由 hook 自动维护；`.asterism/journal.jsonl` 是只追加的流水账。
 - **退役**：上下文占用到自动压缩窗口的 80%，或发生压缩的会话，做完手上的任务后退役并关闭。不补人，下次来任务再新建。`assistant` 不退役。
 - **任务结束**：名下没有未回复任务的会话会被关闭，对话保留。被指派驻守的岗位，或 After task 列填 `keep` 的岗位不关。
-- **打开方式**：在 Orca 里运行时开新标签页，否则开 `claude --bg` 后台会话。可以按岗位或按次指定。
+- **打开方式**：在 Orca 里运行时开新标签页，否则开 `claude --bg` 后台会话。可以按岗位或按次指定。后台会话的 ID 由 Claude Code 自己分配，所以这种会话先在一个拉起令牌名下拉起，一旦知道真实 ID 就登记到真实 ID 名下。
+- **会话启动不了的时候**：信留在邮箱里等着，登记册里什么都不留。工作区未信任、项目不是 Orca 已知的工作区、命令不存在，这些是环境条件：会告诉你该怎么办，不记成问题。投递员隔一段越来越长的时间再试，连续失败 `spawn_max_attempts` 次后停止；原因排除之后，用 `asterism session retry <岗位>` 让它重新开始。
 - **Asterism 自身的问题**：出错路径把它们记在 `.asterism/issues/` 里，只有固定的一组字段，没有自由文本。可以据此起草一份报告；只有用户能把它发出去。见下面的“报告 Asterism 自身的问题”。
 - **不做的事**：不用子代理；不往任何终端里敲键；不在用户不知情时把任何东西发出本机。
 
@@ -164,7 +169,7 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 | `asterism mail send\|reply\|ack\|show\|open\|inbox` | 邮箱 |
 | `asterism monitor once\|run\|start\|stop\|status` | 投递员和监视器 |
 | `asterism hr list\|add-position\|station\|unstation\|retire\|register\|sync` | hr 和登记册 |
-| `asterism session spawn\|resume\|close` | 手动管理会话 |
+| `asterism session spawn\|resume\|close\|retry` | 手动管理会话；`retry` 在启动失败之后投递这个岗位积压的信 |
 | `asterism assistant status\|background\|start\|resume-bg\|handoff` | assistant |
 | `asterism issue list\|draft\|show\|send\|discard` | 报告 Asterism 自身的问题；`send` 只为坐在终端前的用户运行 |
 | `asterism statusline` | 可选：接进状态栏，记录 Claude Code 算好的上下文占用率 |
@@ -184,6 +189,8 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 | `launcher` | `auto` | 默认打开方式：`auto`、`claude-bg`、`orca-tab` 或 `tmux` |
 | `ack_timeout_seconds` | 300 | 已送出但没确认的信多久后重投 |
 | `max_attempts` | 3 | 一封信最多投递几次 |
+| `spawn_retry_seconds` | 60 | 某个岗位的会话启动失败后，投递员等多久再试；之后每连续失败一次，等待时间翻倍 |
+| `spawn_max_attempts` | 5 | 连续启动失败这么多次之后，投递员不再为这个岗位尝试，直到运行 `asterism session retry <岗位>` |
 | `mcp` | false | 拉起岗位会话时是否带上 MCP server |
 
 `.asterism/claude-settings.json` 是所有岗位会话共用的 Claude Code 配置，拉起时通过 `--settings` 传入。默认只放行 `asterism` 命令，不改变权限模式。想统一调整权限就改这一个文件，例如加 `permissions.defaultMode` 或 `permissions.denyInsteadOfPrompting`。它不影响你自己手动打开的会话，也不会改动项目的 `.claude/settings.json`。岗位表的 Permission mode 列可以按岗位覆盖权限模式。
@@ -212,7 +219,7 @@ asterism issue discard <编号>    # 丢弃一份报告
 
 ## 监视器（可选）
 
-监视器不是必需的。它让会话崩溃后的重投更及时，并把卡在权限确认上的会话报告给上级。
+监视器不是必需的。它让会话崩溃后的重投更及时，并在 `claude agents` 把某个会话列为在等待时通知它的上级。通知只转述列表里写的内容；被列为 `blocked` 的会话不一定是卡在权限提示上。
 
 ```bash
 asterism monitor start      # 后台启动
@@ -231,11 +238,11 @@ PYTHONPATH=lib python3 -m unittest tests.test_asterism.Lifecycle    # 只跑一�
 claude plugin validate "$PWD"   # 校验插件清单（只读，不会启动会话）
 ```
 
-测试里 `claude`、`orca`、`tmux`、`gh` 都是 `tests/stubs/` 下的替身，只记录被调用的内容；不会拉起任何真实会话，不会提交任何 Issue，也不访问网络。
+测试里 `claude`、`orca`、`tmux`、`gh` 都是 `tests/stubs/` 下的替身。它们记录被调用的内容；`claude` 替身还记着它“启动”过的后台会话，好按实测到的 Claude Code 2.1.352 的行为作答：带 `--bg` 时忽略 `--session-id`，自己分配会话 ID，带参数恢复后台会话时另起副本，在 `claude agents --json` 里列出自己的会话。不会拉起任何真实会话，不会提交任何 Issue，也不访问网络。
 
 ## 已知限制
 
-- 在 Claude Code 2.1.352 上，用 `claude-bg` 启动器拉起的岗位会话目前还完不成任务：Claude Code 会忽略 Asterism 为后台会话预先选定的会话 ID，带着参数恢复后台会话又会另起一个新 ID 的副本。2026-12-31 的真实会话验证结果和缺陷清单见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节。
+- 在 Claude Code 2.1.352 上，0.3.0 版里用 `claude-bg` 启动器拉起的岗位会话完不成任务：Claude Code 会忽略 Asterism 为后台会话预先选定的会话 ID，带着参数恢复后台会话又会另起一个新 ID 的副本。这两点连同那次运行发现的其他缺陷都已在代码里修复，并由自动化测试覆盖，但测试用的是替身。修复还没有用真实会话重新验证，在那之前 `claude-bg` 仍应视为未经证实。2026-12-31 的真实会话验证结果和缺陷清单（含每条缺陷改了什么）见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节。
 - 会话不能自己执行 `/bg` 和 `/clear`，这两步需要用户来敲。
 - `asterism issue send` 只对着 `gh` 的替身运行过。开发期间没有提交过真实的 Issue，issue 表单也没有被 GitHub 渲染过。
 - 只支持 Claude Code 作为会话运行时。

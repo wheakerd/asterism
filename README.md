@@ -116,15 +116,17 @@ asterism doctor --root /path/to/project    # name the project
 asterism doctor --json                     # the same report for a script
 ```
 
-`doctor` answers one question: can Asterism's expected behavior run here? It only reads. It writes no file, installs nothing, starts no service and no session, and asks nothing of the network. The one command it runs is `claude --version`; everything else is answered by finding a command on `PATH` or by reading a file.
+`doctor` answers one question: can Asterism's expected behavior run here? It only reads. It writes no file, installs nothing, starts no service and no session, and asks nothing of the network. The one command it runs is `claude --version`; everything else is answered by finding a command on `PATH` or by reading a file. One of those files is Claude Code's own configuration file (`~/.claude.json`): `doctor` reads the single key that records whether the project's workspace was trusted, reports nothing else from it and never writes it.
 
 Every check ends as `ready`, `missing` or `warning`, with what was observed and, when it is not ready, how to fix it. A check is required or optional.
 
 **Ready means that no required check is `missing`.** A `warning` does not change the result, and neither does an optional check that is `missing`. `asterism doctor` exits with 0 when the result is ready and with 1 when it is not. Outside a project only the machine is checked, and the result says so.
 
 - **Environment**, required: Linux, x86_64, Python 3.9 or later with `python3` on `PATH`, `bash`, Claude Code 2.1.345 or later, and Asterism's own plugin files. A distribution outside the RPM family is a warning, and so is a missing `git`.
-- **Optional components**, judged against the project: the Orca CLI is required when a position opens in an Orca tab from this environment (the `orca-tab` launcher, or `auto` inside Orca) or when `doctor` runs in an Orca terminal, where an idle assistant session is woken through it; `tmux` is required when a position uses the `tmux` launcher. `gh` and a systemd user session are never required. Without a project all four are optional.
+- **Optional components**, judged against the project: the Orca CLI is required when a position opens in an Orca tab from this environment (the `orca-tab` launcher, or `auto` inside Orca); `tmux` is required when a position uses the `tmux` launcher. `gh` and a systemd user session are never required. Without a project all four are optional.
 - **Project**, required: the position table exists and `asterism table check` finds no problem in it; `.asterism/` exists and can be written to; `config.json` and `claude-settings.json` are valid; every position has a mailbox; `.asterism/.gitignore` ignores the runtime state. What is absent here is what `asterism init` creates: running it again adds it and overwrites nothing. A file that exists but is wrong has to be corrected by hand, and its `fix:` line says how. A project outside a git repository is a warning.
+- **Workspace trust**, required: Claude Code has a trust record for the project. `claude --bg` refuses to start a session in a workspace that was never trusted, and no script can accept the trust prompt for you. When the check is `missing`, run `claude` in the project once and accept the prompt. A record that only a folder above the project has is a warning, because what that means for `claude --bg` has not been verified.
+- **Orca workspace**, listed only when a position opens in an Orca tab: the `orca-tab` launcher needs the project to be a workspace Orca knows. Only the Orca CLI can tell, and `doctor` never runs it, so this is always a warning that says it was not checked.
 
 The Orca CLI is what `ORCA_CLI_COMMAND` names (Orca sets that variable in its own terminals), otherwise `orca-ide` on `PATH`. Asterism never runs the bare name `orca`: on Linux that is also GNOME's screen reader, which starts speaking when it is run. `doctor` resolves the Orca CLI the same way and executes no candidate; it reports when `orca-ide` is missing, or when the command found is the screen reader.
 
@@ -138,6 +140,8 @@ claude --plugin-dir /path/to/asterism           # the ordinary way
 /path/to/asterism/bin/asterism assistant start  # or: start the assistant as a background session and attach to it
 ```
 
+The first time, the ordinary way shows Claude Code's trust prompt for the project; accept it there. `asterism assistant start` and every position session need that to have happened: `claude --bg` does not start in a workspace that was never trusted.
+
 The session the user opens in this project is the assistant. Tell it what you want and it sends mail to the manager; the courier spawns manager, supervisor, lead and staff sessions as they are needed.
 
 ## How it works
@@ -148,7 +152,8 @@ The session the user opens in this project is the assistant. Tell it what you wa
 - **The registry**: `.asterism/registry.json`, kept up to date by the hooks. `.asterism/journal.jsonl` is an append-only journal.
 - **Retirement**: a session whose context usage reaches 80% of the auto-compact window, or that is compacted, retires and is closed once its current tasks are finished. Nobody replaces it; a new session is created when the next task arrives. The assistant does not retire.
 - **End of task**: a session with no unanswered task is closed, and its conversation remains. A stationed position, or one whose After task is `keep`, is not closed.
-- **How sessions are opened**: in a new tab when running inside Orca, otherwise as a `claude --bg` background session. This can be set per position or per call.
+- **How sessions are opened**: in a new tab when running inside Orca, otherwise as a `claude --bg` background session. This can be set per position or per call. Claude Code assigns the ID of a background session itself, so such a session is spawned under a spawn token and registered under its real ID as soon as that is known.
+- **When a session cannot be started**: the mail waits in the mailbox and nothing is left in the registry. An untrusted workspace, a project Orca does not know as a workspace or a missing command is a condition of the environment: you are told what to do, and no problem is recorded. The courier tries again after a growing wait and stops after `spawn_max_attempts` failures in a row; `asterism session retry <position>` starts it again once the cause is fixed.
 - **Problems in Asterism itself**: the error paths record them in `.asterism/issues/`, as a fixed list of fields with no free text. A report can be drafted from a record; only the user can send it. See "Report a problem in Asterism" below.
 - **What it never does**: use subagents, type keystrokes into any terminal, or send anything off the machine without the user.
 
@@ -165,7 +170,7 @@ Every subcommand has `--help`.
 | `asterism mail send\|reply\|ack\|show\|open\|inbox` | mailboxes |
 | `asterism monitor once\|run\|start\|stop\|status` | the courier and the monitor |
 | `asterism hr list\|add-position\|station\|unstation\|retire\|register\|sync` | hr and the registry |
-| `asterism session spawn\|resume\|close` | manage sessions by hand |
+| `asterism session spawn\|resume\|close\|retry` | manage sessions by hand; `retry` delivers a position's waiting mail after failed starts |
 | `asterism assistant status\|background\|start\|resume-bg\|handoff` | the assistant |
 | `asterism issue list\|draft\|show\|send\|discard` | report a problem in Asterism itself; `send` only runs for the user at a terminal |
 | `asterism statusline` | optional: wire it into the status line to record the context usage Claude Code computed |
@@ -185,6 +190,8 @@ Outside a session, name the position with `--as <position>`, for example `asteri
 | `launcher` | `auto` | default launcher: `auto`, `claude-bg`, `orca-tab` or `tmux` |
 | `ack_timeout_seconds` | 300 | how long delivered mail may stay unacknowledged before it is redelivered |
 | `max_attempts` | 3 | how many times one piece of mail is delivered at most |
+| `spawn_retry_seconds` | 60 | how long the courier waits after a session of a position failed to start before it tries again; twice as long after every further failure in a row |
+| `spawn_max_attempts` | 5 | after this many failed starts in a row the courier stops trying for the position, until `asterism session retry <position>` |
 | `mcp` | false | whether spawned position sessions also get the MCP server |
 
 `.asterism/claude-settings.json` holds the Claude Code settings shared by all position sessions; it is passed with `--settings` when they are spawned. By default it only allows the `asterism` command and leaves the permission mode alone. To adjust permissions for all of them, edit this one file, for example by adding `permissions.defaultMode` or `permissions.denyInsteadOfPrompting`. It does not affect sessions you open by hand, and it never touches the project's `.claude/settings.json`. The Permission mode column of the position table can override the mode per position.
@@ -213,7 +220,7 @@ Issues in a public repository can be read by anyone. The design, with what it do
 
 ## Monitor (optional)
 
-The monitor is not required. It makes redelivery after a crashed session faster and reports sessions stuck on a permission prompt to their superior.
+The monitor is not required. It makes redelivery after a crashed session faster, and it tells a session's superior when `claude agents` lists that session as waiting. The notice repeats what the listing says; a session listed as `blocked` is not necessarily at a permission prompt.
 
 ```bash
 asterism monitor start      # start in the background
@@ -232,11 +239,11 @@ PYTHONPATH=lib python3 -m unittest tests.test_asterism.Lifecycle    # one group
 claude plugin validate "$PWD"   # validate the plugin manifest (read-only, starts no session)
 ```
 
-In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs/`. They only record what they were called with; no real session starts, no issue is filed and nothing reaches the network.
+In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs/`. They record what they were called with, and the `claude` stub keeps a list of the background sessions it "started", so that it answers the way Claude Code 2.1.352 was measured to: it ignores `--session-id` with `--bg`, assigns the session ID itself, starts a copy when a background session is resumed with flags, and lists its sessions in `claude agents --json`. No real session starts, no issue is filed and nothing reaches the network.
 
 ## Known limitations
 
-- On Claude Code 2.1.352, position sessions started with the `claude-bg` launcher cannot finish a task yet: Claude Code ignores the session ID Asterism picks for a background session, and resuming one with flags starts a copy under a new ID. The real-session results of 2026-12-31 and the list of defects are in section 9 of [docs/design.md](docs/design.md).
+- On Claude Code 2.1.352, position sessions started with the `claude-bg` launcher could not finish a task in version 0.3.0: Claude Code ignores the session ID Asterism picked for a background session, and resuming one with flags starts a copy under a new ID. Both are fixed in the code, together with the other defects of that run, and the fix is covered by the automated tests, which use stubs. It has not been verified with real sessions again yet, so `claude-bg` is unproven until it has. The real-session results of 2026-12-31 and the list of defects, with what was changed for each, are in section 9 of [docs/design.md](docs/design.md).
 - A session cannot run `/bg` or `/clear` itself; the user has to type them.
 - `asterism issue send` has only run against a stub of `gh`. No real issue was filed during development, and the issue form was never rendered by GitHub.
 - Claude Code is the only supported session runtime.

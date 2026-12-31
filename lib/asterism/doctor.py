@@ -8,6 +8,11 @@ Nothing is changed: no file is written, nothing is installed, no service and no 
 nothing is asked of the network. One external command is run, `claude --version`. Everything else is
 answered by finding a command on PATH or by reading a file. The Orca CLI in particular is never executed:
 on Linux the name `orca` is also GNOME's screen reader, which starts speaking when it is run.
+
+One file outside the project is read: Claude Code's own configuration file, for the one fact whether the
+project's workspace was trusted. Nothing else from it is reported, it is never written, and no trust prompt
+is ever accepted here. What cannot be established by reading is reported as a warning that says so, never
+as ready (docs/design.md 12.7).
 """
 from __future__ import annotations
 
@@ -88,7 +93,38 @@ def _is_screen_reader(path) -> bool:
 
 
 def in_orca() -> bool:
-    return bool(os.environ.get("ORCA_TERMINAL_HANDLE") or os.environ.get("ORCA_WORKTREE_ID"))
+    return core.in_orca()
+
+
+def trust_record(root):
+    """Whether Claude Code has a trust record for the workspace at root. Returns (state, where):
+
+      "own"      projects[<root>].hasTrustDialogAccepted is true                     where: the path
+      "above"    no record of its own, and a folder above it has one                 where: that folder
+      "home"     root is the home directory, whose trust Claude Code never saves     where: the path
+      "none"     the file was read and holds no record for root or a folder above    where: None
+      "unknown"  the file could not be read                                          where: why
+
+    Only that one key is looked at. The file is opened for reading and nothing else in it is returned."""
+    value, why = _read_json(core.claude_config_path())
+    if why or not isinstance(value, dict):
+        return "unknown", why or "is not a JSON object"
+    projects = value.get("projects") if isinstance(value.get("projects"), dict) else {}
+
+    def accepted(path) -> bool:
+        entry = projects.get(str(path))
+        return isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
+
+    given, real = Path(os.path.abspath(str(root))), Path(os.path.realpath(str(root)))
+    for path in (real, given):
+        if accepted(path):
+            return "own", str(path)
+    if str(real) == os.path.realpath(os.path.expanduser("~")):
+        return "home", str(real)
+    for path in list(real.parents) + list(given.parents):
+        if accepted(path):
+            return "above", str(path)
+    return "none", None
 
 
 # ---- environment ----------------------------------------------------------
@@ -203,11 +239,9 @@ def _orca(uses) -> dict:
     if uses is not None:
         if uses.get("orca-tab"):
             reasons.append("the orca-tab launcher opens %s" % ", ".join(uses["orca-tab"]))
-        if os.environ.get("ORCA_TERMINAL_HANDLE"):
-            reasons.append("an idle assistant session inside Orca is woken with `orca orchestration send`")
     required = bool(reasons)
     if uses is None:
-        note = "Only the orca-tab launcher and waking an assistant session inside Orca need it."
+        note = "Only the orca-tab launcher needs it."
     elif required:
         note = "Needed here: %s." % "; ".join(reasons)
     else:
@@ -349,6 +383,8 @@ def config_problems(cfg: dict):
         "wait_max_seconds": (positive, "a positive number"),
         "monitor_interval_seconds": (positive, "a positive number"),
         "close_delay_seconds": (lambda v: number(v) and v >= 0, "a number, 0 or more"),
+        "spawn_retry_seconds": (positive, "a positive number"),
+        "spawn_max_attempts": (lambda v: whole(v) and v >= 1, "a whole number, 1 or more"),
         "mcp": (lambda v: isinstance(v, bool), "true or false"),
     }
     problems = ["`%s` must be %s, not %s" % (key, want, json.dumps(cfg[key], ensure_ascii=True)[:40])
@@ -457,6 +493,60 @@ def _ignored(st, init_fix) -> dict:
     return _item("project", "gitignore", name, READY, "%s ignores %s" % (path, ", ".join(need)))
 
 
+def _trust(root) -> dict:
+    """Whether the project's workspace was trusted. Sessions that scripts start cannot answer the trust
+    prompt: `claude --bg` refuses an untrusted workspace, and an interactive session waits at the prompt."""
+    name, config, where = "Workspace trust", core.claude_config_path(), shlex.quote(str(root))
+    once = ("Run `claude` in %s once, accept the trust prompt and exit. `doctor` never accepts it and never "
+            "writes %s." % (where, config))
+    state, found = trust_record(root)
+    if state == "own":
+        return _item("project", "workspace-trust", name, READY, "Claude Code has a trust record for %s (in %s)"
+                     % (found, config))
+    if state == "above":
+        return _item("project", "workspace-trust", name, WARNING,
+                     "no trust record for %s itself; a folder above it has one: %s" % (root, found),
+                     note="Claude Code's own messages say that a trusted folder above covers the folders in it. "
+                          "Whether `claude --bg` starts a session here on that ground was not verified with a "
+                          "real session.",
+                     fix="To be sure, run `claude` in %s once: when it shows no trust prompt, the folder above "
+                         "covers it; when it does, accept it." % where)
+    if state == "home":
+        return _item("project", "workspace-trust", name, MISSING,
+                     "%s is the home directory, and Claude Code never saves trust for it" % found,
+                     note="`claude --bg` refuses to start a session in a workspace that is not trusted.",
+                     fix="Use a project directory below the home directory as the project root.")
+    if state == "none":
+        return _item("project", "workspace-trust", name, MISSING,
+                     "no trust record for %s or a folder above it in %s" % (root, config),
+                     note="`claude --bg` refuses to start a session in a workspace that was never trusted "
+                          "(measured on Claude Code 2.1.352), and an interactive session waits at the trust "
+                          "prompt, which a session started by a script cannot answer.",
+                     fix=once)
+    return _item("project", "workspace-trust", name, WARNING,
+                 "could not be established: %s %s" % (config, found),
+                 note="Claude Code records there which workspaces were trusted. `claude --bg` refuses to start "
+                      "a session in a workspace that was never trusted.",
+                 fix="If the project was never opened in Claude Code: %s%s" % (once[0].lower(), once[1:]))
+
+
+def _orca_workspace(root, uses):
+    """The orca-tab launcher needs the project to be a workspace Orca knows. Only the Orca CLI can tell,
+    and doctor never executes it, so this is a warning that says so, never ready. None when no position
+    opens in an Orca tab."""
+    users = (uses or {}).get("orca-tab")
+    if not users:
+        return None
+    return _item("project", "orca-workspace", "Orca workspace", WARNING,
+                 "not checked: whether Orca knows %s as a workspace" % root, required=False,
+                 note="The orca-tab launcher opens %s with `orca terminal create --worktree path:<project>`, "
+                      "which Orca refuses with `selector_not_found` for a project it does not know as a workspace. "
+                      "Only the Orca CLI can tell, and `doctor` never executes it." % ", ".join(users),
+                 fix="Look for the project in the workspaces Orca lists (`%s worktree ps --json`, run by you), "
+                     "and add it to Orca if it is absent. Or choose another launcher: claude-bg or tmux."
+                     % ORCA_IDE)
+
+
 def _uses(root, tbl):
     """({launcher: [positions]}, whether any of them came from `auto`) for the positions scripts spawn,
     as resolved in the environment of this command."""
@@ -507,11 +597,17 @@ def project(root):
         seen = "; ".join("%s: %s" % (name, ", ".join(uses[name])) for name in sorted(uses))
         note = None
         if auto:
+            here = ("a background session, where inherited Orca markers do not count, so claude-bg"
+                    if os.environ.get("CLAUDE_JOB_DIR") else
+                    "inside Orca, so orca-tab" if in_orca() else "not inside Orca, so claude-bg")
             note = ("`auto` was resolved for the environment of this command, which is %s. A session started "
-                    "elsewhere resolves it for its own environment."
-                    % ("inside Orca, so orca-tab" if in_orca() else "not inside Orca, so claude-bg"))
+                    "elsewhere resolves it for its own environment." % here)
         out.append(_item("project", "launchers", "Launchers in use", READY,
                          seen or "no position is spawned by scripts", required=False, note=note))
+    out.append(_trust(root))
+    workspace = _orca_workspace(root, uses)
+    if workspace:
+        out.append(workspace)
     resolved = root.resolve()
     repo = next((d for d in [resolved, *resolved.parents] if (d / ".git").exists()), None)
     if repo is not None:

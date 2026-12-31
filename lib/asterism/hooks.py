@@ -1,6 +1,10 @@
 """Claude Code hook handlers, called from hooks/hooks.json as `asterism hook <event>` with JSON on stdin.
 
 When the project has no position table, every handler does nothing.
+
+Who a session is (docs/design.md 4.2 and 4.4): its session ID is looked up in the registry. A session that is
+not there and carries a spawn token (ASTERISM_SPAWN, from the settings file of a spawn) takes the place the
+launcher registered for that token. A session with neither is one the user opened.
 """
 from __future__ import annotations
 
@@ -20,10 +24,20 @@ def _context(event: str, text: str) -> None:
     _out({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
 
 
+REGISTRATION_WAIT_SECONDS = 15    # how long the mail waiter waits for session-start, which runs beside it
+
+
 def _identify(root, data):
     sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
     rec = registry.get(root, sid) if sid else None
     return sid, (rec or {}).get("position") or os.environ.get("ASTERISM_POSITION"), rec
+
+
+def _job_id():
+    """The short ID of this background session, which `claude stop` takes: the name of its job directory
+    (CLAUDE_JOB_DIR, set in background sessions only). None in an interactive session."""
+    job = os.environ.get("CLAUDE_JOB_DIR")
+    return os.path.basename(job.rstrip("/")) or None if job else None
 
 
 def _claim_assigned(root, position, sid):
@@ -97,10 +111,23 @@ def session_start(root, data) -> int:
         return 0
     source = data.get("source") or "startup"
     pid = int(os.environ.get("CLAUDE_PID") or os.getppid())
+    job = _job_id()
     fields = {"state": "live", "activity": "idle", "pid": pid, "cwd": data.get("cwd"),
-              "transcript": data.get("transcript_path"),
-              "kind": "background" if os.environ.get("CLAUDE_JOB_DIR") else "interactive"}
-    if rec is None:
+              "transcript": data.get("transcript_path"), "kind": "background" if job else "interactive",
+              "pending": False}
+    token = os.environ.get("ASTERISM_SPAWN")
+    held_by = registry.current(root, token) if rec is None and token else None
+    if held_by is not None:
+        # A session that scripts spawned, here under an ID the registry has not seen: a background session,
+        # whose ID Claude Code assigned, or the session after /clear, or a copy Claude Code made on resume.
+        # It takes the place registered for its spawn token, and the mail held for that place.
+        took = dict(fields, handle=job) if job and held_by.get("launcher") == "claude-bg" else fields
+        rec, how = registry.adopt(root, token, sid, reason="cleared by /clear" if source == "clear" else
+                                  "continued as another session (%s)" % source, **took)
+        if rec is None:
+            return 0          # the spawn's session is alive as another process: this one only inherited the token
+        position = rec["position"]
+    elif rec is None:
         prev = None
         if source == "clear":       # /clear: same process, new session ID; inherit the old position and tasks
             same = [s for s in registry.sessions(root) if s.get("pid") == pid and s["id"] != sid
@@ -112,20 +139,25 @@ def session_start(root, data) -> int:
                           stationed=prev.get("stationed", False))
             registry.set_fields(root, prev["id"], state="retired", retiring=True, successor=sid,
                                 retire_reason="cleared by /clear")
-            for m in mailbox.listing(root, position, "cur"):
-                if m.get("claimed_by") == prev["id"]:
-                    m2 = {k: v for k, v in m.items() if not k.startswith("_")}
-                    m2["claimed_by"] = sid
-                    m2["to"]["session"] = sid
-                    core.write_json(m["_path"], m2)
+            mailbox.repoint(root, position, prev["id"], sid)
+        elif job and (token or os.environ.get("ASTERISM_POSITION")):
+            # A background session that carries a position and that the registry does not know (its entry was
+            # dropped as never started, or the registry was reset). Only a spawn's settings file sets these
+            # variables, so it is a session scripts spawned, never one the user opened.
+            fields.update(launcher="claude-bg", handle=job, spawn=token)
         else:
-            position = position or core.ASSISTANT    # a session the user opened is the assistant
-            fields.update(launcher="current", handle=os.environ.get("ORCA_TERMINAL_HANDLE"))
+            # A session the user opened: the assistant, unless the user named a position. Scripts neither
+            # close nor wake it, and no terminal handle is taken from the environment: a background session
+            # inherits the Orca markers of an unrelated terminal (docs/design.md 9, item 18).
+            position = position or core.ASSISTANT
+            fields.update(launcher="current", handle=None)
     if position not in table_mod.load(root).positions:
         return 0
     if rec and rec.get("state") == "retired":
         fields.pop("state")                       # a retired session that someone reopens stays retired
-    registry.register(root, sid, position, **fields)
+    rec = registry.register(root, sid, position, **fields)
+    if rec.get("launcher") in launchers.NAMES:
+        registry.hold_clear(root, position)       # a session that scripts started has shown up: starts work again
     if source == "compact" and position != core.ASSISTANT:
         registry.set_fields(root, sid, compacted=True, retiring=True, retire_reason="compacted")
         registry.journal(root, "retiring", session=sid, position=position, reason="compacted")
@@ -191,11 +223,13 @@ def stop(root, data) -> int:
         return 0
     if mailbox.open_tasks(root, position, sid):
         return 0                                  # the task is not over (say, waiting for a reply): stay open
+    scripted = rec.get("launcher") in launchers.NAMES     # scripts never close a session the user opened
     if rec.get("retiring"):
         registry.retire(root, sid, rec.get("retire_reason") or "retirement condition met")
-        launchers.schedule_close(root, sid)
-    elif registry.is_stationed(root, rec) or table_mod.load(root).get(position).after == "keep":
-        pass                                      # stationed, or the table says keep: stay open
+        if scripted:
+            launchers.schedule_close(root, sid)
+    elif not scripted or registry.is_stationed(root, rec) or table_mod.load(root).get(position).after == "keep":
+        pass                                      # the user's own, stationed, or the table says keep: stay open
     else:
         registry.set_fields(root, sid, state="closed", closed_reason="task finished")
         registry.journal(root, "closed-after-task", session=sid, position=position)
@@ -207,6 +241,13 @@ def wait_mail(root, data) -> int:
     """The in-session monitor (an asyncRewake hook): watch for mail assigned to this session, claim it and
     wake the session with exit code 2."""
     sid, position, rec = _identify(root, data)
+    deadline = time.time() + REGISTRATION_WAIT_SECONDS
+    while not rec and sid and time.time() < deadline:
+        # At SessionStart this hook runs beside session-start, which registers the session (a background
+        # session only gets its place in the registry there). Give it a moment instead of leaving the
+        # session without a waiter until its first turn ends.
+        time.sleep(0.2)
+        sid, position, rec = _identify(root, data)
     if not rec:
         return 0
     cfg = core.load_config(root)
