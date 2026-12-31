@@ -44,7 +44,7 @@ MAX_BODY = 16000        # hard cap on the body of a report, in characters
 # The tests check that they match the hook handlers, the launchers and the subcommands that really exist.
 
 HOOK_EVENTS = ("session-start", "prompt-submit", "stop", "wait-mail", "pre-compact", "session-end",
-               "permission-request")
+               "permission-request", "permission-denied", "pre-tool", "tool-batch")
 LAUNCHERS = ("claude-bg", "orca-tab", "tmux", "current")
 CLI_COMMANDS = ("init", "doctor", "table", "whoami", "mail", "monitor", "hr", "session", "assistant", "issue",
                 "statusline", "mcp")
@@ -364,7 +364,7 @@ def _os_release() -> dict:
 def environment(root) -> dict:
     """The facts a report carries about the machine. The only command it runs is `claude --version`."""
     cfg = core.load_config(root)
-    rc, out, _ = core.run_cmd([core.tool("claude"), "--version"], timeout=20)
+    rc, out, _ = core.run_cmd([core.tool("claude"), "--version"], timeout=20, env=core.clean_env())
     version = re.match(r"\s*(\d+\.\d+\.\d+)", out or "") if rc == 0 else None
     osr = _os_release()
     kernel = re.match(r"\d+\.\d+(?:\.\d+)?(?:-\d+)?", platform.release())

@@ -156,12 +156,16 @@ def ack(root, mail_id: str, session_id=None) -> dict:
     return _finish(root, m) if m["type"] != "task" else m
 
 
-def requeue(root, mail: dict, clear_assignment=True) -> dict:
-    """cur -> new: requeue after a failed delivery or an acknowledgement timeout."""
+def requeue(root, mail: dict, clear_assignment=True, refund=False) -> dict:
+    """cur -> new: requeue after a failed delivery or an acknowledgement timeout. With refund, the delivery
+    is not counted: the session it was claimed for never came to exist, or never came back, so the mail
+    was not delivered to anybody, and `max_attempts` is about deliveries."""
     src = Path(mail["_path"])
     dst = box(root, mail["to"]["position"], "new") / src.name
     m = _clean(mail)
     m.update(state="new", claimed_by=None, delivered_at=None, delivered_ts=None)
+    if refund:
+        m["attempts"] = max(0, int(m.get("attempts") or 0) - 1)
     if clear_assignment:
         m["to"]["session"] = None
     _write(src, m)
@@ -170,17 +174,18 @@ def requeue(root, mail: dict, clear_assignment=True) -> dict:
     return m
 
 
-def release(root, position: str, session_id: str, tasks=False) -> int:
+def release(root, position: str, session_id: str, tasks=False, refund=False) -> int:
     """Take a position's mail back from a session that is gone: what it claimed and never acknowledged goes
     back into the queue, and what was assigned to it and not claimed loses the assignment. With tasks, the
-    tasks it acknowledged and never answered go back too (a session that is never coming back). Returns how
-    many pieces of mail were touched."""
+    tasks it acknowledged and never answered go back too (a session that is never coming back). With
+    refund, the delivery of what it never acknowledged is not counted (requeue). Returns how many pieces of
+    mail were touched."""
     n = 0
     for m in listing(root, position, "cur"):
         if m.get("claimed_by") != session_id:
             continue
         if m.get("state") == "delivered" or (tasks and m.get("type") == "task"):
-            requeue(root, m)
+            requeue(root, m, refund=refund and m.get("state") == "delivered")
             n += 1
     for m in listing(root, position, "new"):
         if (m.get("to") or {}).get("session") == session_id:
@@ -214,6 +219,18 @@ def open_tasks(root, position: str, session_id: str):
             if m.get("type") == "task" and m.get("claimed_by") == session_id]
 
 
+def sent_open(root, position: str, session_id: str):
+    """Tasks a session sent that are not answered yet: a session that has one is waiting for a reply."""
+    out = []
+    for name in positions_with_mail(root):
+        for b in ("new", "cur"):
+            for m in listing(root, name, b):
+                frm = m.get("from") or {}
+                if m.get("type") == "task" and frm.get("position") == position and frm.get("session") == session_id:
+                    out.append(m)
+    return out
+
+
 def reply(root, mail_id: str, from_position: str, from_session, body: str, subject=None,
           force=False) -> dict:
     """Reply to the superior: the reply goes to the sending position's mailbox, preferably to the session
@@ -239,6 +256,14 @@ def reply(root, mail_id: str, from_position: str, from_session, body: str, subje
     return rep
 
 
+# Said wherever a session reads how mail works: the position brief, the end of every task, and what
+# `asterism mail send` prints. A session that waits for a reply inside a command does not get it sooner:
+# mail reaches a session at the end of its turn, or between two tool calls (docs/design.md 3.3).
+AFTER_SENDING = ("After sending mail to another position, end the turn: the reply is delivered into this session "
+                 "by itself and wakes it. A command that waits or polls for it (a loop, `sleep`, a background "
+                 "watcher) does not bring it sooner and is refused.")
+
+
 def render(mail: dict) -> str:
     """Render mail as text for the model. Statements, not commands."""
     frm, to = mail["from"], mail["to"]
@@ -249,9 +274,10 @@ def render(mail: dict) -> str:
         lines.append("In reply to: %s" % mail["in_reply_to"])
     lines += ["", mail.get("body") or "", ""]
     if mail["type"] == "task":
-        lines.append("This is a task. Acknowledge it with `asterism mail ack %s`. When the work is done, reply "
-                     "to the superior with `asterism mail reply %s --body-file <file>`; the reply ends the task."
-                     % (mail["id"], mail["id"]))
+        lines.append("This is a task. Acknowledge it with `asterism mail ack %s`. When the work is done, or "
+                     "cannot be done, reply to the superior with `asterism mail reply %s --body \"<text>\"`; the "
+                     "reply ends the task. The text goes into the command itself, so no file has to be written "
+                     "first (`--body-file <file>` reads a longer one). %s" % (mail["id"], mail["id"], AFTER_SENDING))
     else:
         lines.append("Acknowledge it with `asterism mail ack %s`." % mail["id"])
     return "\n".join(lines)

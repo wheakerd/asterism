@@ -42,6 +42,8 @@ GROWTH = 1.25                     # a session hands over only when its context h
 OVERDUE_SECONDS = 60              # how long a handover may be overdue before `hr sync` settles it
 CARRY_WAIT_SECONDS = 10           # how long a prompt typed during a handover waits for `asterism assistant start`
 STARTING_SECONDS = 20             # how long a session that is being resumed is waited for before it is attached to
+MOVE_WAIT_SECONDS = 600           # how long the view opened for an assistant that moves to the background waits
+                                  # for the move: the turn in which it was asked for has to end first
 
 
 def status(env=None) -> dict:
@@ -262,7 +264,8 @@ def handover_schedule(root, sid: str, hid: str, delay=None) -> None:
     if os.environ.get("ASTERISM_SYNC_CLOSE") == "1":   # for tests: run synchronously
         handover_run(root, sid, hid)
         return
-    env = dict(os.environ, ASTERISM_ROOT=str(root), PYTHONPATH=str(core.PACKAGE_ROOT / "lib"))
+    # not part of the session whose hook starts it: closing that session does not end it (launchers.reap)
+    env = dict(core.clean_env(), ASTERISM_ROOT=str(root), PYTHONPATH=str(core.PACKAGE_ROOT / "lib"))
     subprocess.Popen([sys.executable, "-m", "asterism", "assistant", "handover", sid, "--expect", hid,
                       "--delay", str(delay)], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL, start_new_session=True)
@@ -383,15 +386,18 @@ def _finish(root, old: dict, new: dict, kind: str, cfg: dict) -> bool:
         if kind == "limit":
             # the predecessor is a background session; its conversation remains, and it is not brought back
             registry.set_fields(root, sid, closed_reason="handed over")    # before its SessionEnd reports the stop
+            # Stopped, and no more: the assistant is the session the user talks to, and what it started
+            # may be the user's. A position session's close also ends what is left of its process tree.
             ok, detail = launchers.close(root, old)
             registry.closed(root, sid, "handed over")
             launchers.forget_run_files(root, sid)
             registry.journal(root, "close", session=sid, position=core.ASSISTANT, ok=ok, detail=detail[:200])
         elif kind == "convert":
-            view = open_view(root, cfg)
-            registry.set_fields(root, sid, view={"how": view[0], "detail": view[1]})
+            # The view was opened when the session asked to move (request_background), which is when the
+            # session could still tell the user what had and had not been opened. It follows the move.
+            view = ((registry.get(root, sid) or {}).get("view") or {}).get("how")
     registry.journal(root, "handover", kind=kind, session=new["id"], successor_of=sid, handle=new.get("handle"),
-                     in_place=new["id"] == sid, **({"view": view[0]} if view else {}))
+                     in_place=new["id"] == sid, **({"view": view} if kind == "convert" else {}))
     if new["id"] != sid:
         carried_to_mail(root, sid, new["id"])    # a prompt typed during the switch that nobody carried over
     return True
@@ -478,28 +484,67 @@ def handover_sweep(root) -> list:
     return out
 
 
-def open_view(root, cfg=None, env=None):
+def start_command(root, moving=None) -> list:
+    """The one command that opens the assistant of this project, from any folder and without `asterism` on
+    the PATH. With moving, it first waits for the background session that takes the position over from
+    that session."""
+    return (["env", "ASTERISM_ROOT=%s" % root, str(core.PACKAGE_ROOT / "bin" / "asterism"), "assistant", "start"]
+            + (["--await", moving] if moving else []))
+
+
+def open_view(root, cfg=None, env=None, moving=None):
     """Open `asterism assistant start` where the user can see it without anything being typed: a new tmux
     window when this runs inside tmux, a new Orca tab when it runs inside Orca. The window or tab is opened
-    beside the user's own, which is left as it is. Returns (how, detail); how is None when nothing was
-    opened, and the session that gave the position away then says how to open the assistant."""
+    beside the user's own, which is left as it is. Returns (how, detail, handle): how is `tmux` or
+    `orca-tab`, and None when nothing was opened, with the reason as the detail; handle is the tmux window
+    or the Orca terminal that was opened. For an Orca tab the detail is the folder of the workspace it is in.
+
+    The Orca tab is opened the way a position's tab is (launchers.orca_tab): in the project when Orca knows
+    it as a workspace, otherwise in the workspace that contains it. In version 0.6.0 only the first was
+    tried, so for a project in a subfolder of a workspace no tab was opened, after the session had already
+    said that one would be (docs/design.md 9.4)."""
     cfg = cfg or core.load_config(root)
     env = os.environ if env is None else env
     if cfg.get("assistant_view") != "auto":
-        return None, "`assistant_view` is not `auto`"
-    cmd = shlex.join(["env", "ASTERISM_ROOT=%s" % root, str(core.PACKAGE_ROOT / "bin" / "asterism"),
-                      "assistant", "start"])
+        return None, "`assistant_view` is not `auto` in .asterism/config.json", None
+    argv, why = start_command(root, moving), []
     if env.get("TMUX"):
         rc, out, err = core.run_cmd([core.tool("tmux"), "new-window", "-d", "-P", "-F", "#{window_id}",
-                                     "-n", "assistant", "-c", str(root), cmd], cwd=root, timeout=30)
+                                     "-n", "assistant", "-c", str(root), shlex.join(argv)], cwd=root, timeout=30)
         if rc == 0:
-            return "tmux", out.strip()
+            return "tmux", out.strip(), out.strip()
+        why.append("tmux could not open a window")
     if core.in_orca(env):
-        rc, out, err = core.run_cmd([core.tool("orca"), "terminal", "create", "--worktree", "path:%s" % root,
-                                     "--title", "assistant", "--command", cmd, "--json"], cwd=root, timeout=60)
-        if rc == 0:
-            return "orca-tab", "opened"
-    return None, "not inside tmux or Orca, or the window could not be opened"
+        res = launchers.orca_tab(root, "assistant", argv)
+        if res["ok"]:
+            return "orca-tab", res["workspace"], res["handle"]
+        why.append(launchers.said(launchers.classify("orca-tab", res["rc"], res["detail"]), "orca-tab"))
+    return None, "; ".join(why) or "this session runs neither inside tmux nor inside Orca", None
+
+
+def await_move(root, sid: str, sleep=time.sleep, seconds=None):
+    """Wait for the background session that takes the assistant position over from session `sid`, which
+    asked to become a background session (`asterism assistant background`). The move happens when that
+    session's turn has ended. Returns the record of the session that holds the position, or None when the
+    move was called off or did not come about."""
+    deadline = time.time() + float(MOVE_WAIT_SECONDS if seconds is None else seconds)
+    quiet = None
+    while True:
+        rec = registry.get(root, sid)
+        if rec is None:
+            return None
+        cur = registry.current(root, sid)
+        if cur and cur["id"] != sid and not cur.get("pending") and cur.get("state") == "live" and cur.get("handle"):
+            return cur
+        if rec.get("convert_requested") or rec.get("handover"):
+            quiet = None
+        else:                                    # neither asked for nor under way: for a moment, or for good
+            quiet = quiet or time.time()
+            if time.time() - quiet >= 2.0:
+                return None
+        if time.time() >= deadline:
+            return None
+        sleep(0.3)
 
 
 def request_background(root, env=None) -> str:
@@ -518,11 +563,26 @@ def request_background(root, env=None) -> str:
         return "This session no longer holds the assistant position. %s" % where(root, rec)
     registry.set_fields(root, sid, convert_requested=core.iso(), handover_failed=None)
     registry.journal(root, "convert-requested", session=sid)
+    # The view is opened now, while this session can still say what was opened and what was not. It waits
+    # for the move and then shows the background session.
+    how, detail, handle = open_view(root, env=env, moving=sid)
+    registry.set_fields(root, sid, view={"how": how, "detail": detail, "handle": handle})
+    registry.journal(root, "view", session=sid, how=how, detail=str(detail)[:200], handle=handle)
+    command = shlex.join(start_command(root))
+    if how == "orca-tab":
+        view = ("An Orca tab named `assistant` was opened for it just now, in the Orca workspace at %s. It shows "
+                "the assistant as soon as this turn has ended. From any other terminal, `%s` opens it."
+                % (detail, command))
+    elif how == "tmux":
+        view = ("A tmux window named `assistant` was opened for it just now. It shows the assistant as soon as "
+                "this turn has ended. From any other terminal, `%s` opens it." % command)
+    else:
+        view = ("No tab or window was opened for it (%s). The one command that opens the assistant, in any "
+                "terminal: `%s`. Give the user that command as it is." % (detail, command))
     return ("When this turn ends, the assistant becomes a background session: a background copy of this "
             "conversation takes over the position, with its mail and open tasks, and this session stops being "
-            "the assistant. Nobody has to type anything. Tell the user now: the assistant continues in the "
-            "background; `asterism assistant start` opens it in any terminal (inside Orca or tmux a tab or "
-            "window named `assistant` is opened for it); this terminal can be closed. Then end the turn.")
+            "the assistant. Nobody has to type anything for that. %s Tell the user now what is written here, "
+            "and that this terminal can be closed afterwards. Then end the turn." % view)
 
 
 def resume_bg(root, sid: str) -> str:
@@ -615,7 +675,7 @@ def _attach(argv) -> int:
     """Run `claude attach` (or `claude --resume <ID> <prompt>`) in this terminal and wait for it. Claude Code
     draws the session and takes the keys; this process only waits."""
     try:
-        return subprocess.call([str(a) for a in argv])
+        return subprocess.call([str(a) for a in argv], env=core.clean_env())
     except KeyboardInterrupt:
         return 130
 
@@ -659,17 +719,28 @@ def _spawn(root, prompt, terminal: bool, say):
     return registry.current(root, res["session"]) or registry.get(root, res["session"])
 
 
-def start(root, prompt=None, attach=True, runner=None, say=None, terminal=None) -> int:
+def start(root, prompt=None, attach=True, runner=None, say=None, terminal=None, moving=None) -> int:
     """`asterism assistant start`: open the assistant. It finds the background session that holds the
     position, or starts one, attaches to it, and stays in charge of the terminal: when `claude attach`
     returns because the position moved to another session or the session was restarted, it attaches again
     without the user typing anything; when the user left on purpose, it ends and says how to come back.
-    Returns the exit code."""
+    With moving (`--await <session ID>`), the view opened for an assistant that asked to become a
+    background session, it waits for that move first and starts no session of its own. Returns the exit
+    code."""
     say = say or (lambda text: print("asterism: %s" % text, flush=True))
     if terminal is None:
         terminal = sys.stdin.isatty() and sys.stdout.isatty()
     cfg = core.load_config(root)
     s = holder(root)
+    if moving and (s is None or s["id"] == moving or s.get("state") not in registry.RUNNING):
+        say("The assistant is moving to the background. This shows it as soon as its turn in the other "
+            "terminal has ended.")
+        s = await_move(root, moving)
+        if s is None:
+            say("The assistant did not move to the background: it is still the session in its own terminal, "
+                "which says why. `%s` opens a background assistant once there is one."
+                % shlex.join(start_command(root)))
+            return 1
     fresh = s is None
     if s is None:
         s = _spawn(root, prompt, terminal, say)

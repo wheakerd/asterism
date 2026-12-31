@@ -32,6 +32,17 @@ Measured on 2026-12-31 with real sessions, for the assistant (docs/design.md 9.3
     `orphaned` and `agentIdentity`, and with an error for a handle Orca does not have (the wording of that
     error is not measured).
 
+Measured on 2026-12-31 with real sessions (docs/design.md 9.4):
+
+  - `claude --bg --resume <id>` for a conversation Claude Code does not have exits 0 and says that it
+    started a copy. The copy never gets a process, and `claude agents --json --all` lists it with `state:
+    failed` (the stub's job fails at once; the real one took about 11 seconds). Resuming that failed job
+    again exits 0 as well, and it stays failed.
+  - `orca terminal create --worktree path:<folder>` works only for a folder that is itself a workspace Orca
+    knows, and answers `selector_not_found` for a subfolder of one. `orca worktree current --json` names
+    the workspace that contains the current directory (`result.worktree.path`), and answers
+    `selector_not_found` when none does.
+
 Documented, not measured (code.claude.com/docs, read on 2026-12-30):
 
   - `claude --bg` started from a terminal in a workspace that was never trusted shows the trust dialog and
@@ -56,9 +67,16 @@ The sessions live in the JSON file $STUB_STATE. Switches, all environment variab
   STUB_SHORT_DIFFERS=1     the short ID of a new session is not the start of its session ID
   STUB_AGENTS_LAG=1        `claude agents --json` does not list the sessions of $STUB_STATE (not listed yet)
   STUB_AGENTS              a JSON file with more rows for `claude agents --json`
-  STUB_ORCA_UNKNOWN_WORKSPACE=1  `orca terminal create` fails with selector_not_found
+  STUB_ORCA_UNKNOWN_WORKSPACE=1  Orca knows no workspace: `orca terminal create` and `orca worktree current`
+                                 fail with selector_not_found
+  STUB_ORCA_WORKSPACES     the folders Orca knows as workspaces, separated like PATH. `orca terminal create
+                           --worktree path:<folder>` works for exactly these, and `orca worktree current` names
+                           the one that contains the current directory. Unset: every folder is one
   STUB_ORCA_NOT_RUNNING=1        `orca terminal create` fails with runtime_unavailable
   STUB_STOP_RC             exit code of `claude stop` when it is not 0: the session keeps running
+  STUB_RESUME_RC           exit code of `claude --bg --resume` when it is not 0: the command itself fails
+  STUB_GONE_LINGERS=1      the copy started for a conversation that is gone is listed as `working`, without a
+                           process, until the test marks it failed in $STUB_STATE (the real one took 11 seconds)
   STUB_TERMINAL=1          the command was given a terminal: an untrusted workspace shows the trust dialog
   STUB_TRUST_DIALOG        `accept` or `decline` (the default): what the user answers in that dialog
   STUB_ATTACH              a JSON file with a list of what happens during the next `claude attach` calls,
@@ -129,11 +147,26 @@ def claude_bg():
     rows = load_state()
     given = [f for f in FLAGS if f in argv]
     if "--resume" in argv:
+        rc = int(os.environ.get("STUB_RESUME_RC", "0"))
+        if rc:
+            sys.stderr.write("stub: resume failed\n")
+            return rc
         target = value("--resume")
         old = next((r for r in rows if target in (r["sessionId"], r["id"])), None)
-        if old is None:                          # the wording of this error is not measured
-            sys.stderr.write("No conversation found with session ID: %s\n" % target)
-            return 1
+        if old is None:
+            # No such conversation: exit 0 all the same, and a copy that fails as a job (measured; the
+            # wording of the note is the one for a copy, the job's own detail names the missing source)
+            copy = new_session(rows, None, [])
+            copy.update(pid=None, status=None)
+            if os.environ.get("STUB_GONE_LINGERS") != "1":
+                copy.update(running=False, state="failed", detail="source session %s not found" % target)
+            print("note: started a copy as %s." % copy["id"])
+            backgrounded(copy, with_name=False)
+            save_state(rows)
+            return 0
+        if old.get("state") == "failed":         # a failed job resumed: accepted, and it stays failed
+            backgrounded(old)
+            return 0
         if "--fork-session" in argv:             # a copy on purpose: no note
             copy = new_session(rows, value("--name") or old.get("name"), [f for f in SAVED if f in argv],
                                derived_from=old["sessionId"])
@@ -276,13 +309,34 @@ if tool == "claude":
     elif "--resume" in argv:
         rc = claude_send()
 elif tool == "orca":
-    if argv[:2] == ["terminal", "create"]:
+    known = None                                 # the folders Orca knows as workspaces; None: every folder
+    if os.environ.get("STUB_ORCA_UNKNOWN_WORKSPACE") == "1":
+        known = []
+    elif os.environ.get("STUB_ORCA_WORKSPACES") is not None:
+        known = [os.path.realpath(x) for x in os.environ["STUB_ORCA_WORKSPACES"].split(os.pathsep) if x]
+    if argv[:2] == ["worktree", "current"]:
+        here = os.path.realpath(os.getcwd())
+        inside = [w for w in ([here] if known is None else known) if here == w or here.startswith(w + os.sep)]
+        if os.environ.get("STUB_ORCA_NOT_RUNNING") == "1":
+            print(json.dumps({"id": "stub", "ok": False, "error": {
+                "code": "runtime_unavailable", "message": "Orca isn't running."}}))
+            rc = 1
+        elif inside:
+            path = max(inside, key=len)
+            print(json.dumps({"id": "stub", "ok": True, "result": {"worktree": {"id": "repo::" + path, "path": path}}}))
+        else:
+            print(json.dumps({"id": "local", "ok": False, "error": {
+                "code": "selector_not_found",
+                "message": "No Orca workspace contains the current directory: %s" % os.getcwd()}}))
+            rc = 1
+    elif argv[:2] == ["terminal", "create"]:
+        selector = value("--worktree") or ""
         if os.environ.get("STUB_ORCA_NOT_RUNNING") == "1":
             print(json.dumps({"id": "stub", "ok": False, "error": {
                 "code": "runtime_unavailable", "message": "Orca isn't running."}, "_meta": {"runtimeId": None}},
                 indent=2))
             rc = 1
-        elif os.environ.get("STUB_ORCA_UNKNOWN_WORKSPACE") == "1":
+        elif known is not None and os.path.realpath(selector[len("path:"):]) not in known:
             print(json.dumps({"id": "stub", "ok": False, "error": {
                 "code": "selector_not_found", "message": "selector_not_found",
                 "data": {"selector": value("--worktree")}}, "_meta": {"runtimeId": None}}, indent=2))

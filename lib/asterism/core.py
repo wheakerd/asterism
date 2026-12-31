@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 TABLE_NAME = "POSITIONS.md"
 STATE_DIR = ".asterism"
 ASSISTANT = "assistant"
@@ -208,18 +208,70 @@ def in_orca(env=None) -> bool:
     return bool(env.get("ORCA_TERMINAL_HANDLE") or env.get("ORCA_WORKTREE_ID"))
 
 
+# What marks a process as part of one Claude Code session: the session's own job directory, which a
+# background session's processes carry, and the session ID that Claude Code sets for what a session starts.
+SESSION_MARKS = ("CLAUDE_JOB_DIR", "CLAUDE_CODE_SESSION_ID")
+
+
+def clean_env(env=None) -> dict:
+    """The environment for a process that is not part of the session it is started from: the monitor, a
+    scheduled close or handover, a launcher's command, and every `claude` command Asterism runs. It carries
+    none of that session's marks. A mark in the environment is inherited by everything that is ever started
+    from a process, a Claude Code daemon born from a `claude` command included, and what carries a session's
+    mark is taken for that session's (launchers.reap, launchers.leftovers).
+
+    A background session's environment also holds the Orca markers of an unrelated terminal (docs/design.md
+    4.1). They are told apart by CLAUDE_JOB_DIR, which goes here, so they go with it: what is started from
+    a background session is never inside Orca."""
+    env = dict(os.environ if env is None else env)
+    background = bool(env.get("CLAUDE_JOB_DIR"))
+    for name in SESSION_MARKS + ("CLAUDE_PID", "ASTERISM_SPAWN", "ASTERISM_POSITION"):
+        env.pop(name, None)
+    if background:
+        for name in ("ORCA_TERMINAL_HANDLE", "ORCA_WORKTREE_ID"):
+            env.pop(name, None)
+    return env
+
+
 class Procs:
     """What /proc says about a process. The tests replace core.PROCS with a table of their own."""
 
+    def all(self):
+        """The IDs of this user's processes."""
+        me, out = os.getuid(), []
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return out
+        for name in names:
+            if name.isdigit():
+                try:
+                    if os.stat("/proc/" + name).st_uid == me:
+                        out.append(int(name))
+                except OSError:
+                    pass
+        return out
+
+    def kill(self, pid, sig) -> bool:
+        """Send a signal. Returns whether the process was there."""
+        try:
+            os.kill(int(pid), sig)
+            return True
+        except (OSError, ValueError, TypeError):
+            return False
+
     def stat(self, pid):
-        """{"comm", "ppid", "sid", "tty"} of a process, or None when it is gone. `sid` is the ID of its
-        session, whose leader is the shell a terminal started; `tty` is its controlling terminal, 0 for none."""
+        """{"comm", "ppid", "sid", "tty", "start"} of a process, or None when it is gone. `sid` is the ID of
+        its session, whose leader is the shell a terminal started; `tty` is its controlling terminal, 0 for
+        none; `start` is when it started, in clock ticks since boot, which tells a process from a later one
+        that got its process ID."""
         try:
             with open("/proc/%d/stat" % int(pid)) as f:
                 text = f.read()
             comm = text[text.index("(") + 1:text.rindex(")")]
             rest = text.rsplit(")", 1)[1].split()
-            return {"comm": comm, "ppid": int(rest[1]), "sid": int(rest[3]), "tty": int(rest[4])}
+            return {"comm": comm, "ppid": int(rest[1]), "sid": int(rest[3]), "tty": int(rest[4]),
+                    "start": int(rest[19])}
         except (OSError, ValueError, IndexError, TypeError):
             return None
 
