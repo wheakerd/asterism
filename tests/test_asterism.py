@@ -46,7 +46,8 @@ class Base(unittest.TestCase):
                    ASTERISM_CLAUDE_BIN=str(STUBS / "claude"), ASTERISM_ORCA_BIN=str(STUBS / "orca"),
                    ASTERISM_TMUX_BIN=str(STUBS / "tmux"), ASTERISM_GH_BIN=str(STUBS / "gh"),
                    CLAUDE_PID=str(os.getpid()), STUB_STATE=str(self.state),
-                   ASTERISM_CLAUDE_CONFIG=str(self.claude_config))
+                   ASTERISM_CLAUDE_CONFIG=str(self.claude_config),
+                   ASTERISM_NO_MONITOR="1")               # no test leaves a monitor behind; MonitorAutostart lifts it
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -87,6 +88,16 @@ class Base(unittest.TestCase):
         with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = hooks.main(event, io.StringIO(json.dumps(data)))
         return rc, out.getvalue(), err.getvalue()
+
+    def journal(self, event=None):
+        """The lines of the project's journal, optionally those of one event."""
+        path = self.root / ".asterism/journal.jsonl"
+        rows = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+        return [r for r in rows if event is None or r["event"] == event]
+
+    def run_files(self, pattern="*"):
+        """What is in .asterism/run/, by name."""
+        return sorted(f.name for f in (self.root / ".asterism/run").glob(pattern))
 
     def calls(self, tool=None):
         if not self.log.exists():
@@ -672,6 +683,7 @@ class BackgroundIdentity(Base):
             time.sleep(0.4)
             self.assertFalse(courier.waiter_alive(self.root, real))
             self.hook("session-start", real, source="startup")
+            self.hook("stop", real)              # its first turn ends; the task is not answered, so it stays open
             deadline = time.time() + 5
             while time.time() < deadline and not courier.waiter_alive(self.root, real):
                 time.sleep(0.05)
@@ -884,18 +896,23 @@ class FailedStarts(Base):
             self.assertIn("accept the trust prompt", err)
             self.assertIn("Workspace not trusted", err)
         hold = registry.hold(self.root, "manager")
-        self.assertEqual((hold["failures"], hold["cause"], hold["stopped"]), (2, "workspace-not-trusted", False))
+        # the start by hand was the caller's to read: it is not counted against the position (N4)
+        self.assertEqual((hold["failures"], hold["cause"], hold["launcher"]), (1, "workspace-not-trusted", "claude-bg"))
+        self.assertNotIn("stopped", hold)                           # the courier never stops trying
         self.assertEqual(len(self.notices()), 1)                    # told once, not at every failure
+        self.assertIn("The courier keeps trying for as long as mail waits", self.notices()[0]["body"])
         self.assertEqual(issue.reports(self.root), [])
+        self.assertEqual(self.run_files("settings-*"), [])          # N3: a failed spawn leaves no file either
         # the user accepted the trust prompt
         rc, out, _ = self.run_cli("session", "retry", "manager")
-        self.assertIn("Forgot 2 failed start(s) of manager.", out)
+        self.assertIn("Forgot 1 failed start(s) of manager.", out)
         self.assertIn("Delivery of %s: spawned" % mid, out)
         self.assertEqual(mailbox.find(self.root, mid)[1], "cur")
         self.assertIsNone(registry.hold(self.root, "manager"))
         self.assertIn("No failed start of manager was on record.", self.run_cli("session", "retry", "manager")[1])
 
     def test_unknown_orca_workspace_and_a_missing_command_are_the_environment_too(self):
+        core.write_json(self.root / ".asterism/config.json", {"launcher_fallback": "none"})   # wait for the launcher
         a = self.assistant()
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_me", "STUB_ORCA_UNKNOWN_WORKSPACE": "1"}):
             rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "s", "--body", "b", sid=a)
@@ -910,16 +927,24 @@ class FailedStarts(Base):
             rc, _, err = self.run_cli("session", "spawn", "lead", "--launcher", "tmux")
         self.assertIn("the launcher's command was not found", err.lower())
         self.assertIn("asterism doctor", err)
-        self.assertEqual(registry.hold(self.root, "lead")["cause"], "command-not-found")
+        # N4: a start by hand with a launcher of the caller's choosing says nothing about the position's own
+        # launcher. It puts no position on hold and sends no notice; whoever ran it has read the error.
+        self.assertIsNone(registry.hold(self.root, "supervisor"))
+        self.assertIsNone(registry.hold(self.root, "lead"))
         self.assertEqual(issue.reports(self.root), [])
         self.assertEqual([s["position"] for s in registry.sessions(self.root)], ["assistant"])
-        self.assertEqual(sorted(m["subject"] for m in self.notices()),
-                         ["Sessions of lead cannot be started", "Sessions of manager cannot be started",
-                          "Sessions of supervisor cannot be started"])
+        self.assertEqual([m["subject"] for m in self.notices()], ["Sessions of manager cannot be started"])
+        self.assertEqual(self.run_files("settings-*"), [])
         self.assertEqual(launchers.classify("claude-bg", 1, "something else"), "other")
         self.assertEqual(launchers.classify("orca-tab", 1, "Workspace not trusted"), "other")
+        # read in the Orca CLI's files and known of tmux, neither triggered for real
+        self.assertEqual(launchers.classify("orca-tab", 1, '{"error": {"code": "runtime_unavailable"}}'),
+                         "launcher-not-running")
+        self.assertEqual(launchers.classify("tmux", 1, "no server running on /tmp/tmux-1000/default"),
+                         "launcher-not-running")
+        self.assertEqual(launchers.classify("claude-bg", 1, "runtime_unavailable"), "other")
 
-    def test_failed_starts_are_limited_and_leave_no_entries(self):
+    def test_failed_starts_are_retried_for_as_long_as_mail_waits_and_leave_nothing_behind(self):
         core.write_json(self.root / ".asterism/config.json", {"spawn_retry_seconds": 10, "spawn_max_attempts": 3})
         a = self.assistant()
         now = time.time()
@@ -931,30 +956,172 @@ class FailedStarts(Base):
                 with mock.patch.object(core, "now_ts", return_value=now + step * 15):
                     acts = courier.route_all(self.root)
                     waits += [x["reason"] for x in acts if x["action"] == "wait"]
-            self.assertEqual(len(self.bg()), 3)                     # at once, 10 s later, 20 s after that, no more
-            self.assertEqual(len(waits), 38)
+            # At once, 10 s later, 20 s after that, and from the third failure on every 40 s: the wait stops
+            # growing at `spawn_max_attempts`, and the courier never stops. Nobody ran `session retry`.
+            self.assertEqual(len(self.bg()), 15)
+            self.assertEqual(len(waits), 26)
             self.assertIn("the courier tries again in", waits[0])
-            self.assertIn("3 starts of a manager session failed in a row", waits[-1])
             self.assertIn("asterism session retry manager", waits[-1])
             hold = registry.hold(self.root, "manager")
-            self.assertEqual((hold["failures"], hold["stopped"], hold["cause"], hold["exit_code"]), (3, True, "other", 3))
+            self.assertEqual((hold["failures"], hold["cause"], hold["exit_code"], hold["wait"]), (15, "other", 3, 40))
+            self.assertNotIn("stopped", hold)
+            self.assertEqual([launchers.retry_wait(core.load_config(self.root), n) for n in (1, 2, 3, 4, 50)],
+                             [10, 20, 40, 40, 40])
+            self.assertEqual(launchers.retry_wait(dict(core.DEFAULT_CONFIG, spawn_max_attempts=30), 30), 3600)
+            # N2: the journal gets a wait when it starts and when its reason changes (here: one more failure),
+            # not at every pass
+            lines = [j for j in self.journal("deliver") if j["action"] == "wait"]
+            self.assertEqual(len(lines), 14)
+            self.assertEqual(len({j["why"] for j in lines}), 14)
             self.assertEqual([s["position"] for s in registry.sessions(self.root)], ["assistant"])   # nothing piled up
             self.assertEqual(registry.load(self.root)["spawns"], {})
+            self.assertEqual(self.run_files("settings-*"), [])      # N3: fifteen failed spawns, no file
             self.assertEqual(mailbox.find(self.root, mid)[1], "new")
-            (notice,) = self.notices()                              # told when the courier stops
-            self.assertIn("The courier has stopped trying.", notice["body"])
+            (notice,) = self.notices()                              # told once, at the third failure in a row
+            self.assertIn("The courier keeps trying for as long as mail waits, every 40 seconds at most", notice["body"])
+            self.assertIn("(3 so far)", notice["body"])
             self.assertEqual([(r["component"], r["kind"], r["exit_code"], r["count"]) for r in issue.reports(self.root)],
-                             [("launcher:claude-bg", "spawn-failed", 3, 3)])
-            self.assertIn("on hold: 3 starts of a manager session failed in a row", self.run_cli("hr", "list")[1])
-            self.assertEqual(json.loads(self.run_cli("hr", "list", "--json")[1])["holds"]["manager"]["failures"], 3)
+                             [("launcher:claude-bg", "spawn-failed", 3, 15)])
+            self.assertIn("on hold: the last start of a manager session failed", self.run_cli("hr", "list")[1])
+            self.assertEqual(json.loads(self.run_cli("hr", "list", "--json")[1])["holds"]["manager"]["failures"], 15)
             rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "more", "--body", "b", sid=a)
             self.assertIn("Delivery: wait", out)
-            self.assertIn("the courier has stopped trying", out)
-            self.assertEqual(len(self.bg()), 3)
-        rc, out, _ = self.run_cli("session", "retry", "manager")    # the cause is fixed
-        self.assertIn("spawned", out)
+            self.assertIn("the courier tries again in", out)
+            self.assertEqual(len(self.bg()), 15)
+        # the cause is gone: the next try works, with no command from anybody
+        with mock.patch.object(core, "now_ts", return_value=now + 41 * 15 + 40):
+            courier.route_all(self.root)
         self.assertEqual(mailbox.find(self.root, mid)[1], "cur")
+        self.boot("manager")
         self.assertIsNone(registry.hold(self.root, "manager"))
+        # a hold written by 0.4.0 after it had stopped trying is tried again at the next pass
+        registry.hold_failed(self.root, "supervisor", cause="other", stopped=True, next_ts=None)
+        self.assertIsNone(launchers.held(self.root, "supervisor"))
+
+    def test_session_retry_is_a_shortcut_to_the_next_try(self):
+        a = self.assistant()
+        with mock.patch.dict(os.environ, {"STUB_CLAUDE_RC": "3"}):
+            mid = self.send(a, "manager")
+        self.assertEqual([x["action"] for x in courier.route_all(self.root)], ["wait"])
+        rc, out, _ = self.run_cli("session", "retry", "manager")
+        self.assertIn("Forgot 1 failed start(s) of manager.", out)
+        self.assertIn("Delivery of %s: spawned" % mid, out)
+        self.assertIsNone(registry.hold(self.root, "manager"))
+
+    def test_a_launcher_that_cannot_start_here_is_stood_in_for_by_claude_bg(self):
+        a = self.assistant()
+
+        def said():
+            return [m for box in ("new", "cur", "done") for m in mailbox.listing(self.root, "assistant", box)
+                    if m["subject"].startswith("Sessions start with")]
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_me", "STUB_ORCA_UNKNOWN_WORKSPACE": "1"}):
+            rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "s", "--body", "b", sid=a)
+            mid = out.split()[1]
+            self.assertIn("Delivery: spawned", out)                 # nobody had to do anything
+            m = self.only_session("manager", states=("starting",))
+            self.assertEqual(m["launcher"], "claude-bg")
+            self.assertEqual(mailbox.find(self.root, mid)[0]["claimed_by"], m["id"])
+            self.assertIsNone(registry.hold(self.root, "manager"))  # not a failed start
+            self.assertEqual(self.notices(), [])
+            self.assertEqual(issue.reports(self.root), [])
+            spawned = [j for j in self.journal("deliver") if j["action"] == "spawned"]
+            self.assertEqual([(j["launcher"], j["fallback_from"]) for j in spawned], [("claude-bg", "orca-tab")])
+            # the next session falls back the same way, and it is said once: one journal line, one notice
+            out = json.loads(self.run_cli("session", "spawn", "supervisor")[1])
+            self.assertEqual((out["launcher"], out["fallback_from"]), ("claude-bg", "orca-tab"))
+            self.assertEqual([(j["launcher"], j["used"], j["cause"], j["position"])
+                              for j in self.journal("launcher-fallback")],
+                             [("orca-tab", "claude-bg", "orca-workspace-unknown", "manager")])
+            (notice,) = said()
+            self.assertEqual(notice["subject"], "Sessions start with claude-bg instead of orca-tab")
+            for words in ("Orca does not know the project as a workspace", "Nothing has to be done",
+                          "`launcher_fallback` to `none`", "Add the project to Orca as a workspace"):
+                self.assertIn(words, notice["body"])
+            self.assertEqual(registry.fallback(self.root, "orca-tab")["positions"], ["manager", "supervisor"])
+            self.assertIn("fallback: sessions of the orca-tab launcher start with claude-bg (Orca does not know the "
+                          "project as a workspace).", self.run_cli("hr", "list")[1])
+            self.assertEqual(len(self.run_files("settings-*")), 2)  # the two that started; the failed tries left none
+            self.assertEqual(len(registry.sessions(self.root)), 3)
+        # Orca knows the workspace by now: its launcher is tried at every start, and the fallback ends by itself
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_me"}):
+            out = json.loads(self.run_cli("session", "spawn", "lead")[1])
+        self.assertEqual(out["launcher"], "orca-tab")
+        self.assertNotIn("fallback_from", out)
+        self.assertEqual(registry.load(self.root)["fallbacks"], {})
+        self.assertEqual(len(self.journal("launcher-fallback-ended")), 1)
+        self.assertEqual(len(said()), 1)
+
+    def test_what_has_a_fallback_and_what_has_none(self):
+        a = self.assistant()
+        config = self.root / ".asterism/config.json"
+        inside = {"ORCA_TERMINAL_HANDLE": "term_me"}
+        # Orca is not running, the Orca CLI is missing, tmux is missing: claude-bg shares none of these
+        for env, cfg, was in ((dict(inside, STUB_ORCA_NOT_RUNNING="1"), {}, "orca-tab"),
+                              (dict(inside, ASTERISM_ORCA_BIN=str(self.tmp / "no-such-orca")), {}, "orca-tab"),
+                              ({"ASTERISM_TMUX_BIN": str(self.tmp / "no-such-tmux")}, {"launcher": "tmux"}, "tmux")):
+            core.write_json(config, cfg)
+            with mock.patch.dict(os.environ, env):
+                out = json.loads(self.run_cli("session", "spawn", "staff")[1])
+            self.assertEqual((out["launcher"], out["fallback_from"]), ("claude-bg", was), env)
+        self.assertEqual([(j["launcher"], j["cause"]) for j in self.journal("launcher-fallback")],
+                         [("orca-tab", "launcher-not-running"), ("orca-tab", "command-not-found"),
+                          ("tmux", "command-not-found")])           # another cause is news; the same one is not
+        self.assertEqual(self.notices(), [])
+        core.write_json(config, {})
+        # a launcher somebody named is their choice: no fallback, and nothing is held (N4)
+        with mock.patch.dict(os.environ, {"STUB_ORCA_UNKNOWN_WORKSPACE": "1"}):
+            rc, _, err = self.run_cli("session", "spawn", "staff", "--launcher", "orca-tab")
+        self.assertEqual(rc, 1)
+        self.assertIn("selector_not_found", err)
+        self.assertEqual(registry.load(self.root)["holds"], {})
+        # An untrusted workspace has no fallback: only the user can accept that. Here the stand-in meets it.
+        with mock.patch.dict(os.environ, dict(inside, STUB_ORCA_UNKNOWN_WORKSPACE="1", STUB_CLAUDE_UNTRUSTED="1")):
+            rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "s", "--body", "b", sid=a)
+        self.assertIn("Delivery: spawn failed", out)
+        self.assertIn("accept the trust prompt", out)
+        self.assertIn("Before that the orca-tab launcher, the one chosen for the position, could not start it "
+                      "either: Orca does not know the project as a workspace.", out)
+        hold = registry.hold(self.root, "manager")
+        self.assertEqual((hold["failures"], hold["cause"], hold["launcher"]), (1, "workspace-not-trusted", "claude-bg"))
+        (notice,) = self.notices()
+        self.assertIn("The claude-bg launcher was tried because orca-tab", notice["body"])
+        self.assertEqual(registry.sessions(self.root, position="manager"), [])
+        for cause in ("workspace-not-trusted", "never-started", "other"):
+            self.assertIsNone(launchers.fallback_for({}, "orca-tab", cause))
+        self.assertEqual(launchers.fallback_for({}, "tmux", "launcher-not-running"), "claude-bg")
+        self.assertIsNone(launchers.fallback_for({}, "claude-bg", "command-not-found"))
+        self.assertIsNone(launchers.fallback_for({"launcher_fallback": "none"}, "orca-tab", "command-not-found"))
+
+    def test_a_session_that_cannot_be_resumed_is_given_up_on_and_a_new_one_takes_its_mail(self):
+        core.write_json(self.root / ".asterism/config.json", {"spawn_retry_seconds": 10, "spawn_max_attempts": 2})
+        a = self.assistant()
+        t1 = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        self.assertEqual(self.run_cli("mail", "ack", t1, sid=m)[0], 0)      # it took the task and never answered
+        self.hook("session-end", m, reason="other")                 # the session went away
+        core.write_json(self.state, [])                             # and Claude Code no longer has the conversation
+        t2 = self.send(a, "manager", "a second thing")              # the first failed resume
+        self.assertEqual(registry.get(self.root, m)["resume_failures"], 1)
+        self.assertEqual(self.notices(), [])
+        with mock.patch.object(core, "now_ts", return_value=time.time() + 11):
+            courier.route_all(self.root)                            # the second: nobody has to retire it by hand
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["retire_reason"]), ("retired", "could not be resumed (other)"))
+        self.assertEqual([(j["session"], j["failures"], j["requeued"]) for j in self.journal("resume-gave-up")],
+                         [(m, 2, 1)])
+        mail, box = mailbox.find(self.root, t1)
+        self.assertEqual((box, mail["claimed_by"]), ("new", None))  # the task it held is back in the queue
+        self.assertIsNone(registry.hold(self.root, "manager"))      # the failures were that session's
+        (notice,) = self.notices()
+        self.assertIn("Session %s failed to resume 2 times in a row and was retired." % m, notice["body"])
+        self.assertEqual(self.run_files("settings-*"), [])          # it never comes back: its file is gone
+        courier.route_all(self.root)                                # the next pass starts a new session
+        new = self.only_session("manager", states=("starting",))
+        self.assertNotEqual(new["id"], m)
+        self.assertEqual(mailbox.find(self.root, t1)[0]["claimed_by"], new["id"])
+        self.assertEqual(mailbox.find(self.root, t2)[1], "new")     # one session at a time: it follows
+        # a resume that fails because of the environment is never given up on: retiring would not help
+        self.assertEqual(len([c for c in self.calls("claude") if "--resume" in c["argv"]]), 2)
 
     def test_a_failed_resume_is_limited_too_and_keeps_the_session_closed(self):
         a = self.assistant()
@@ -983,12 +1150,714 @@ class FailedStarts(Base):
         self.run_cli("hr", "station", "manager")
         self.run_cli("mail", "reply", t2, "--body", "done", sid=m2)
         self.hook("stop", m2)
-        registry.hold_failed(self.root, "manager", cause="other", stopped=True)
+        registry.hold_failed(self.root, "manager", cause="other", next_ts=time.time() + 600)
         stops = len([c for c in self.calls("claude") if c["argv"][:1] == ["stop"]])
         t3 = self.send(a, "manager", "a third thing")
         self.assertEqual(len([c for c in self.calls("claude") if c["argv"][:1] == ["stop"]]), stops)
         self.assertEqual(registry.get(self.root, m2)["state"], "live")
         self.assertEqual(mailbox.find(self.root, t3)[0]["to"]["session"], m2)      # it claims it at its next turn
+
+
+class ClosingWindow(Base):
+    """The time between the end of a turn and the close (docs/design.md 9.2, N1). The session is `closing`:
+    nothing resumes it, the close stops it only if it is still closing, and mail that arrives meanwhile
+    reaches a session without anybody acting."""
+
+    def setUp(self):
+        super().setUp()
+        self.scheduled = []                      # the closes the Stop hook scheduled; a test runs them when it wants
+        patcher = mock.patch.object(launchers, "schedule_close",
+                                    lambda root, sid, close_id=None, delay=None: self.scheduled.append((sid, close_id)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_close(self, i=-1):
+        sid, close_id = self.scheduled[i]
+        return launchers.do_close(self.root, sid, expect=close_id)
+
+    def finished(self):
+        """A manager session whose task is over and whose turn has ended: closing, its close not run yet."""
+        a = self.assistant()
+        t = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        self.run_cli("mail", "reply", t, "--body", "done", sid=m)
+        self.hook("stop", m)
+        self.assertEqual(registry.get(self.root, m)["state"], "closing")
+        return a, m
+
+    def claude(self, what):
+        return [c["argv"] for c in self.calls("claude")
+                if (what == "resume" and "--resume" in c["argv"]) or c["argv"][:1] == [what]]
+
+    def test_mail_for_a_closing_session_waits_and_the_close_delivers_it(self):
+        a, m = self.finished()
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["closed_reason"], rec["activity"]), ("task finished", "idle"))
+        self.assertEqual(self.scheduled, [(m, rec["close_id"])])
+        self.assertTrue(self.stub_sessions()[0]["running"])                  # the process is still there
+        rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "next", "--body", "b", sid=a)
+        t2 = out.split()[1]
+        self.assertIn("Delivery: wait (session %s)" % m, out)
+        self.assertIn("is being closed; the mail is delivered right after the close", out)
+        for _ in range(3):                                                   # the monitor's passes meanwhile
+            courier.route_all(self.root)
+        mail, box = mailbox.find(self.root, t2)
+        self.assertEqual((box, mail["claimed_by"], mail["to"]["session"]), ("new", None, None))
+        self.assertEqual(self.claude("resume") + self.claude("stop"), [])    # no resume of a running session
+        self.assertEqual(len(registry.sessions(self.root, position="manager")), 1)     # and no second session
+        self.assertEqual(len([j for j in self.journal("deliver") if j["mail"] == t2]), 1)   # N2: said once
+        # the mail waiter of the closing session leaves it alone as well
+        self.assertEqual(self.hook("wait-mail", m)[0], 0)
+        self.assertEqual(mailbox.find(self.root, t2)[1], "new")
+        ok, _ = self.run_close()
+        self.assertTrue(ok)
+        argvs = [c["argv"] for c in self.calls("claude")]
+        self.assertLess(argvs.index(["stop", rec["handle"]]),
+                        next(i for i, x in enumerate(argvs) if "--resume" in x))   # stopped first, then resumed
+        self.assertEqual([s["sessionId"] for s in self.stub_sessions()], [m])      # the same session, no copy
+        mail = mailbox.find(self.root, t2)[0]
+        self.assertEqual((mail["claimed_by"], mail["state"]), (m, "delivered"))    # by the pass the close ends with
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["close_id"]), ("starting", None, None))
+        self.assertEqual([(j["session"], j["ok"]) for j in self.journal("close")], [(m, True)])
+        self.assertNotIn(t2, core.read_json(self.root / ".asterism/run/waits.json", {}))    # it waits no more
+
+    def test_a_reply_for_a_closing_session_waits_for_that_session(self):
+        a, m = self.finished()
+        other = str(uuid.uuid4())                # a second manager session that is free
+        registry.register(self.root, other, "manager", state="live", launcher="claude-bg", pid=os.getpid())
+        reply = mailbox.send(self.root, "supervisor", None, "manager", "Re: part", "the answer", type="reply",
+                             affinity=m)
+        acts = [x for x in courier.route_all(self.root) if x["mail"] == reply["id"]]
+        self.assertEqual([(x["action"], x["session"]) for x in acts], [("wait", m)])   # it has the context
+        self.run_close()
+        self.assertEqual(mailbox.find(self.root, reply["id"])[0]["claimed_by"], m)
+        self.assertEqual(len(self.claude("resume")), 1)
+
+    def test_a_session_that_is_taken_up_again_is_not_stopped(self):
+        a, m = self.finished()
+        self.hook("prompt-submit", m)            # a prompt reached it in the window, say the user typed into its tab
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["activity"], rec["closed_reason"]), ("live", "busy", None))
+        ok, detail = self.run_close()
+        self.assertFalse(ok)
+        self.assertIn("the session is live, no longer waiting for this close", detail)
+        self.assertEqual(self.claude("stop"), [])
+        self.assertTrue(self.stub_sessions()[0]["running"])
+        self.assertEqual([(j["session"], j["state"]) for j in self.journal("close-skipped")], [(m, "live")])
+        self.assertEqual(self.journal("close"), [])
+        # Its turn ends again and a new close is scheduled. The one from before stays void, also through the
+        # command the detached process runs.
+        self.hook("stop", m)
+        self.assertEqual(len(self.scheduled), 2)
+        self.assertNotEqual(self.scheduled[0][1], self.scheduled[1][1])
+        rc, out, _ = self.run_cli("session", "close", m, "--expect", self.scheduled[0][1])
+        self.assertEqual((rc, registry.get(self.root, m)["state"]), (1, "closing"))
+        self.assertEqual(self.claude("stop"), [])
+        rc, out, _ = self.run_cli("session", "close", m, "--expect", self.scheduled[1][1])
+        self.assertEqual((rc, registry.get(self.root, m)["state"]), (0, "closed"))
+        self.assertEqual(len(self.claude("stop")), 1)
+        # a close that was scheduled for a session that is closed by now does nothing either
+        self.assertEqual(self.run_close(0)[0], False)
+        self.assertEqual(len(self.claude("stop")), 1)
+
+    def test_mail_assigned_just_before_the_decision_is_claimed_and_keeps_the_session_open(self):
+        a = self.assistant()
+        t = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        self.run_cli("mail", "reply", t, "--body", "done", sid=m)
+        real = courier.route_all
+
+        def late(root, self_sid=None):
+            out = real(root, self_sid=self_sid)
+            # another process's delivery pass, right after the Stop hook's own, gives this idle session mail
+            mail = mailbox.send(self.root, "assistant", a, "manager", "late", "it arrived late")
+            mailbox.assign(self.root, mailbox.find(self.root, mail["id"])[0], m)
+            return out
+        with mock.patch.object(courier, "route_all", late):
+            _, out, _ = self.hook("stop", m)
+        self.assertIn("it arrived late", json.loads(out)["reason"])
+        self.assertEqual((registry.get(self.root, m)["state"], self.scheduled), ("live", []))
+
+        def woken(root, self_sid=None):
+            out = real(root, self_sid=self_sid)
+            # its mail waiter, which runs beside the Stop hook, claims a notice and marks the session busy
+            note = mailbox.send(self.root, "assistant", a, "manager", "fyi", "a notice", type="notice")
+            mailbox.claim(self.root, mailbox.find(self.root, note["id"])[0], m)
+            registry.set_fields(self.root, m, activity="busy")
+            return out
+        late_task = [x for x in mailbox.listing(self.root, "manager", "cur") if x["subject"] == "late"][0]
+        self.run_cli("mail", "reply", late_task["id"], "--body", "done", sid=m)
+        with mock.patch.object(courier, "route_all", woken):
+            _, out, _ = self.hook("stop", m)
+        self.assertEqual((out, registry.get(self.root, m)["state"], self.scheduled), ("", "live", []))
+
+    def test_a_position_that_takes_new_sessions_does_not_wait_but_the_limit_counts_the_closing_one(self):
+        lead = str(uuid.uuid4())
+        registry.register(self.root, lead, "lead", state="live", launcher="claude-bg")
+        t1 = self.send(lead, "staff", "task one")
+        w1, _ = self.boot("staff")
+        self.run_cli("mail", "reply", t1, "--body", "finished", sid=w1)
+        self.hook("stop", w1)
+        self.assertEqual(registry.get(self.root, w1)["state"], "closing")
+        t2 = self.send(lead, "staff", "task two")        # staff is "new": a new session, at once
+        w2 = mailbox.find(self.root, t2)[0]["claimed_by"]
+        self.assertNotIn(w2, (None, w1))
+
+        def resumed():
+            return [x[x.index("--resume") + 1] for x in self.claude("resume")]
+        self.assertNotIn(w1, resumed())
+        # at the session limit the closing session still counts, because its process still runs
+        p = self.root / core.TABLE_NAME
+        p.write_text(p.read_text(encoding="utf-8").replace("| 6 | close | new |", "| 2 | close | new |"),
+                     encoding="utf-8")
+        rc, out, _ = self.run_cli("mail", "send", "--to", "staff", "--subject", "task three", "--body", "b", sid=lead)
+        t3 = out.split()[1]
+        self.assertIn("Delivery: wait", out)
+        self.assertIn("session limit", out)
+        self.run_close(0)                                 # w1 is closed: the pass that follows spawns for task three
+        w3 = mailbox.find(self.root, t3)[0]["claimed_by"]
+        self.assertNotIn(w3, (None, w1, w2))
+        self.assertNotIn(w1, resumed())
+
+    def test_a_session_that_still_runs_is_never_resumed(self):
+        a = self.assistant()
+        t = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        self.run_cli("mail", "reply", t, "--body", "done", sid=m)
+        # The registry calls it closed while Claude Code still runs it: its SessionEnd hook has run and the
+        # process has not exited yet. `claude agents --json` lists it with a live process.
+        self.hook("session-end", m, reason="other")
+        self.assertEqual(registry.get(self.root, m)["state"], "closed")
+        self.assertTrue(self.stub_sessions()[0]["running"])
+        rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "next", "--body", "b", sid=a)
+        t2 = out.split()[1]
+        self.assertIn("Delivery: wait (session %s)" % m, out)
+        self.assertIn("has not stopped yet; it is resumed with the mail as soon as it has", out)
+        for _ in range(2):
+            courier.route_all(self.root)
+        self.assertEqual(self.claude("resume"), [])
+        self.assertEqual(len(self.stub_sessions()), 1)                       # no copy
+        self.assertIsNone(registry.hold(self.root, "manager"))               # and it is not a failed start
+        self.assertEqual(issue.reports(self.root), [])
+        self.assertEqual(len([j for j in self.journal("deliver") if j["mail"] == t2]), 1)
+        rc, _, err = self.run_cli("session", "resume", m)                    # by hand: refused the same way
+        self.assertEqual(rc, 1)
+        self.assertIn("still running", err)
+        core.write_json(self.state, [dict(s, running=False, pid=None) for s in self.stub_sessions()])   # it exits
+        self.assertEqual([x["action"] for x in courier.route_all(self.root) if x["mail"] == t2], ["resumed"])
+        self.assertEqual([s["sessionId"] for s in self.stub_sessions()], [m])
+
+    def test_waking_never_resumes_a_session_that_did_not_stop(self):
+        a = self.assistant()
+        self.run_cli("hr", "station", "manager")
+        t1 = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        self.run_cli("mail", "reply", t1, "--body", "done", sid=m)
+        self.hook("stop", m)                     # stationed: live and idle, with no mail waiter
+        self.assertEqual((registry.get(self.root, m)["state"], self.scheduled), ("live", []))
+        with mock.patch.dict(os.environ, {"STUB_STOP_RC": "1"}):             # `claude stop` fails
+            t2 = self.send(a, "manager", "the second thing")
+        self.assertEqual(self.claude("resume"), [])
+        # `claude stop` reports success and Claude Code still lists the session with a process
+        with mock.patch.object(launchers, "close", return_value=(True, "said it stopped")), \
+                mock.patch.object(launchers, "STOP_WAIT_SECONDS", 0.2):
+            acts = [x for x in courier.route_all(self.root) if x["mail"] == t2]
+        self.assertEqual([x["action"] for x in acts], ["assigned, waiting for the session to claim it"])
+        self.assertEqual(self.claude("resume"), [])
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], len(self.stub_sessions())), ("live", 1))
+        self.assertEqual(mailbox.find(self.root, t2)[0]["to"]["session"], m)
+        self.assertEqual([x["action"] for x in courier.route_all(self.root) if x["mail"] == t2],
+                         ["woken"])                                          # the stop works now
+        self.assertEqual(mailbox.find(self.root, t2)[0]["claimed_by"], m)
+        self.assertEqual([s["sessionId"] for s in self.stub_sessions()], [m])
+
+    def test_a_close_that_never_ran_is_done_by_sync(self):
+        a, m = self.finished()                   # the process that was to close it died before it did
+        t2 = self.send(a, "manager", "next")
+        self.assertEqual(hr.sync(self.root), [])                             # not overdue yet
+        self.assertEqual(registry.get(self.root, m)["state"], "closing")
+        with mock.patch.object(core, "now_ts", return_value=time.time() + 600):
+            changes = hr.sync(self.root)
+        self.assertEqual(changes, [{"session": m, "change": "its scheduled close was overdue; closed now"}])
+        self.assertEqual(registry.get(self.root, m)["state"], "closed")
+        self.assertEqual(len(self.claude("stop")), 1)
+        self.run_cli("monitor", "once")                                      # the monitor's next pass delivers
+        self.assertEqual(mailbox.find(self.root, t2)[0]["claimed_by"], m)
+
+    def test_unacknowledged_mail_does_not_stay_with_a_session_that_was_closed(self):
+        a = self.assistant()
+        self.run_cli("hr", "station", "manager")
+        t1 = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        note = mailbox.send(self.root, "assistant", a, "manager", "fyi", "a notice", type="notice")
+        mailbox.claim(self.root, mailbox.find(self.root, note["id"])[0], m)      # delivered, not acknowledged
+        late = mailbox.send(self.root, "assistant", a, "manager", "later", "assigned only")
+        mailbox.assign(self.root, mailbox.find(self.root, late["id"])[0], m)
+        self.assertEqual(self.run_cli("mail", "ack", t1, sid=m)[0], 0)
+        self.assertEqual(self.run_cli("session", "close", m)[0], 0)              # closed by hand in the middle
+        mail, box = mailbox.find(self.root, note["id"])
+        self.assertEqual((box, mail["claimed_by"], mail["state"]), ("new", None, "new"))
+        self.assertIsNone(mailbox.find(self.root, late["id"])[0]["to"]["session"])
+        self.assertEqual(mailbox.find(self.root, t1)[0]["claimed_by"], m)        # the task it took stays its own
+
+
+class Leftovers(Base):
+    """What a session leaves behind (docs/design.md 9.2, N3 and N5), and what the journal says about mail
+    that waits (N2)."""
+
+    def test_a_spawn_that_fails_or_never_starts_leaves_no_file(self):
+        a = self.assistant()
+        with mock.patch.dict(os.environ, {"STUB_CLAUDE_UNTRUSTED": "1"}):
+            self.run_cli("mail", "send", "--to", "manager", "--subject", "s", "--body", "b", sid=a)
+        with mock.patch.dict(os.environ, {"STUB_ORCA_UNKNOWN_WORKSPACE": "1"}):
+            self.assertEqual(self.run_cli("session", "spawn", "lead", "--launcher", "orca-tab")[0], 1)
+        with mock.patch.dict(os.environ, {"ASTERISM_TMUX_BIN": str(self.tmp / "no-such-tmux")}):
+            self.assertEqual(self.run_cli("session", "spawn", "lead", "--launcher", "tmux")[0], 1)
+        self.assertEqual(self.run_files("settings-*"), [])
+        self.assertEqual([s["position"] for s in registry.sessions(self.root)], ["assistant"])
+        # the launcher said "backgrounded" and no session ever showed up: dropped, and its file with it
+        with mock.patch.dict(os.environ, {"STUB_AGENTS_LAG": "1"}):
+            out = json.loads(self.run_cli("session", "spawn", "staff", "--launcher", "claude-bg")[1])
+        self.assertEqual(self.run_files("settings-*"), ["settings-%s.json" % out["spawn"]])
+        core.write_json(self.state, [])
+        with mock.patch.object(core, "now_ts", return_value=time.time() + 1000):
+            hr.sync(self.root)
+        self.assertEqual(self.run_files("settings-*"), [])
+        self.assertEqual(registry.sessions(self.root, position="staff"), [])
+        # should it show up after all, it is registered again and gets its settings file back for a resume
+        env = {"ASTERISM_SPAWN": out["spawn"], "CLAUDE_JOB_DIR": "/home/someone/.claude/jobs/" + out["handle"]}
+        late = str(uuid.uuid4())
+        self.hook("session-start", late, "staff", env=env, source="startup")
+        self.assertEqual(self.run_files("settings-*"), ["settings-%s.json" % out["spawn"]])
+        self.assertEqual(registry.get(self.root, late)["launcher"], "claude-bg")
+
+    def test_closed_reason_keeps_the_reason_the_session_was_closed_for(self):
+        a = self.assistant()
+        t1 = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        self.run_cli("mail", "reply", t1, "--body", "done", sid=m)
+        self.hook("stop", m)
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["pid"]), ("closed", "task finished", None))
+        self.hook("session-end", m, reason="other")      # what Claude Code says when the process ends
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["end_reason"]), ("closed", "task finished", "other"))
+        self.send(a, "manager", "a second thing")        # resumed: it is not closed, so there is no reason
+        self.assertIsNone(registry.get(self.root, m)["closed_reason"])
+        self.hook("session-start", m, source="resume")
+        self.hook("session-end", m, reason="prompt_input_exit")      # it ended by itself this time
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["end_reason"]),
+                         ("closed", "prompt_input_exit", "prompt_input_exit"))
+        # closed by hand, and retired
+        w = json.loads(self.run_cli("session", "spawn", "staff", "--launcher", "claude-bg")[1])["session"]
+        self.run_cli("session", "close", w)
+        self.hook("session-end", w, reason="other")
+        self.assertEqual(registry.get(self.root, w)["closed_reason"], "closed by script")
+        self.run_cli("hr", "retire", w)
+        self.hook("session-end", w, reason="other")
+        self.assertEqual((registry.get(self.root, w)["state"], registry.get(self.root, w)["closed_reason"]),
+                         ("retired", "closed by script"))
+
+    def test_run_files_of_sessions_that_are_gone_are_removed(self):
+        a = self.assistant()
+        t1 = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        run = self.root / ".asterism/run"
+        gone = 2 ** 22 + 12345                           # a process ID nothing has
+        # its mail waiter was killed with it and could not clean up; the status line helper recorded its usage
+        core.write_json(run / ("wait-%s.json" % m), {"pid": gone})
+        (run / ("wait-%s.json.lock" % m)).write_text("", encoding="utf-8")
+        lifecycle.record_statusline(self.root, {"session_id": m, "context_window": {"used_percentage": 10}})
+        settings = Path(registry.get(self.root, m)["settings"])
+        self.run_cli("mail", "reply", t1, "--body", "done", sid=m)
+        self.hook("stop", m)
+        self.assertEqual(self.run_files("wait-*") + self.run_files("ctx-*"), [])
+        self.assertTrue(settings.exists())               # closed, not gone for good: a resume reads it again
+        t2 = self.send(a, "manager", "a second thing")
+        self.hook("session-start", m, source="resume")
+        self.run_cli("mail", "reply", t2, "--body", "done", sid=m)
+        self.hook("stop", m, transcript_path=self.transcript(390000), context_window={"context_window_size": 1000000})
+        self.assertEqual(registry.get(self.root, m)["state"], "retired")
+        self.assertFalse(settings.exists())              # retired: never brought back
+        # whatever else is lying about: a failed spawn of an earlier version, a waiter that was killed
+        stale = str(uuid.uuid4())
+        core.write_json(run / ("settings-%s.json" % stale), {"env": {}})
+        core.write_json(run / ("wait-%s.json" % stale), {"pid": gone})
+        (run / ("wait-%s.json.lock" % stale)).write_text("", encoding="utf-8")
+        core.write_json(run / ("ctx-%s.json" % stale), {"pct": 1, "ts": 0})
+        os.utime(run / ("ctx-%s.json" % stale), (1, 1))
+        live = json.loads(self.run_cli("session", "spawn", "staff", "--launcher", "claude-bg")[1])["session"]
+        core.write_json(run / ("wait-%s.json" % live), {"pid": os.getpid()})         # a waiter that is alive
+        keep = Path(registry.get(self.root, live)["settings"])
+        hr.sync(self.root)
+        self.assertEqual(self.run_files("*%s*" % stale), [])
+        self.assertTrue(keep.exists())
+        self.assertEqual(self.run_files("wait-*"), ["wait-%s.json" % live])
+        self.assertEqual(self.run_files("settings-*"), [keep.name])
+
+    def test_a_mail_waiter_that_is_stopped_with_its_session_removes_its_marker(self):
+        core.write_json(self.root / ".asterism/config.json", {"wait_poll_seconds": 0.05, "wait_max_seconds": 30})
+        a = self.assistant()
+        marker = self.root / ".asterism/run" / ("wait-%s.json" % a)
+        env = dict(os.environ, CLAUDE_CODE_SESSION_ID=a)
+        p = subprocess.Popen([str(REPO / "bin/asterism"), "hook", "wait-mail"], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        p.stdin.write(json.dumps({"session_id": a, "cwd": str(self.root)}))
+        p.stdin.close()
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not courier.waiter_alive(self.root, a):
+                time.sleep(0.05)
+            self.assertTrue(courier.waiter_alive(self.root, a))
+            p.terminate()                        # what stopping the session does to its waiter
+            self.assertEqual(p.wait(10), 0)
+        finally:
+            if p.poll() is None:
+                p.kill()
+            p.stdout.close()
+            p.stderr.close()
+        self.assertFalse(marker.exists())
+        # the handler is the waiter's own: a process that only called the hook keeps the one it had
+        import signal
+        before = signal.getsignal(signal.SIGTERM)
+        core.write_json(self.root / ".asterism/config.json", {"wait_poll_seconds": 0.05, "wait_max_seconds": 0.1})
+        self.assertEqual(self.hook("wait-mail", a)[0], 0)
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+
+    def test_a_session_spawned_with_a_prompt_is_busy_from_the_start(self):
+        a = self.assistant()
+        self.send(a, "manager")
+        self.assertEqual(self.only_session("manager", states=("starting",))["activity"], "busy")
+        m, _ = self.boot("manager")
+        self.assertEqual((registry.get(self.root, m)["state"], registry.get(self.root, m)["activity"]),
+                         ("live", "busy"))               # its first prompt is the task: never idle in between
+        self.hook("stop", m)
+        self.assertEqual(registry.get(self.root, m)["activity"], "idle")
+        self.hook("prompt-submit", m)
+        self.hook("session-start", m, source="compact")  # a compaction in the middle of a turn does not end it
+        self.assertEqual(registry.get(self.root, m)["activity"], "busy")
+        # one that was started without a prompt has nothing to do yet
+        sid, _, _ = assistant.start(self.root, attach=False)
+        rec = registry.get(self.root, sid)
+        self.envs[sid] = self.session_env(rec)
+        self.hook("session-start", sid, source="startup")
+        self.assertEqual(registry.get(self.root, sid)["activity"], "idle")
+        # and one that is opened again after it had ended is idle until its next prompt
+        self.hook("session-end", m, reason="other")
+        self.hook("session-start", m, source="resume")
+        self.assertEqual(registry.get(self.root, m)["activity"], "idle")
+
+    def test_waiting_mail_is_journaled_once_per_reason_and_the_assistants_wait_has_its_real_reason(self):
+        mailbox.send(self.root, "manager", None, "assistant", "for the user", "text", type="notice")
+        for _ in range(5):
+            acts = courier.route_all(self.root)
+        self.assertEqual(acts[-1]["action"], "wait")
+        self.assertIn("no session of position assistant is open. Its sessions are opened by the user",
+                      acts[-1]["reason"])
+        self.assertNotIn("session limit", acts[-1]["reason"])
+        lines = self.journal("deliver")
+        self.assertEqual([(j["action"], j["why"]) for j in lines], [("wait", "no-session")])
+        self.assertTrue((self.root / ".asterism/run/waits.json").exists())
+        a = self.assistant()                             # its SessionStart delivers
+        self.assertEqual(mailbox.listing(self.root, "assistant", "new"), [])
+        self.assertFalse((self.root / ".asterism/run/waits.json").exists())
+        # a session limit, then a hold: one line for each reason, however many passes there are
+        self.send(a, "manager", "the first thing")
+        m, _ = self.boot("manager")
+        t2 = self.send(a, "manager", "the second thing")
+        for _ in range(4):
+            courier.route_all(self.root)
+        mine = [j for j in self.journal("deliver") if j["mail"] == t2]
+        self.assertEqual([(j["action"], j["why"]) for j in mine], [("wait", "limit")])
+        # an idle session the scripts may not wake: parked once, not at every pass
+        mailbox.send(self.root, "manager", None, "assistant", "again", "text", type="notice")
+        for _ in range(4):
+            courier.route_all(self.root)
+        parked = [j for j in self.journal("deliver") if j["action"].startswith("assigned, waiting")]
+        self.assertEqual(len(parked), 1)
+
+
+class Unattended(Base):
+    """A position session nobody watches (docs/design.md 6): what would be a permission prompt is refused
+    and the session is told how to go on. Nothing is granted, and the user's own sessions keep their prompts."""
+
+    RM = {"tool_name": "Bash", "tool_input": {"command": "rm -rf build", "description": "Remove build"}}
+
+    def settings_of(self, sid):
+        return json.loads(Path(registry.current(self.root, sid)["settings"]).read_text(encoding="utf-8"))
+
+    def ask(self, sid, env=None, **data):
+        """Run the PermissionRequest hook of a session. Returns its answer, or None when it gave none, which
+        leaves the decision to Claude Code's own prompt."""
+        data = dict(self.RM, **data) if "tool_name" not in data else data
+        rc, out, err = self.hook("permission-request", sid, env=env, hook_event_name="PermissionRequest",
+                                 permission_mode="default", **data)
+        self.assertEqual((rc, err), (0, ""))
+        return json.loads(out)["hookSpecificOutput"] if out else None
+
+    def test_a_spawned_session_refuses_what_would_be_a_prompt(self):
+        a = self.assistant()
+        self.send(a, "manager")
+        m, brief = self.boot("manager")
+        perms = self.settings_of(m)["permissions"]
+        # Documented: `permissions.denyInsteadOfPrompting` is honored from --settings and makes Claude Code
+        # refuse a call that would wait at a prompt. Nothing is allowed that was not, and the mode is untouched.
+        self.assertEqual(perms, {"allow": ["Bash(asterism *)"], "denyInsteadOfPrompting": True})
+        self.assertIn("This session runs unattended", brief)
+        self.assertIn("tell the superior position (assistant) by mail exactly what is needed", brief)
+        answer = self.ask(m)
+        self.assertEqual(answer["hookEventName"], "PermissionRequest")
+        decision = answer["decision"]
+        self.assertEqual(sorted(decision), ["behavior", "message"])     # no `interrupt`: the session goes on
+        self.assertEqual(decision["behavior"], "deny")
+        for words in ('this session of the Asterism position "manager" runs unattended', "this use of Bash",
+                      "Do not wait for an approval", "Go on without it if the task can be done another way",
+                      "tell your superior by mail exactly what you need", "asterism mail send --to assistant"):
+            self.assertIn(words, decision["message"])
+        self.assertEqual([(j["session"], j["position"], j["tool"], j["what"]) for j in self.journal("permission-refused")],
+                         [(m, "manager", "Bash", "rm -rf build")])
+        # every kind of tool, and never an approval, whatever is asked
+        for data in ({"tool_name": "Write", "tool_input": {"file_path": "/etc/hosts", "content": "x"}},
+                     {"tool_name": "AskUserQuestion", "tool_input": {"questions": []}},
+                     {"tool_name": "ExitPlanMode", "tool_input": {}},
+                     {"tool_name": "Bash", "tool_input": {"command": "asterism mail open"},
+                      "permission_suggestions": [{"type": "setMode", "mode": "bypassPermissions"}]}):
+            answer = self.ask(m, **data)
+            self.assertEqual(answer["decision"]["behavior"], "deny", data)
+            self.assertNotIn("updatedPermissions", answer["decision"])
+        # before its SessionStart has registered it under its real ID, the spawn token is enough
+        with mock.patch.dict(os.environ, {"STUB_AGENTS_LAG": "1"}):
+            self.send(m, "supervisor", "a part")
+        p = self.only_session("supervisor", states=("starting",))
+        real = self.real_id(p)
+        self.envs[real] = self.session_env(p)
+        self.assertIn("asterism mail send --to manager", self.ask(real)["decision"]["message"])
+        # and so is the position its settings file names, when the registry does not know the token at all
+        env = {"ASTERISM_SPAWN": str(uuid.uuid4()), "ASTERISM_POSITION": "staff", "CLAUDE_JOB_DIR": "/j/ab12cd34"}
+        self.assertIn("asterism mail send --to lead", self.ask(str(uuid.uuid4()), env=env)["decision"]["message"])
+
+    def test_the_users_own_sessions_keep_their_prompts(self):
+        a = self.assistant()
+        self.assertIsNone(self.ask(a))                   # no answer: Claude Code prompts as it always does
+        self.assertNotIn("runs unattended", self.hook("session-start", a, source="resume")[1])
+        # the assistant as a background session that scripts started is still the session the user talks to
+        sid, _, _ = assistant.start(self.root, attach=False)
+        self.assertEqual(self.settings_of(sid)["permissions"], {"allow": ["Bash(asterism *)"]})
+        self.envs[sid] = self.session_env(registry.get(self.root, sid))
+        self.hook("session-start", sid, source="startup")
+        self.assertIsNone(self.ask(sid))
+        # a session the user opened and named a position for
+        mine = str(uuid.uuid4())
+        _, brief, _ = self.hook("session-start", mine, "manager", source="startup")
+        self.assertEqual(registry.get(self.root, mine)["launcher"], "current")
+        self.assertNotIn("runs unattended", brief)
+        self.assertIsNone(self.ask(mine))
+        self.assertIsNone(self.ask(str(uuid.uuid4())))   # a session Asterism has never seen
+        self.assertEqual(self.journal("permission-refused"), [])
+        # the plugin's hook is the same for every session: what differs is the answer
+        hooks_cfg = json.loads((REPO / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
+        self.assertEqual([h["args"] for g in hooks_cfg["PermissionRequest"] for h in g["hooks"]],
+                         [["hook", "permission-request"]])
+        self.assertNotIn("matcher", hooks_cfg["PermissionRequest"][0])
+
+    def test_prompting_can_be_turned_back_on_and_an_explicit_choice_is_kept(self):
+        a = self.assistant()
+        config, project = self.root / ".asterism/config.json", self.root / ".asterism/claude-settings.json"
+        self.assertEqual(launchers.unattended(self.root), {"mode": "deny", "source": "config.json"})
+        core.write_json(config, {"unattended_prompts": "ask"})
+        self.send(a, "manager")
+        m, brief = self.boot("manager")
+        self.assertEqual(self.settings_of(m)["permissions"], {"allow": ["Bash(asterism *)"]})
+        self.assertNotIn("runs unattended", brief)
+        self.assertIsNone(self.ask(m))
+        self.assertEqual(launchers.unattended(self.root), {"mode": "ask", "source": "config.json"})
+        # the project's own settings file decides before the config, in either direction
+        core.write_json(project, {"permissions": {"allow": ["Bash(asterism *)"], "denyInsteadOfPrompting": True}})
+        self.assertEqual(launchers.unattended(self.root), {"mode": "deny", "source": "claude-settings.json"})
+        self.assertEqual(self.ask(m)["decision"]["behavior"], "deny")
+        core.write_json(config, {})
+        mine = {"allow": ["Bash(asterism *)", "Bash(git status *)"], "deny": ["Read(./.env)"],
+                "denyInsteadOfPrompting": False, "defaultMode": "acceptEdits"}
+        core.write_json(project, {"permissions": mine, "model": "claude-haiku-5-5"})
+        self.assertIsNone(self.ask(m))
+        w = json.loads(self.run_cli("session", "spawn", "staff", "--launcher", "claude-bg")[1])["session"]
+        built = self.settings_of(w)
+        self.assertEqual((built["permissions"], built["model"]), (mine, "claude-haiku-5-5"))   # written over nothing
+        # the Permission mode column is passed on as it is, and the refusal stands beside it
+        core.write_json(project, {"permissions": {"allow": ["Bash(asterism *)"]}})
+        p = self.root / core.TABLE_NAME
+        p.write_text(p.read_text(encoding="utf-8").replace("| 2 | close | resume | auto | - |",
+                                                           "| 2 | close | resume | tmux | acceptEdits |"),
+                     encoding="utf-8")
+        s = json.loads(self.run_cli("session", "spawn", "supervisor")[1])["session"]
+        new = [c["argv"] for c in self.calls("tmux") if c["argv"][:1] == ["new-session"]][0]
+        self.assertIn("--permission-mode acceptEdits", new[-1])
+        self.assertEqual(self.settings_of(s)["permissions"], {"allow": ["Bash(asterism *)"],
+                                                              "denyInsteadOfPrompting": True})
+        self.assertEqual(self.ask(s)["decision"]["behavior"], "deny")
+        # a broken or empty project file changes nothing about the default
+        project.write_text("{ not json", encoding="utf-8")
+        self.assertEqual(launchers.unattended(self.root)["mode"], "deny")
+        core.write_json(config, {"unattended_prompts": "sometimes"})
+        self.assertEqual(launchers.unattended(self.root)["mode"], "deny")
+
+    def test_an_orca_tab_session_may_run_the_check_orca_asks_for(self):
+        a = self.assistant()
+        self.run_cli("hr", "station", "manager")
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_me"}):
+            t1 = self.send(a, "manager")
+            m, _ = self.boot("manager")
+            # the one command Orca asks a woken session to run, and nothing else of the Orca CLI
+            self.assertEqual(self.settings_of(m)["permissions"],
+                             {"allow": ["Bash(asterism *)", "Bash(orca-ide orchestration check *)"],
+                              "denyInsteadOfPrompting": True})
+            self.run_cli("mail", "reply", t1, "--body", "done", sid=m)
+            self.hook("stop", m)
+            self.send(a, "manager", "the second thing")              # woken with `orca orchestration send`
+        self.assertTrue([c for c in self.calls("orca") if c["argv"][:2] == ["orchestration", "send"]])
+        # a rule the project already has is not doubled, and a background session gets none
+        core.write_json(self.root / ".asterism/claude-settings.json",
+                        {"permissions": {"allow": ["Bash(orca-ide orchestration check *)"]}})
+        s = json.loads(self.run_cli("session", "spawn", "supervisor", "--launcher", "orca-tab")[1])["session"]
+        self.assertEqual(self.settings_of(s)["permissions"]["allow"], ["Bash(orca-ide orchestration check *)"])
+        core.write_json(self.root / ".asterism/claude-settings.json", {"permissions": {"allow": ["Bash(asterism *)"]}})
+        w = json.loads(self.run_cli("session", "spawn", "staff", "--launcher", "claude-bg")[1])["session"]
+        self.assertEqual(self.settings_of(w)["permissions"]["allow"], ["Bash(asterism *)"])
+        for rule in (launchers.ORCA_CHECK_RULE,):
+            self.assertNotIn("(orca ", rule)             # never the bare name: outside Orca that is the screen reader
+
+
+class MonitorAutostart(Base):
+    """The monitor runs without being started by hand (docs/design.md 3.8): it is started when there is
+    time-based work, there is one per project, it leaves when the work is done, and the user's `asterism
+    monitor stop` is respected."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("ASTERISM_NO_MONITOR")    # in the patched environment; the patcher puts everything back
+        core.write_json(self.root / ".asterism/config.json",
+                        {"monitor_interval_seconds": 0.1, "monitor_idle_seconds": 0.5, "spawn_retry_seconds": 0.3})
+        self.addCleanup(self.stop_monitor)
+
+    def stop_monitor(self):
+        pid = (core.read_json(self.root / ".asterism/run/monitor.json") or {}).get("pid")
+        courier.monitor_stop(self.root)
+        deadline = time.time() + 10
+        while pid and core.pid_alive(pid) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(courier.monitor_status(self.root)["running"])       # no test leaves a monitor behind
+
+    def running(self):
+        return courier.monitor_status(self.root)["running"]
+
+    def wait_for(self, fn, seconds=10):
+        deadline = time.time() + seconds
+        while time.time() < deadline and not fn():
+            time.sleep(0.05)
+        return fn()
+
+    def test_started_when_there_is_work_one_per_project_and_gone_when_the_work_is_done(self):
+        a = self.assistant()                     # a session of the user's and nothing to do: no monitor
+        time.sleep(0.3)
+        self.assertFalse(self.running())
+        self.assertEqual(self.journal("monitor-started"), [])
+        t = self.send(a, "manager")              # a position session is starting: somebody has to watch the clock
+        self.assertTrue(self.wait_for(self.running))
+        st = courier.monitor_status(self.root)
+        self.assertEqual((st["auto"], st["autostart"], st["work"]), (True, "on", True))
+        pid = st["pid"]
+        for _ in range(5):                       # asked for again and again: there is one
+            self.assertFalse(courier.ensure_monitor(self.root))
+            courier.route_all(self.root)
+        self.assertEqual(len(self.journal("monitor-started")), 1)
+        env = dict(os.environ, ASTERISM_ROOT=str(self.root))
+        r = subprocess.run([str(REPO / "bin/asterism"), "monitor", "run"], capture_output=True, text=True, env=env,
+                           timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("The monitor is already running (pid %d)." % pid, r.stderr)
+        r = subprocess.run([str(REPO / "bin/asterism"), "monitor", "run", "--auto"], capture_output=True, text=True,
+                           env=env, timeout=60)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))                  # a second automatic start leaves quietly
+        self.assertEqual(courier.monitor_status(self.root)["pid"], pid)
+        # the work ends: the session answers and is closed, the assistant reads the reply
+        m, _ = self.boot("manager")
+        self.run_cli("mail", "reply", t, "--body", "done", sid=m)
+        self.hook("stop", m)
+        self.hook("prompt-submit", a)
+        self.hook("stop", a)
+        self.assertFalse(courier.has_work(self.root))
+        self.assertTrue(self.wait_for(lambda: not self.running()))           # it left by itself
+        self.assertFalse(core.pid_alive(pid))
+        self.assertEqual([j["reason"] for j in self.journal("monitor-exit")], ["no work"])
+        self.assertEqual(self.run_files("monitor.json"), [])
+
+    def test_the_time_based_work_gets_done_with_nobody_starting_anything(self):
+        with mock.patch.dict(os.environ, {"ASTERISM_NO_MONITOR": "1", "STUB_CLAUDE_RC": "3"}):
+            a = self.assistant()
+            mid = self.send(a, "manager")        # the start fails; the next try is due after the wait
+        self.assertEqual(mailbox.find(self.root, mid)[1], "new")
+        self.assertFalse(self.running())
+        self.hook("session-start", a, source="resume")       # any session start brings the monitor up
+        self.assertTrue(self.wait_for(self.running))
+        # nobody runs `asterism session retry` or `asterism monitor once`: the monitor tries again
+        self.assertTrue(self.wait_for(lambda: mailbox.find(self.root, mid)[1] == "cur"))
+        self.assertEqual(len(self.only_session("manager", states=("starting",))["id"]), 36)
+
+    def test_the_users_stop_is_respected_until_they_start_it_again(self):
+        a = self.assistant()
+        self.send(a, "manager")
+        self.assertTrue(self.wait_for(self.running))
+        rc, out, _ = self.run_cli("monitor", "stop")
+        self.assertEqual(rc, 0)
+        self.assertIn("Monitor stopped. It is not started automatically in this project again until `asterism "
+                      "monitor start`.", out)
+        self.assertFalse(self.running())
+        self.assertTrue(courier.has_work(self.root))                         # there is work, and still:
+        self.assertFalse(courier.ensure_monitor(self.root))
+        courier.route_all(self.root)
+        self.hook("session-start", a, source="resume")
+        time.sleep(0.4)
+        self.assertFalse(self.running())
+        st = json.loads(self.run_cli("monitor", "status")[1])
+        self.assertEqual((st["running"], st["autostart"]),
+                         (False, "off: `asterism monitor stop` was run; `asterism monitor start` turns it on again"))
+        self.assertEqual(len(self.journal("monitor-started")), 1)
+        rc, out, _ = self.run_cli("monitor", "start")
+        self.assertIn("Monitor started, pid", out)
+        self.assertTrue(self.wait_for(self.running))
+        st = courier.monitor_status(self.root)
+        self.assertEqual((st["auto"], st["autostart"]), (False, "on"))       # theirs: it stays until they stop it
+        self.assertIn("already running", self.run_cli("monitor", "start")[1])
+
+    def test_off_in_the_config_and_what_counts_as_work(self):
+        core.write_json(self.root / ".asterism/config.json", {"monitor_autostart": False})
+        self.assertFalse(courier.has_work(self.root))                        # a fresh project
+        mailbox.send(self.root, "manager", None, "assistant", "for the user", "text", type="notice")
+        courier.route_all(self.root)
+        self.assertFalse(courier.has_work(self.root))    # only the user opening a session moves that mail on
+        a = self.assistant()
+        self.assertTrue(courier.has_work(self.root))     # delivered to it and not acknowledged yet
+        self.hook("stop", a)
+        self.assertFalse(courier.has_work(self.root))    # the user's own session is not watched by the clock
+        with mock.patch.dict(os.environ, {"STUB_CLAUDE_RC": "3"}):
+            mid = self.send(a, "manager")
+        self.assertTrue(courier.has_work(self.root))     # mail that waits for the next try
+        self.assertFalse(courier.ensure_monitor(self.root))
+        self.assertTrue(courier.monitor_status(self.root)["autostart"].startswith("off: `monitor_autostart` is false"))
+        self.run_cli("session", "retry", "manager")
+        self.assertTrue(courier.has_work(self.root))     # a position session that is starting
+        m, _ = self.boot("manager")
+        self.run_cli("mail", "reply", mid, "--body", "done", sid=m)
+        self.hook("stop", m)
+        self.hook("prompt-submit", a)
+        self.hook("stop", a)
+        self.assertFalse(courier.has_work(self.root))
+        time.sleep(0.3)
+        self.assertFalse(self.running())
+        self.assertEqual(self.journal("monitor-started"), [])
 
 
 class Assistant(Base):
@@ -1136,6 +2005,13 @@ class HumanResources(Base):
         self.assertIsNone(hr.waiting({"state": "working", "status": "busy"}))
         self.assertIsNone(hr.waiting({"state": "done", "status": "idle", "waitingFor": None}))
         self.assertIn("waiting for: a b", hr.waiting({"waitingFor": " a\n b "}))
+        # the documented values of `waitingFor` are explained; anything else is only quoted
+        self.assertIn("That is: it waits at a permission prompt for an approval.", notices[blocked]["body"])
+        for what in ("permission prompt", "input needed", "sandbox request", "worker request", "dialog open"):
+            self.assertIn(" That is: it ", hr.waiting({"state": "blocked", "status": "waiting", "waitingFor": what}))
+        self.assertNotIn("That is", hr.waiting({"status": "waiting", "waitingFor": "something new"}))
+        self.assertEqual(sorted(hr.WAITING_FOR), ["dialog open", "input needed", "permission prompt",
+                                                  "sandbox request", "worker request"])
         agents.write_text(json.dumps([dict(rows[1], state="working", status="busy")]), encoding="utf-8")
         with mock.patch.dict(os.environ, {"STUB_AGENTS": str(agents)}):
             hr.sync(self.root)                                                    # moving again: told anew next time
@@ -1229,7 +2105,7 @@ class McpAndCli(Base):
         self.assertNotIn("email", manifest["author"])
         hooks_cfg = json.loads((REPO / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
         entries = [h for groups in hooks_cfg.values() for g in groups for h in g["hooks"]]
-        self.assertEqual(len(entries), 7)
+        self.assertEqual(len(entries), 8)
         for h in entries:
             # exec form: command is just the executable and every argument is in args; no shell is involved,
             # so a path with spaces is not split
@@ -1269,7 +2145,7 @@ class McpAndCli(Base):
                     if h["args"][1] == "session-start":
                         self.assertIn("assistant", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(ran, ["session-start", "wait-mail", "prompt-submit", "stop", "wait-mail",
-                               "pre-compact", "session-end"])
+                               "permission-request", "pre-compact", "session-end"])
         rec = registry.get(self.root, sid)
         self.assertEqual((rec["position"], rec["state"]), ("assistant", "closed"))
 
@@ -1969,13 +2845,15 @@ class Doctor(Base):
             self.assertIn("never writes %s" % self.claude_config, t["fix"])
             core.write_json(self.claude_config, {"projects": {}, "numStartups": 7})
         self.assertIn("NOT READY. Required and missing: Workspace trust.", unchanged(lambda: self.run_cli("doctor"))[1])
-        # a folder above was trusted: what that means for `claude --bg` was not verified, and doctor says so
+        # A folder above was trusted. The project is not inside a git repository, and there the trust of a
+        # folder covers its subfolders [docs: permissions].
         self.trust(self.tmp)
         rc, report, checks = unchanged(self.doctor)
         t = checks["workspace-trust"]
-        self.assertEqual((rc, t["status"], "workspace-trust" in report["warnings"]), (0, "warning", True))
-        self.assertIn("a folder above it has one: %s" % self.tmp, t["observed"])
-        self.assertIn("was not verified with a real session", t["note"])
+        self.assertEqual((rc, t["status"], "workspace-trust" in report["warnings"]), (0, "ready", False))
+        self.assertEqual(t["observed"], "Claude Code has a trust record for %s, a folder above the project (in %s)"
+                         % (self.tmp, self.claude_config))
+        self.assertIn("not inside a git repository", t["note"])
         # a record for the path the project really is at counts when the project is named through a link
         link = self.tmp / "link-to-project"
         os.symlink(self.root, link)
@@ -2017,6 +2895,112 @@ class Doctor(Base):
         self.assertNotIn("PLANTED", out + err)
         self.assertNotIn("another-project", out + err)
         self.assertEqual(self.calls("claude"), [c for c in self.calls("claude") if c["argv"] == ["--version"]])
+
+    def test_workspace_trust_follows_the_git_repository_root(self):
+        """The documented rule: inside a repository trust is keyed on the repository root."""
+        repo = (self.tmp / "repo").resolve()
+        project = repo / "tools" / "flow"
+        project.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        self.assertEqual(self.run_cli("init", "--root", str(project))[0], 0)
+
+        def trust_of(*trusted):
+            core.write_json(self.claude_config, {"projects": {}})
+            self.trust(*trusted)
+            before = self.claude_config.read_bytes()
+            rc, report, checks = self.doctor("--root", str(project))
+            self.assertEqual(self.claude_config.read_bytes(), before)
+            return rc, checks["workspace-trust"], checks
+        rc, t, _ = trust_of()
+        self.assertEqual((rc, t["status"]), (1, "missing"))
+        self.assertIn("no trust record for the repository root %s" % repo, t["observed"])
+        self.assertIn("keys trust on the repository root, here %s" % repo, t["note"])
+        # a record for a folder above the repository root does not count
+        rc, t, _ = trust_of(self.tmp.resolve())
+        self.assertEqual((rc, t["status"]), (1, "missing"))
+        self.assertIn("the one for %s, a folder above the repository, does not cover it" % self.tmp.resolve(),
+                      t["observed"])
+        self.assertIn("accept the trust prompt", t["fix"])
+        # a record for the project folder, below the root, is not what the rule keys on: not established
+        rc, t, _ = trust_of(project)
+        self.assertEqual((rc, t["status"]), (0, "warning"))
+        self.assertIn("no trust record for the repository root %s; the project folder %s has one" % (repo, project),
+                      t["observed"])
+        # the repository root is trusted: a project in a subfolder is covered
+        rc, t, checks = trust_of(repo)
+        self.assertEqual((rc, t["status"]), (0, "ready"))
+        self.assertEqual(t["observed"], "Claude Code has a trust record for %s, the root of the git repository the "
+                         "project is in (in %s)" % (repo, self.claude_config))
+        self.assertEqual(checks["git-repository"]["observed"], str(repo))
+        # ... but a repository nested in it is not (a submodule: `.git` is a file there)
+        nested = repo / "vendor" / "lib"
+        nested.mkdir(parents=True)
+        (nested / ".git").write_text("gitdir: ../../.git/modules/lib\n", encoding="utf-8")
+        self.assertEqual(doctor.repository_root(nested / "src"), nested)
+        self.assertEqual(doctor.trust_record(nested), ("outside", str(repo)))
+        # a linked worktree is keyed on the main checkout's root
+        worktree = self.tmp.resolve() / "wt"
+        worktree.mkdir()
+        (worktree / ".git").write_text("gitdir: %s/.git/worktrees/wt\n" % repo, encoding="utf-8")
+        self.assertEqual(doctor.repository_root(worktree), repo)
+        self.assertEqual(doctor.trust_record(worktree), ("own", str(repo)))
+        self.assertIsNone(doctor.repository_root(self.tmp))
+        # the project is the repository root itself: as before
+        (self.root / ".git").mkdir()
+        core.write_json(self.claude_config, {"projects": {}})
+        self.trust(self.root)
+        rc, report, checks = self.doctor()
+        self.assertEqual((rc, checks["workspace-trust"]["observed"]),
+                         (0, "Claude Code has a trust record for %s (in %s)" % (self.root, self.claude_config)))
+        self.assertEqual(self.calls("claude"), [c for c in self.calls("claude") if c["argv"] == ["--version"]])
+
+    def test_launcher_fallback_and_unattended_prompts_are_reported(self):
+        rc, report, checks = self.doctor()
+        f, u = checks["launcher-fallback"], checks["unattended-prompts"]
+        self.assertEqual((f["status"], f["required"], f["observed"]),
+                         ("ready", False, "not needed: every position starts with claude-bg"))
+        self.assertEqual((u["status"], u["required"]), ("ready", False))
+        self.assertIn("refused, not asked (`unattended_prompts` in %s)" % (self.root / ".asterism/config.json"),
+                      u["observed"])
+        self.assertIn("Nothing is granted by this.", u["note"])
+        self.assertIn("was not verified with a real session", u["note"])
+        inside = {"ORCA_TERMINAL_HANDLE": "term_me"}
+        rc, report, checks = self.doctor(**inside)
+        self.assertEqual(checks["launcher-fallback"]["observed"],
+                         "orca-tab falls back to claude-bg (manager, supervisor, lead, staff)")
+        self.assertIn("An untrusted workspace has no fallback", checks["launcher-fallback"]["note"])
+        with self.changed(".asterism/config.json", '{"launcher_fallback": "none", "unattended_prompts": "ask"}'):
+            rc, report, checks = self.doctor(**inside)
+            f, u = checks["launcher-fallback"], checks["unattended-prompts"]
+            self.assertEqual((rc, f["status"], u["status"]), (0, "warning", "warning"))    # warnings, still ready
+            self.assertIn("when orca-tab cannot start a session, the mail waits until it can", f["observed"])
+            self.assertIn("asked (`unattended_prompts` in", u["observed"])
+            self.assertIn("waits at a permission prompt until somebody answers", u["observed"])
+            for cid in ("launcher-fallback", "unattended-prompts"):
+                self.assertIn(cid, report["warnings"])
+            self.assertEqual(self.doctor()[2]["launcher-fallback"]["observed"],
+                             "off (`launcher_fallback` is `none`); every position starts with claude-bg anyway")
+        # an explicit choice in the project's settings file decides before the config
+        with self.changed(".asterism/claude-settings.json",
+                          '{"permissions": {"allow": ["Bash(asterism *)"], "denyInsteadOfPrompting": false}}'):
+            u = self.doctor()[2]["unattended-prompts"]
+            self.assertEqual(u["status"], "warning")
+            self.assertIn("asked (`permissions.denyInsteadOfPrompting` in", u["observed"])
+        with self.changed(".asterism/claude-settings.json",
+                          '{"permissions": {"allow": ["Bash(asterism *)"], "denyInsteadOfPrompting": "yes"}}'):
+            rc, report, checks = self.doctor()
+            self.assertEqual((rc, report["missing"]), (1, ["claude-settings"]))
+            self.assertIn("`permissions.denyInsteadOfPrompting` must be true or false",
+                          checks["claude-settings"]["observed"])
+        with self.changed(".asterism/config.json", '{"launcher_fallback": "tmux", "unattended_prompts": "maybe", '
+                                                   '"monitor_autostart": 1, "monitor_idle_seconds": 0}'):
+            rc, report, checks = self.doctor()
+            self.assertEqual((rc, report["missing"]), (1, ["config"]))
+            self.assertEqual(checks["config"]["observed"],
+                             '`launcher_fallback` must be one of claude-bg, none, not "tmux"; `unattended_prompts` '
+                             'must be one of deny, ask, not "maybe"; `monitor_autostart` must be true or false, '
+                             'not 1; `monitor_idle_seconds` must be a positive number, not 0')
+        self.assertEqual({tuple(c["argv"]) for c in self.calls()}, {("--version",)})
 
     def test_git_repository_is_a_warning_only(self):
         rc, report, checks = self.doctor()

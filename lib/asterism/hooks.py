@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 import time
 
@@ -102,7 +103,22 @@ def brief(root, position: str, sid: str, source: str) -> str:
     elif source == "compact":
         lines.append("This session has just been compacted. Under the workflow's rules it retires once the tasks "
                      "it holds are finished, and it takes no new ones.")
+    if position != core.ASSISTANT and _unattended(root, registry.get(root, sid)):
+        lines.append(UNATTENDED_BRIEF % (pos.parent or "the superior"))
     return "\n".join(lines)
+
+
+UNATTENDED_BRIEF = ("This session runs unattended: nobody is there to answer a permission prompt, so a tool call "
+                    "that would need approval is refused instead of asked, and nothing waits. When that happens, "
+                    "go on without it if the task can be done another way. If it cannot, tell the superior "
+                    "position (%s) by mail exactly what is needed: the tool, the exact command or path, and why.")
+
+
+def _unattended(root, rec) -> bool:
+    """Whether this is a session scripts spawned in a project where such a session refuses what would be a
+    permission prompt. A session the user opened is never one, and neither is the assistant."""
+    return bool(rec and rec.get("launcher") in launchers.NAMES and rec.get("position") != core.ASSISTANT
+                and launchers.unattended(root)["mode"] == "deny")
 
 
 def session_start(root, data) -> int:
@@ -112,11 +128,16 @@ def session_start(root, data) -> int:
     source = data.get("source") or "startup"
     pid = int(os.environ.get("CLAUDE_PID") or os.getppid())
     job = _job_id()
-    fields = {"state": "live", "activity": "idle", "pid": pid, "cwd": data.get("cwd"),
+    fields = {"state": "live", "pid": pid, "cwd": data.get("cwd"),
               "transcript": data.get("transcript_path"), "kind": "background" if job else "interactive",
-              "pending": False}
+              "pending": False, "closed_reason": None, "close_id": None, "closing_ts": None}
     token = os.environ.get("ASTERISM_SPAWN")
     held_by = registry.current(root, token) if rec is None and token else None
+    # Activity is the hooks' own bookkeeping (UserPromptSubmit, Stop). It is only set here for a session whose
+    # process had ended: one that scripts spawned or resumed with a prompt is `starting` and already busy with
+    # it, and a compaction in the middle of a turn does not end the turn.
+    if (rec or held_by or {}).get("state") in ("closing", "closed", "retired"):
+        fields["activity"] = "idle"
     if held_by is not None:
         # A session that scripts spawned, here under an ID the registry has not seen: a background session,
         # whose ID Claude Code assigned, or the session after /clear, or a copy Claude Code made on resume.
@@ -158,6 +179,10 @@ def session_start(root, data) -> int:
     rec = registry.register(root, sid, position, **fields)
     if rec.get("launcher") in launchers.NAMES:
         registry.hold_clear(root, position)       # a session that scripts started has shown up: starts work again
+        spawn = rec.get("spawn")
+        if spawn and not launchers.settings_path(root, spawn).exists():
+            # its settings file was removed with an entry that was given up on; a resume reads it again
+            launchers.build_settings(root, position, spawn, rec.get("launcher"))
     if source == "compact" and position != core.ASSISTANT:
         registry.set_fields(root, sid, compacted=True, retiring=True, retire_reason="compacted")
         registry.journal(root, "retiring", session=sid, position=position, reason="compacted")
@@ -177,6 +202,12 @@ def prompt_submit(root, data) -> int:
     sid, position, rec = _identify(root, data)
     if not rec:
         return 0
+    if rec.get("state") == "closing":
+        # A prompt reached a session whose close is scheduled: it is taken up again, and that close finds
+        # the session live and stops nothing.
+        registry.take_up(root, sid, activity="busy")
+    elif rec.get("state") == "closed":
+        registry.set_fields(root, sid, state="live", activity="busy", closed_reason=None)   # evidently running
     registry.set_fields(root, sid, activity="busy")
     mails = _claim_assigned(root, position, sid)
     if mails:
@@ -191,6 +222,8 @@ def stop(root, data) -> int:
     cfg = core.load_config(root)
     tokens, limit, pct = lifecycle.usage(root, cfg, sid, data)
     fields = {"activity": "idle"}
+    if rec.get("state") == "closed":
+        fields.update(state="live", closed_reason=None)     # its own hook runs, so it is running
     if pct is not None:
         fields.update(ctx_pct=pct, ctx_tokens=tokens)
     over = pct is not None and pct >= float(cfg["retire_pct"])
@@ -205,7 +238,27 @@ def stop(root, data) -> int:
         courier.route_all(root, self_sid=sid)
     except core.AsterismError:
         pass
-    mails = _claim_assigned(root, position, sid)
+    close, close_id = False, None
+    # What follows is decided under the courier's lock. Mail is assigned to this session either before this
+    # point, and then it is claimed here and the session goes on, or after it, and then the courier sees
+    # what was decided here: a session that is `closing` gets no mail (docs/design.md 3.5).
+    with core.locked(core.state(root) / "route"):
+        mails = _claim_assigned(root, position, sid)
+        now = registry.get(root, sid) or rec
+        if mails or is_assistant or now.get("activity") == "busy" or mailbox.open_tasks(root, position, sid):
+            pass      # mail to go on with; the user's session; its waiter just woke it; or a task is not over
+        else:
+            scripted = rec.get("launcher") in launchers.NAMES     # scripts never close a session the user opened
+            if rec.get("retiring"):
+                registry.retire(root, sid, rec.get("retire_reason") or "retirement condition met")
+                close = scripted
+            elif scripted and not registry.is_stationed(root, rec) \
+                    and table_mod.load(root).get(position).after != "keep":
+                closing = registry.mark_closing(root, sid, "task finished")
+                if closing:
+                    close, close_id = True, closing["close_id"]
+                    registry.journal(root, "closing", session=sid, position=position, reason="task finished")
+            # otherwise the user's own, stationed, or the table says keep: it stays open
     if mails:
         registry.set_fields(root, sid, activity="busy")
         _out({"decision": "block", "reason": "New Asterism mail has arrived; keep going with it:\n\n"
@@ -221,19 +274,8 @@ def stop(root, data) -> int:
                   "user's current goal, mail that was sent and not answered yet, and the next steps. Then this "
                   "turn can end." % (pct, cfg["retire_pct"])})
         return 0
-    if mailbox.open_tasks(root, position, sid):
-        return 0                                  # the task is not over (say, waiting for a reply): stay open
-    scripted = rec.get("launcher") in launchers.NAMES     # scripts never close a session the user opened
-    if rec.get("retiring"):
-        registry.retire(root, sid, rec.get("retire_reason") or "retirement condition met")
-        if scripted:
-            launchers.schedule_close(root, sid)
-    elif not scripted or registry.is_stationed(root, rec) or table_mod.load(root).get(position).after == "keep":
-        pass                                      # the user's own, stationed, or the table says keep: stay open
-    else:
-        registry.set_fields(root, sid, state="closed", closed_reason="task finished")
-        registry.journal(root, "closed-after-task", session=sid, position=position)
-        launchers.schedule_close(root, sid)
+    if close:
+        launchers.schedule_close(root, sid, close_id)     # outside the lock: the close ends with a delivery pass
     return 0
 
 
@@ -258,19 +300,38 @@ def wait_mail(root, data) -> int:
             return 0                              # this session already has a mail waiter
         core.write_json(marker, {"pid": os.getpid(), "started": core.iso()})
     deadline = time.time() + float(cfg["wait_max_seconds"])
+    previous = None
+    try:
+        # The waiter is stopped with its session. Leave on SIGTERM the way a timeout does, so that the marker
+        # goes; a waiter that is killed outright leaves it to `hr sync`.
+        previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    except ValueError:
+        pass                                      # not the main thread (the tests)
     try:
         while time.time() < deadline:
             rec = registry.get(root, sid)
-            if not rec or rec.get("state") in ("closed", "retired"):
+            if not rec or rec.get("state") in ("closing", "closed", "retired"):
                 return 0
-            mails = _claim_assigned(root, position, sid)
-            if mails:
-                registry.set_fields(root, sid, activity="busy")
-                sys.stderr.write("New Asterism mail:\n\n" + "\n\n".join(mailbox.render(m) for m in mails) + "\n")
-                return 2
+            if any(m["to"].get("session") == sid for m in mailbox.listing(root, position, "new")):
+                # Claimed under the courier's lock, like the decision of the Stop hook that runs beside this
+                # waiter: either the session is closing by now and the mail stays for the close to deliver,
+                # or the session is marked busy here and that hook leaves it open.
+                with core.locked(core.state(root) / "route"):
+                    rec = registry.get(root, sid)
+                    if not rec or rec.get("state") in ("closing", "closed", "retired"):
+                        return 0
+                    mails = _claim_assigned(root, position, sid)
+                    if mails:
+                        registry.set_fields(root, sid, activity="busy")
+                if mails:
+                    sys.stderr.write("New Asterism mail:\n\n" + "\n\n".join(mailbox.render(m) for m in mails)
+                                     + "\n")
+                    return 2
             time.sleep(float(cfg["wait_poll_seconds"]))
         return 0
     finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
         cur = core.read_json(marker) or {}
         if cur.get("pid") == os.getpid():
             try:
@@ -304,15 +365,57 @@ def session_end(root, data) -> int:
     if not rec:
         return 0
     reason = data.get("reason") or "other"
-    fields = {"activity": "idle", "closed_reason": reason}
+    fields = {"activity": "idle", "end_reason": reason, "close_id": None, "closing_ts": None}
+    # `closed_reason` is the reason the session was closed for. When scripts closed it (its task ended, it
+    # retired), that reason stays; what Claude Code says about the end of the process is `end_reason`.
+    # /clear is the exception: the session that follows in the same process is found through it.
+    kept = rec.get("state") in ("closing", "closed", "retired") and rec.get("closed_reason")
+    if reason == "clear" or not kept:
+        fields["closed_reason"] = reason
     if rec.get("state") != "retired":
         fields["state"] = "closed"
+    if reason != "clear":
+        fields["pid"] = None                      # the process ends, or goes on with another session (/resume)
     registry.set_fields(root, sid, **fields)
     return 0
 
 
+def permission_request(root, data) -> int:
+    """PermissionRequest: Claude Code is about to ask for permission, or would refuse a call because nobody
+    can be asked. In a position session that scripts spawned nobody is there to answer, and a session that
+    waits at a prompt stops the whole chain. So the call is refused, with a message that tells the session
+    how to go on. Nothing is ever allowed here, and a session the user opened, the assistant included,
+    gets no answer from this hook: no output is no decision, and Claude Code prompts as it always does."""
+    sid, position, rec = _identify(root, data)
+    token = os.environ.get("ASTERISM_SPAWN")
+    if rec is None and token:
+        # not registered under this ID (yet): the place its spawn token holds, or, when the registry does not
+        # know the token either, the position its settings file names. Only a spawn's settings file sets these.
+        rec = registry.current(root, token) or {"launcher": "claude-bg", "position": position}
+    if not rec or not _unattended(root, rec):
+        return 0
+    position = rec.get("position")
+    pos = table_mod.load(root).positions.get(position)
+    boss = pos.parent if pos and pos.parent and pos.parent != core.USER else None
+    tool = str(data.get("tool_name") or "this tool")
+    told = ("`asterism mail send --to %s --subject <subject> --body-file <file>`, or in the reply to the task"
+            % boss if boss else "the reply to the task")
+    _out({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
+        "behavior": "deny",
+        "message": "Refused, not asked: this session of the Asterism position \"%s\" runs unattended, and nobody "
+                   "is there to approve this use of %s. Do not wait for an approval and do not repeat the same "
+                   "call. Go on without it if the task can be done another way. If it cannot, tell your "
+                   "superior by mail exactly what you need (the tool, the exact command or path, and why): %s."
+                   % (position, tool, told)}}})
+    what = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    what = what.get("command") or what.get("file_path") or what.get("url") or ""
+    registry.journal(root, "permission-refused", session=sid, position=position, tool=tool, what=str(what)[:120])
+    return 0
+
+
 HANDLERS = {"session-start": session_start, "prompt-submit": prompt_submit, "stop": stop,
-            "wait-mail": wait_mail, "pre-compact": pre_compact, "session-end": session_end}
+            "wait-mail": wait_mail, "pre-compact": pre_compact, "session-end": session_end,
+            "permission-request": permission_request}
 
 
 def main(event: str, stdin=None) -> int:

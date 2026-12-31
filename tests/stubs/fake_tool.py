@@ -13,6 +13,18 @@ The `claude` stub behaves the way Claude Code 2.1.352 was measured to (docs/desi
     `state` and `status`. The short ID is usually the start of the session ID, and not always.
   - `claude stop <short id>` stops a session.
 
+Documented, not measured (code.claude.com/docs, read on 2026-12-30):
+
+  - A row of `claude agents --json` has `pid` and `status` only while the session's process is alive, and
+    `waitingFor` when `status` is `waiting`: `permission prompt`, `input needed`, `sandbox request`,
+    `worker request` or `dialog open` [agent-view, "List sessions as JSON"]. The stub lists a stopped
+    session without `pid`; the tests plant rows with `waitingFor` through STUB_AGENTS.
+
+Read in the files of the installed Orca CLI (1.4.326), not measured and not documented:
+
+  - with the Orca application not running, the CLI answers with the error code `runtime_unavailable`
+    ("Orca isn't running.").
+
 The sessions live in the JSON file $STUB_STATE. Switches, all environment variables:
 
   STUB_CLAUDE_VERSION      what `claude --version` prints
@@ -22,6 +34,8 @@ The sessions live in the JSON file $STUB_STATE. Switches, all environment variab
   STUB_AGENTS_LAG=1        `claude agents --json` does not list the sessions of $STUB_STATE (not listed yet)
   STUB_AGENTS              a JSON file with more rows for `claude agents --json`
   STUB_ORCA_UNKNOWN_WORKSPACE=1  `orca terminal create` fails with selector_not_found
+  STUB_ORCA_NOT_RUNNING=1        `orca terminal create` fails with runtime_unavailable
+  STUB_STOP_RC             exit code of `claude stop` when it is not 0: the session keeps running
   STUB_ORCA_SEND_RC, STUB_GH_RC  exit codes of `orca orchestration send` and of `gh`
 """
 import json
@@ -136,6 +150,10 @@ def claude_agents():
 
 
 def claude_stop():
+    rc = int(os.environ.get("STUB_STOP_RC", "0"))
+    if rc:
+        sys.stderr.write("stub: stop failed\n")
+        return rc
     rows = load_state()
     row = next((r for r in rows if argv[1:2] == [r["id"]]), None)
     if row is None:
@@ -160,7 +178,12 @@ if tool == "claude":
         rc = claude_bg()
 elif tool == "orca":
     if argv[:2] == ["terminal", "create"]:
-        if os.environ.get("STUB_ORCA_UNKNOWN_WORKSPACE") == "1":
+        if os.environ.get("STUB_ORCA_NOT_RUNNING") == "1":
+            print(json.dumps({"id": "stub", "ok": False, "error": {
+                "code": "runtime_unavailable", "message": "Orca isn't running."}, "_meta": {"runtimeId": None}},
+                indent=2))
+            rc = 1
+        elif os.environ.get("STUB_ORCA_UNKNOWN_WORKSPACE") == "1":
             print(json.dumps({"id": "stub", "ok": False, "error": {
                 "code": "selector_not_found", "message": "selector_not_found",
                 "data": {"selector": value("--worktree")}}, "_meta": {"runtimeId": None}}, indent=2))

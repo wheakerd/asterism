@@ -170,6 +170,25 @@ def requeue(root, mail: dict, clear_assignment=True) -> dict:
     return m
 
 
+def release(root, position: str, session_id: str, tasks=False) -> int:
+    """Take a position's mail back from a session that is gone: what it claimed and never acknowledged goes
+    back into the queue, and what was assigned to it and not claimed loses the assignment. With tasks, the
+    tasks it acknowledged and never answered go back too (a session that is never coming back). Returns how
+    many pieces of mail were touched."""
+    n = 0
+    for m in listing(root, position, "cur"):
+        if m.get("claimed_by") != session_id:
+            continue
+        if m.get("state") == "delivered" or (tasks and m.get("type") == "task"):
+            requeue(root, m)
+            n += 1
+    for m in listing(root, position, "new"):
+        if (m.get("to") or {}).get("session") == session_id:
+            assign(root, m, None)
+            n += 1
+    return n
+
+
 def repoint(root, position: str, old: str, new: str) -> int:
     """Move a position's mail from one session ID to another: what `old` claimed, and what was assigned to
     it. Used when a session gets another ID (its real ID after a background spawn, /clear, a copy)."""

@@ -96,14 +96,46 @@ def in_orca() -> bool:
     return core.in_orca()
 
 
-def trust_record(root):
-    """Whether Claude Code has a trust record for the workspace at root. Returns (state, where):
+def repository_root(path):
+    """The root of the git repository a directory is in, found by reading: the nearest folder upward that
+    holds `.git`. For a linked worktree it is the main checkout's root, which is what Claude Code keys trust
+    on [docs: permissions]. A repository nested in another one (a submodule, a clone) is its own. None
+    outside a repository. git itself is never run."""
+    start = Path(os.path.realpath(str(path)))
+    for d in [start, *start.parents]:
+        dot = d / ".git"
+        if dot.is_dir():
+            return d
+        if dot.is_file():
+            try:
+                first = dot.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+            except (OSError, IndexError):
+                return d
+            if first.startswith("gitdir:"):
+                gitdir = Path(os.path.normpath(os.path.join(str(d), first[len("gitdir:"):].strip())))
+                # <main checkout>/.git/worktrees/<name> is a linked worktree; .git/modules/<name> a submodule
+                if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+                    return gitdir.parent.parent.parent
+            return d
+    return None
 
-      "own"      projects[<root>].hasTrustDialogAccepted is true                     where: the path
-      "above"    no record of its own, and a folder above it has one                 where: that folder
-      "home"     root is the home directory, whose trust Claude Code never saves     where: the path
-      "none"     the file was read and holds no record for root or a folder above    where: None
-      "unknown"  the file could not be read                                          where: why
+
+def trust_record(root):
+    """Whether Claude Code has a trust record that covers the workspace at root. Returns (state, where):
+
+      "own"      the folder trust is keyed on has `hasTrustDialogAccepted: true`      where: that folder
+                 (the repository root for a project in a repository, the project otherwise)
+      "above"    outside a repository: a folder above the project has the record      where: that folder
+      "below"    in a repository whose root has none: the project folder has one      where: the project
+      "outside"  in a repository whose root has none: a folder above the root has one where: that folder
+      "home"     the folder trust is keyed on is the home directory                   where: the path
+      "none"     the file was read and holds no record that could cover the project   where: None
+      "unknown"  the file could not be read                                           where: why
+
+    The rule is the documented one [docs: permissions, "Project allow rules and workspace trust"]: in a
+    repository trust is keyed on the repository root and covers the whole repository except repositories
+    nested in it; outside a repository it is keyed on the folder Claude Code was started in and covers its
+    subfolders except nested repositories; trust for the home directory is never saved.
 
     Only that one key is looked at. The file is opened for reading and nothing else in it is returned."""
     value, why = _read_json(core.claude_config_path())
@@ -116,10 +148,24 @@ def trust_record(root):
         return isinstance(entry, dict) and entry.get("hasTrustDialogAccepted") is True
 
     given, real = Path(os.path.abspath(str(root))), Path(os.path.realpath(str(root)))
+    home = os.path.realpath(os.path.expanduser("~"))
+    repo = repository_root(real)
+    if repo is not None:
+        if accepted(repo):
+            return "own", str(repo)
+        if str(repo) == home:
+            return "home", str(repo)
+        for path in (real, given):
+            if path != repo and accepted(path):
+                return "below", str(path)
+        for path in repo.parents:
+            if accepted(path):
+                return "outside", str(path)
+        return "none", None
     for path in (real, given):
         if accepted(path):
             return "own", str(path)
-    if str(real) == os.path.realpath(os.path.expanduser("~")):
+    if str(real) == home:
         return "home", str(real)
     for path in list(real.parents) + list(given.parents):
         if accepted(path):
@@ -385,6 +431,12 @@ def config_problems(cfg: dict):
         "close_delay_seconds": (lambda v: number(v) and v >= 0, "a number, 0 or more"),
         "spawn_retry_seconds": (positive, "a positive number"),
         "spawn_max_attempts": (lambda v: whole(v) and v >= 1, "a whole number, 1 or more"),
+        "launcher_fallback": (lambda v: isinstance(v, str) and v in core.LAUNCHER_FALLBACKS,
+                              "one of %s" % ", ".join(core.LAUNCHER_FALLBACKS)),
+        "unattended_prompts": (lambda v: isinstance(v, str) and v in core.UNATTENDED_PROMPTS,
+                               "one of %s" % ", ".join(core.UNATTENDED_PROMPTS)),
+        "monitor_autostart": (lambda v: isinstance(v, bool), "true or false"),
+        "monitor_idle_seconds": (positive, "a positive number"),
         "mcp": (lambda v: isinstance(v, bool), "true or false"),
     }
     problems = ["`%s` must be %s, not %s" % (key, want, json.dumps(cfg[key], ensure_ascii=True)[:40])
@@ -459,6 +511,9 @@ def _settings(st, init_fix) -> dict:
     allow = perms.get("allow") if isinstance(perms, dict) else None
     if allow is not None and not isinstance(allow, list):
         problems.append("`permissions.allow` must be a list")
+    if isinstance(perms, dict) and "denyInsteadOfPrompting" in perms \
+            and not isinstance(perms["denyInsteadOfPrompting"], bool):
+        problems.append("`permissions.denyInsteadOfPrompting` must be true or false")
     if problems:
         return _item("project", "claude-settings", name, MISSING, "; ".join(problems),
                      fix="Correct these keys in %s." % path)
@@ -495,39 +550,113 @@ def _ignored(st, init_fix) -> dict:
 
 def _trust(root) -> dict:
     """Whether the project's workspace was trusted. Sessions that scripts start cannot answer the trust
-    prompt: `claude --bg` refuses an untrusted workspace, and an interactive session waits at the prompt."""
-    name, config, where = "Workspace trust", core.claude_config_path(), shlex.quote(str(root))
+    prompt: `claude --bg` refuses an untrusted workspace, and an interactive session waits at the prompt.
+    Decided by the documented rule, see trust_record."""
+    name, config = "Workspace trust", core.claude_config_path()
+    repo = repository_root(root)
+    keyed = repo if repo is not None else Path(os.path.realpath(str(root)))
+    where = shlex.quote(str(root))
     once = ("Run `claude` in %s once, accept the trust prompt and exit. `doctor` never accepts it and never "
             "writes %s." % (where, config))
+    refuses = ("`claude --bg` refuses to start a session in a workspace that was never trusted (measured on "
+               "Claude Code 2.1.352), and an interactive session waits at the trust prompt, which a session "
+               "started by a script cannot answer.")
+    in_repo = ("Inside a git repository Claude Code keys trust on the repository root, here %s, and that "
+               "covers the whole repository except repositories nested in it." % keyed)
     state, found = trust_record(root)
     if state == "own":
+        if repo is not None and str(repo) != os.path.realpath(str(root)):
+            return _item("project", "workspace-trust", name, READY,
+                         "Claude Code has a trust record for %s, the root of the git repository the project is "
+                         "in (in %s)" % (found, config), note=in_repo)
         return _item("project", "workspace-trust", name, READY, "Claude Code has a trust record for %s (in %s)"
                      % (found, config))
     if state == "above":
+        return _item("project", "workspace-trust", name, READY,
+                     "Claude Code has a trust record for %s, a folder above the project (in %s)" % (found, config),
+                     note="The project is not inside a git repository. There the trust of a folder covers its "
+                          "subfolders, except git repositories nested in it.")
+    if state == "below":
         return _item("project", "workspace-trust", name, WARNING,
-                     "no trust record for %s itself; a folder above it has one: %s" % (root, found),
-                     note="Claude Code's own messages say that a trusted folder above covers the folders in it. "
-                          "Whether `claude --bg` starts a session here on that ground was not verified with a "
-                          "real session.",
-                     fix="To be sure, run `claude` in %s once: when it shows no trust prompt, the folder above "
-                         "covers it; when it does, accept it." % where)
+                     "no trust record for the repository root %s; the project folder %s has one" % (keyed, found),
+                     note="%s Whether a record for a folder below the root is honored could not be established "
+                          "by reading." % in_repo,
+                     fix="To be sure, run `claude` in %s once: when it shows no trust prompt, the workspace is "
+                         "trusted; when it does, accept it." % where)
     if state == "home":
         return _item("project", "workspace-trust", name, MISSING,
                      "%s is the home directory, and Claude Code never saves trust for it" % found,
                      note="`claude --bg` refuses to start a session in a workspace that is not trusted.",
                      fix="Use a project directory below the home directory as the project root.")
-    if state == "none":
+    if state == "outside":
         return _item("project", "workspace-trust", name, MISSING,
-                     "no trust record for %s or a folder above it in %s" % (root, config),
-                     note="`claude --bg` refuses to start a session in a workspace that was never trusted "
-                          "(measured on Claude Code 2.1.352), and an interactive session waits at the trust "
-                          "prompt, which a session started by a script cannot answer.",
-                     fix=once)
+                     "no trust record for the repository root %s in %s; the one for %s, a folder above the "
+                     "repository, does not cover it" % (keyed, config, found),
+                     note="%s %s" % (in_repo, refuses), fix=once)
+    if state == "none":
+        if repo is not None:
+            return _item("project", "workspace-trust", name, MISSING,
+                         "no trust record for the repository root %s in %s" % (keyed, config),
+                         note="%s %s" % (in_repo, refuses), fix=once)
+        return _item("project", "workspace-trust", name, MISSING,
+                     "no trust record for %s or a folder above it in %s" % (root, config), note=refuses, fix=once)
     return _item("project", "workspace-trust", name, WARNING,
                  "could not be established: %s %s" % (config, found),
                  note="Claude Code records there which workspaces were trusted. `claude --bg` refuses to start "
                       "a session in a workspace that was never trusted.",
                  fix="If the project was never opened in Claude Code: %s%s" % (once[0].lower(), once[1:]))
+
+
+def _fallback(root, uses, cfg) -> dict:
+    """What starts a position's sessions when its own launcher cannot here (docs/design.md 3.7)."""
+    name = "Launcher fallback"
+    others = sorted(n for n in (uses or {}) if n != "claude-bg")
+    causes = ("Orca does not know the project as a workspace, or Orca or tmux is missing or not running. An "
+              "untrusted workspace has no fallback: only you can accept the trust prompt.")
+    if cfg.get("launcher_fallback") == "none":
+        if not others:
+            return _item("project", "launcher-fallback", name, READY,
+                         "off (`launcher_fallback` is `none`); every position starts with claude-bg anyway",
+                         required=False)
+        return _item("project", "launcher-fallback", name, WARNING,
+                     "off (`launcher_fallback` is `none`): when %s cannot start a session, the mail waits until "
+                     "it can" % " or ".join(others), required=False,
+                     note="Without a fallback somebody has to fix the launcher before the position's work goes on.",
+                     fix="Set `launcher_fallback` to `claude-bg` in %s, or leave the key out."
+                         % (core.state(root) / "config.json"))
+    if not others:
+        return _item("project", "launcher-fallback", name, READY,
+                     "not needed: every position starts with claude-bg", required=False)
+    return _item("project", "launcher-fallback", name, READY,
+                 "; ".join("%s falls back to claude-bg (%s)" % (n, ", ".join(uses[n])) for n in others),
+                 required=False,
+                 note="Used when the launcher cannot start a session for a reason claude-bg does not share: %s "
+                      "The assistant is told once, and the launcher is tried again at every start." % causes)
+
+
+def _unattended(root, cfg) -> dict:
+    """What a position session does where a permission prompt would appear (docs/design.md 6)."""
+    name = "Unattended prompts"
+    how = launchers.unattended(root, cfg)
+    said = ("`permissions.denyInsteadOfPrompting` in %s" % (core.state(root) / "claude-settings.json")
+            if how["source"] == "claude-settings.json" else "`unattended_prompts` in %s"
+            % (core.state(root) / "config.json"))
+    if how["mode"] == "deny":
+        return _item("project", "unattended-prompts", name, READY,
+                     "refused, not asked (%s): a position session never waits at a permission prompt" % said,
+                     required=False,
+                     note="A call that would prompt is refused, and the session is told to go on without it or "
+                          "to tell its superior by mail what it needs. Nothing is granted by this. The assistant "
+                          "and every session you open yourself keep their prompts. Whether Claude Code applies "
+                          "it in a background session was not verified with a real session.")
+    return _item("project", "unattended-prompts", name, WARNING,
+                 "asked (%s): a position session waits at a permission prompt until somebody answers" % said,
+                 required=False,
+                 note="Nobody watches a position session, so the chain stops there. `asterism hr sync` tells the "
+                      "session's superior when `claude agents` lists it as waiting.",
+                 fix="Set `unattended_prompts` to `deny` in %s (or leave it out), and remove "
+                     "`permissions.denyInsteadOfPrompting: false` from claude-settings.json if it is there. "
+                     "Or allow what the sessions need in claude-settings.json." % (core.state(root) / "config.json"))
 
 
 def _orca_workspace(root, uses):
@@ -604,12 +733,14 @@ def project(root):
                     "elsewhere resolves it for its own environment." % here)
         out.append(_item("project", "launchers", "Launchers in use", READY,
                          seen or "no position is spawned by scripts", required=False, note=note))
+        cfg = core.load_config(root)
+        out.append(_fallback(root, uses, cfg))
+        out.append(_unattended(root, cfg))
     out.append(_trust(root))
     workspace = _orca_workspace(root, uses)
     if workspace:
         out.append(workspace)
-    resolved = root.resolve()
-    repo = next((d for d in [resolved, *resolved.parents] if (d / ".git").exists()), None)
+    repo = repository_root(root)
     if repo is not None:
         out.append(_item("project", "git-repository", "Git repository", READY, str(repo), required=False))
     else:

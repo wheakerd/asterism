@@ -36,3 +36,14 @@ A session with no context at all should be able to start from the mail alone: th
 - Mail only goes to a direct superior or a direct subordinate. To reach further, ask your superior to pass it on.
 - A session with unanswered tasks is not closed. Once everything is answered it may be closed, which is normal.
 - A session whose context usage reaches the threshold, or that is compacted, retires when its current tasks are finished. Put everything the next session needs into the reply before that.
+
+## When a tool call is refused
+
+A position session runs unattended: nobody is there to answer a permission prompt. A tool call that would need approval is refused instead of asked, and the refusal says so ("Refused, not asked"). Nothing waits, and nobody is going to approve it later.
+
+- Do not repeat the same call, and do not try to get the refused action done through another tool or command.
+- Go on without it if the task itself can be done without that action.
+- If it cannot, tell your superior by mail exactly what you need: the tool, the exact command or path, and why. Then end the turn. The request travels up to the assistant, and the user decides whether to allow it.
+- Never try to change permission settings yourself.
+
+The assistant is the session the user talks to and keeps its ordinary prompts.

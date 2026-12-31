@@ -11,10 +11,10 @@ Every conclusion has one of three sources, marked in the text:
 | Marker | Meaning |
 | --- | --- |
 | [measured] | seen first-hand on the development machine, through read-only commands or the automated tests |
-| [docs] | the official Claude Code documentation at `code.claude.com/docs` (read on 2026-12-29) or the `--help` text of a command |
+| [docs] | the official Claude Code documentation at `code.claude.com/docs` (read on 2026-12-29; the pages on hooks, permissions, settings and agent view again on 2026-12-30) or the `--help` text of a command |
 | [unverified] | the documentation is unclear, or confirming it needs a real session. No real session was started during development; these paths were only tested with stubs |
 
-What a session does after it has really been spawned, woken or closed was tried with real sessions on 2026-12-31; the results, the defects found and what is still unverified are in section 9. The defects are fixed in the code since then. The fixes were tested with stubs that behave the way Claude Code was measured to; they have not been run with real sessions again yet (9.1).
+What a session does after it has really been spawned, woken or closed was tried with real sessions on 2026-12-31; the results, the defects found and what is still unverified are in section 9. The defects are fixed in the code since then. The fixes were tested with stubs that behave the way Claude Code was measured to, and were re-verified with real sessions on 2026-12-31 (9.1). What that re-verification found (9.2, N1 to N5) is fixed in the code since then, and position sessions were changed so that nobody has to step in for them: failed starts are retried without end, another launcher stands in, a permission prompt is refused instead of waited at, and the monitor starts by itself (3.5, 3.7, 3.8, 6). Those changes are tested with stubs only. None of them has been run with real sessions yet.
 
 ## 1. Overall design
 
@@ -106,7 +106,7 @@ The conclusions drawn from them:
 
 The requirements do not define it. There are two levels:
 
-- The process: a turn has ended and the session is waiting for input. Hooks keep the books (`UserPromptSubmit` marks busy, `Stop` marks idle, `SessionEnd` marks closed). Whether the process still exists is checked by `asterism hr sync`, which the monitor also runs every 30 seconds, against `claude agents --json` and the process ID.
+- The process: a turn has ended and the session is waiting for input. Hooks keep the books (`UserPromptSubmit` marks busy, `Stop` marks idle, `SessionEnd` marks closed). A session that scripts spawned or resumed with a prompt is busy from the start, and `SessionStart` leaves that alone (in version 0.4.0 it was registered as idle for a moment, N5). Whether the process still exists is checked by `asterism hr sync`, which the monitor also runs every 30 seconds, against `claude agents --json` and the process ID.
 - The task: the session holds no task that it has claimed and not replied to. A lead waiting for staff to reply has an idle process but work in hand.
 
 ### 3.2 The order in which the courier picks a session
@@ -115,8 +115,8 @@ The implementation is `_pick` in `lib/asterism/courier.py`. Retired and retiring
 
 1. The mail names a session (a reply points at the session that sent the original task) and that session is not retired: it gets the mail, because it has the context. If that session has another ID by now (a background session that got its real ID, a session after `/clear`, a copy Claude Code made, see 4.2), the registry leads to the session that holds its place.
 2. The position has a session whose process is idle and that holds no open task: it gets the mail.
-3. The position has a closed session that is not retired, and either the position's Reuse is `resume` or the mail is not a task: the most recently closed one is resumed.
-4. The number of running sessions is below Max sessions: a new one is spawned.
+3. The position has a closed session that is not retired, and either the position's Reuse is `resume` or the mail is not a task: the most recently closed one is resumed. A session that is `closing` (3.5) counts here too: when it is the most recent one, the mail waits the moment its close takes and is delivered right after.
+4. The number of sessions that have a process (starting, live or closing) is below Max sessions: a new one is spawned.
 5. At the limit: the idle session with the fewest open tasks gets it.
 6. None of these: the mail stays in the mailbox and is tried again on the next pass.
 
@@ -126,24 +126,28 @@ The assistant is an exception. Its sessions are opened by the user and scripts n
 
 Mail for hr is not delivered to a session. The script handles it on the spot and replies. Each pass handles script-run positions first, so that their replies are routed in the same pass.
 
+**Mail that waits.** Every pass reports the mail it could not deliver, with the reason: the position is on hold after a failed start, it is at its session limit, its session is being closed or has not stopped yet, or, for the assistant, no session of the position is open. The journal gets a wait when it starts and when its reason changes, not at every pass. The monitor runs a pass every two seconds, and version 0.4.0 wrote a line each time, with the session limit as the assistant's reason although no assistant session was registered (N2). What each piece of mail waits for is kept between passes in `.asterism/run/waits.json`.
+
 ### 3.3 Getting mail into a session
 
-1. Mail is waiting when a session's turn ends: the `Stop` hook returns `decision: "block"` with a `reason`, and the session carries on with the mail as its next input [docs].
-2. Mail arrives while the session is idle: a command hook with `asyncRewake: true` runs in the background, and when it exits with code 2 it wakes the idle session and its stderr is given to the model [docs]. Every session gets a mail waiter (`asterism hook wait-mail`) at `SessionStart` and at `Stop`; it watches for mail assigned to the session, claims it, writes it to stderr and exits with 2. The wake-up works for background sessions [measured, item 3 of section 9]. At `SessionStart` the waiter runs beside the hook that registers the session, so it waits up to 15 seconds for the registration instead of giving up.
+1. Mail is waiting when a session's turn ends: the `Stop` hook returns `decision: "block"` with a `reason`, and the session carries on with the mail as its next input [docs]. The hook looks for that mail under the courier's lock (3.5).
+2. Mail arrives while the session is idle: a command hook with `asyncRewake: true` runs in the background, and when it exits with code 2 it wakes the idle session and its stderr is given to the model [docs]. Every session gets a mail waiter (`asterism hook wait-mail`) at `SessionStart` and at `Stop`; it watches for mail assigned to the session, claims it under the courier's lock, writes it to stderr and exits with 2. The wake-up works for background sessions [measured, item 3 of section 9]. At `SessionStart` the waiter runs beside the hook that registers the session, so it waits up to 15 seconds for the registration instead of giving up.
 3. The waiter is gone, or the session process has stopped:
-   - A background session is stopped and resumed with the mail: `claude stop <short ID>`, then `claude --bg --resume <session ID> "<mail>"` and no other flag. Without flags Claude Code continues the session under its ID with the options it saved at its first start; with any flag it starts a copy under a new ID [measured, item 4 of section 9]. If the stop fails and the process is still there, nothing is resumed, because resuming a running session also starts a copy [docs: `claude --help`].
+   - A background session is stopped and resumed with the mail: `claude stop <short ID>`, then `claude --bg --resume <session ID> "<mail>"` and no other flag. Without flags Claude Code continues the session under its ID with the options it saved at its first start; with any flag it starts a copy under a new ID [measured, item 4 of section 9]. If the stop fails and the process is still there, nothing is resumed, because resuming a running session also starts a copy [docs: `claude --help`]. After a stop that worked, the resume waits up to ten seconds until `claude agents --json` no longer lists the session with a process; while it does, nothing is resumed and the session stays live.
    - A tmux session is killed and resumed in a new window, with its flags (an interactive session has no saved options).
-   - A session in a tab that the `orca-tab` launcher created gets `orca orchestration send --to <terminal handle>`, which is how Orca wants agents to message each other [measured, item 6]. The handle is the one `orca terminal create` returned to the launcher. A handle is never taken from the environment.
+   - A session in a tab that the `orca-tab` launcher created gets `orca orchestration send --to <terminal handle>`, which is how Orca wants agents to message each other [measured, item 6]. The handle is the one `orca terminal create` returned to the launcher. A handle is never taken from the environment. Orca then asks the session to run `orca-ide orchestration check`, and the settings file built for a session in an Orca tab allows exactly that command (section 6).
    - A session the user opened is never woken by a script, in an Orca terminal or anywhere else. Its mail waits for its waiter or for the user's next prompt. The same holds for the assistant that `asterism assistant start` made a background session: it is the session the user talks to and is never stopped under them. (Version 0.3.0 sent to the `ORCA_TERMINAL_HANDLE` found in such a session's environment. A background session inherits that variable from an unrelated terminal, so the message could have gone to somebody else's terminal: D3.)
 
-   The stop-and-resume without flags is [unverified] as a whole; its second half was measured by hand.
+   The stop-and-resume without flags was seen once in the re-verification and kept the session's ID [measured, 9.1]. The wait for the listing was added after it and is [unverified].
 
 None of these routes types keystrokes into a terminal.
+
+**Never a session that still runs.** `claude --bg --resume` of a session that is still running starts a copy [docs: `claude --help`]. Before every resume the courier therefore reads `claude agents --json`: a row has `pid` only while the session's process is alive [docs: agent-view]. A session that is listed with a live process is not resumed. Its mail waits, and the next pass tries again. That is not a failed start and counts nowhere (3.7). Together with the `closing` state (3.5) this is what keeps a copy from being started; should Claude Code start one all the same, the copy takes the session's place (4.2).
 
 ### 3.4 At least once
 
 - Claimed mail moves to `cur`. It is acknowledged automatically when the session's turn ends, or by hand with `asterism mail ack`.
-- Mail that was delivered more than `ack_timeout_seconds` (300 by default) ago, is still unacknowledged, and whose session is no longer busy goes back to the queue. The monitor does this; without the monitor, run `asterism monitor once` by hand.
+- Mail that was delivered more than `ack_timeout_seconds` (300 by default) ago, is still unacknowledged, and whose session is no longer busy goes back to the queue. The monitor does this, and it is started automatically while such mail exists (3.8).
 - Mail that has been delivered `max_attempts` (3 by default) times and is still unacknowledged is marked `stuck`, redelivery stops, and hr sends the sending position a notice.
 - An acknowledged task stays in `cur` until it is replied to and then moves to `done`. An acknowledged reply or notice goes straight to `done`.
 
@@ -165,13 +169,25 @@ What really affects cost is not whether the process is closed, but whether a new
 - `resume`: a new task first resumes a session of the position that is not retired. manager, supervisor and lead coordinate, their tasks follow on from each other, and they default to `resume`.
 - `new`: every new task gets a new session, and an old session is resumed only for a reply or follow-up to its own task. staff defaults to `new`: a `claude --bg` session moves into its own git worktree before changing files [docs], and resuming it for a different feature would continue in the previous feature's worktree and branch.
 
+**Between the end of the turn and the close.** The close cannot happen inside the `Stop` hook: the hook has to return first, so a detached process stops the session `close_delay_seconds` (2 by default) later. For that time the session is `closing`: its process still runs, so it is not `closed` yet. Version 0.4.0 marked it `closed` at once. Mail that arrived in the window made the courier resume a session that was still running, and the scheduled close did not check whether the session had been taken up again (N1). Three rules hold now; the implementation is `stop` in `lib/asterism/hooks.py`, `_pick` and `_deliver` in `courier.py`, `do_close` in `launchers.py` and `mark_closing`, `take_up` and `still_closing` in `registry.py`.
+
+- The courier gives a `closing` session no mail, does not resume it and does not wake it. Mail that would go to it waits. The session still counts against Max sessions, because its process runs. A position whose Reuse is `new` gets a new session for a new task without waiting for the close.
+- The `Stop` hook decides under the courier's lock. Mail was assigned to the session either before that moment, and then the hook claims it and the session goes on, or after it, and then the courier already sees `closing`. The session's mail waiter claims under the same lock and marks the session busy, and the hook leaves a busy session open.
+- The scheduled close carries the ID of the decision it belongs to (`close_id`). Under the registry lock it checks that the session is still `closing` for that very decision, and stops nothing otherwise. A prompt that reaches the session in the window (`UserPromptSubmit`) makes it `live` again, so that close leaves it alone; when its turn ends again, a new close is scheduled and the earlier one stays void.
+
+After the close, whatever came of it, the same process runs a delivery pass, so mail that waited reaches a session at once: the closed session resumed, another one, or a new one. Mail a session had claimed and never acknowledged goes back into the queue when the session is closed, so nothing stays delivered to a session that is gone. If the detached process dies before it has closed the session, `asterism hr sync` does the close once it is 30 seconds overdue; the monitor runs that (3.8). One window is left and cannot be closed from outside: a prompt that arrives after the check and before `claude stop` has finished meets a session that is being stopped, as it would with any stop.
+
+`closed_reason` is the reason the session was closed for (`task finished`, `closed by script`, `process gone`). It stays when Claude Code's `SessionEnd` reports the end of the process afterwards; that report is kept as `end_reason` (in version 0.4.0 it replaced the reason, N5).
+
+The tests cover these interleavings with stubs: mail that arrives in the window, a reply for the closing session, a session that is taken up again, mail assigned just before the decision, a waiter that claims beside the hook, a close that never ran. With real sessions all of it is [unverified].
+
 ### 3.6 Who may write to whom
 
 Only a direct superior and subordinate in the position table may write to each other. The exceptions: replies, mail to or from hr, and an explicit `--force`.
 
 ### 3.7 When a session cannot be started
 
-A spawn or a resume can fail. Three questions decide what happens then; the implementation is `spawn`, `resume`, `classify`, `note_failure` and `held` in `lib/asterism/launchers.py`.
+A spawn or a resume can fail. Nobody has to step in for a position session to start: the courier keeps trying, another launcher stands in where that helps, and a session that cannot be resumed is replaced. What only the user can do, such as accepting the trust prompt, they are told once. The implementation is `spawn`, `resume`, `classify`, `note_failure`, `held_why` and `fallback_for` in `lib/asterism/launchers.py`.
 
 **Whose problem is it?** The launcher's output is classified:
 
@@ -180,22 +196,50 @@ A spawn or a resume can fail. Three questions decide what happens then; the impl
 | `workspace-not-trusted` | `claude --bg` prints `Workspace not trusted. Run claude in <dir> once and accept the trust prompt, then retry.` and exits with 1 [measured] | no: the user has to accept the trust prompt |
 | `orca-workspace-unknown` | `orca terminal create` answers with the error code `selector_not_found` [measured] | no: the project has to be a workspace Orca knows |
 | `command-not-found` | the launcher's command does not exist (exit code 127) | no: `asterism doctor` says what is missing |
+| `launcher-not-running` | `orca terminal create` answers with the error code `runtime_unavailable`, with which the CLI of Orca 1.4.326 says "Orca isn't running" [read in its files, not triggered]; tmux prints `no server running` or `error connecting to` [not triggered] | no: Orca or tmux has to be started |
 | `never-started` | the launcher reported success and no session showed up within 120 seconds | recorded as `session-never-started`, as before |
 | `other` | anything else | recorded as `spawn-failed` or `resume-failed` with the exit code, as before |
 
-The first three are conditions of the environment. Nothing is recorded for them in `.asterism/issues/` (version 0.3.0 recorded them as problems in Asterism itself, D8).
+The first four are conditions of the environment. Nothing is recorded for them in `.asterism/issues/` (version 0.3.0 recorded them as problems in Asterism itself, D8). A session that Claude Code still lists with a process is not resumed at all (3.3); that is not a failed start and is in none of these rows.
 
-**Who is told?** Whoever ran the command sees the cause and what to do: `asterism mail send` prints both under `Delivery: spawn failed`, and `asterism session spawn` fails with the same words. For the unattended case hr sends a notice to the assistant, the position that faces the user: at once for a condition of the environment, because somebody has to act before any retry can work, and otherwise when the courier stops trying. One notice per run of failures.
+**Another launcher stands in.** Three of those conditions are the launcher's own and `claude-bg` does not share them: `orca-workspace-unknown`, `command-not-found` and `launcher-not-running`. When the launcher that was chosen for a position (4.1) fails with one of them, the same spawn is tried with `claude-bg`, and the session starts as a background session.
 
-**How often is it tried again?** Not on every delivery pass (D9). Failures are counted per position in the registry (`holds`):
+- It is said once: one `launcher-fallback` line in the journal and one notice to the assistant per launcher and cause, however many sessions and positions follow. The notice names the cause and what removes it.
+- The chosen launcher is tried first at every later start, which costs one command that fails at once. When it works again, the fallback ends by itself (`launcher-fallback-ended` in the journal).
+- `launcher_fallback` in `.asterism/config.json` is `claude-bg` by default; `none` turns it off, and a position then waits for its own launcher.
+- An untrusted workspace has no fallback: every launcher needs the trust, and only the user can give it. When the stand-in fails too, that failure is the one that is counted and reported, with the first one named beside it.
+- A launcher that somebody names with `asterism session spawn --launcher` is their choice and has no fallback. Neither has a resume: a session is resumed by the launcher that started it.
 
-- After a failure the courier waits `spawn_retry_seconds` (60 by default) before it starts a process for that position again, and twice as long after every further failure in a row, one hour at most.
-- After `spawn_max_attempts` failures in a row (5 by default) it stops. The mail stays in the mailbox.
-- `asterism session retry <position>` forgets the count and delivers at once; it is the command to run when the cause is fixed. `asterism session spawn` and `resume`, run by hand, are never held back.
+**Who is told?** Whoever ran the command sees the cause and what to do: `asterism mail send` prints both under `Delivery: spawn failed`, and `asterism session spawn` fails with the same words. For the unattended case hr sends a notice to the assistant, the position that faces the user: at once for a condition of the environment, because somebody has to act before a retry can work, and otherwise after `spawn_max_attempts` failures in a row. One notice per run of failures.
+
+A start that somebody runs by hand (`asterism session spawn`, `asterism session resume`) counts nowhere. They have read the error, and a launcher of their own choosing says nothing about the position's own, so it neither puts the position on hold nor sends a notice. In version 0.4.0 a failed `asterism session spawn --launcher orca-tab` held the whole position back (N4).
+
+**How often is it tried again?** Not on every delivery pass (D9), and without end. Failures are counted per position in the registry (`holds`):
+
+- After a failure the courier waits `spawn_retry_seconds` (60 by default) before it starts a process for that position again, and twice as long after every further failure in a row, up to the `spawn_max_attempts`-th (5 by default, which makes 16 minutes) and never more than one hour.
+- It does not stop. It keeps trying at that interval for as long as mail waits for the position. Version 0.4.0 stopped after `spawn_max_attempts` failures until somebody ran `asterism session retry`.
+- `asterism session retry <position>` forgets the count and delivers at once. It is a shortcut to the next try, for when the cause was just fixed; nothing depends on it.
 - The count is reset when a session that scripts started reaches its `SessionStart`. A launcher that reports success has not shown that yet.
 - While a position is on hold, a live session without a waiter is not stopped to be woken either: the resume would not be tried.
+- A retry needs a process to run it when every session is idle. That is the monitor, which starts by itself while mail waits (3.8).
 
-**What is left behind?** Nothing. A spawn that fails, and one whose session never shows up, are removed from the registry; the journal keeps the event. A spawn that never became a session has no conversation to resume, so an entry for it would only make the courier try `--resume` on an ID that does not exist. Mail that was claimed for it goes back into the queue. A resume that fails leaves its session `closed`.
+**A session that cannot be resumed.** A resume that fails for a reason of the session's own, not the environment's (Claude Code no longer has the conversation, say), is counted against the session as well. After `spawn_max_attempts` failed resumes in a row the session is retired, the mail it held goes back into the queue, the tasks it had taken and not answered included, and the count for the position is forgotten, so the next pass starts a new session. In version 0.4.0 the notice asked somebody to retire it by hand. A resume that fails because of the environment is not given up on: a new session would fail the same way.
+
+**What is left behind?** Nothing. A spawn that fails, and one whose session never shows up, are removed from the registry together with the settings file that was written for them (`.asterism/run/settings-<token>.json`; version 0.4.0 left that file, N3). The journal keeps the event. A spawn that never became a session has no conversation to resume, so an entry for it would only make the courier try `--resume` on an ID that does not exist. Mail that was claimed for it goes back into the queue. A resume that fails leaves its session `closed`.
+
+The same holds for sessions that are gone. When a session is closed, the marker of its mail waiter goes (the waiter is killed with the session and cannot remove it, N5) and so does the usage record of the status line helper. Its settings file stays while the session can be resumed, because Claude Code reads it again then, and goes when the session is retired. `asterism hr sync` sweeps `.asterism/run/` for anything else that belongs to no session: what an earlier version left, or a session that was killed.
+
+### 3.8 The monitor runs without being started
+
+Some work is moved on by time alone: the next try after a failed start, dropping a spawn that never started, requeuing mail that was not acknowledged, closing a session whose scheduled close never ran, telling a superior that a session is not moving. While a session's turn ends, its hooks do this in passing. When every session is idle or closed, nothing runs, and until version 0.4.0 somebody had to run `asterism monitor start` or `asterism monitor once`. The implementation is `ensure_monitor`, `has_work` and `monitor_loop` in `lib/asterism/courier.py`.
+
+- **Started when there is work.** After every delivery pass, and so at every `SessionStart`, at the end of every turn and after every `asterism mail send`, Asterism checks whether there is such work and no monitor, and then starts one as a detached process (`asterism monitor run --auto`).
+- **What counts as work:** a session that scripts started and that is starting, live or closing; mail that waits in the mailbox of a position scripts start sessions for, or of any position that has a session with a process; mail that was delivered and not acknowledged yet. Mail for the assistant with no assistant session open is not work: only the user opening a session moves it on, and that session's `SessionStart` delivers it.
+- **One per project.** The monitor holds a file lock on `.asterism/run/monitor.json` for as long as it lives. A second one that is started at the same moment does not get the lock and leaves quietly. The lock, not the recorded process ID, says whether a monitor runs, so a process ID that another program got after a crash is never taken for it.
+- **Gone when the work is.** A monitor that was started automatically exits after `monitor_idle_seconds` (60 by default) without work. One the user started (`asterism monitor start`, `asterism monitor run`, the systemd unit) stays until it is stopped.
+- **The user's stop is respected.** `asterism monitor stop` stops the monitor and leaves a marker, `.asterism/run/monitor.stopped`. While the marker is there nothing starts a monitor in this project; `asterism monitor start` removes it. `monitor_autostart: false` in `.asterism/config.json` turns the automatic start off for good, for a project whose monitor runs under systemd for example.
+
+The monitor resolves the `auto` launcher for the environment it was started in, which is the environment of the session or command that started it (4.1). Whether a monitor that a hook started outlives the session whose hook it was is [unverified]; the detached close does [measured, item 5 of section 9], and it is started the same way. Should it be stopped with that session, the next delivery pass starts another.
 
 ## 4. Spawning sessions and their identity
 
@@ -213,6 +257,8 @@ A background session is never inside Orca, whatever its environment says. Its pr
 
 The `orca-tab` launcher needs the project to be a workspace Orca knows: `--worktree path:<project>` fails with `selector_not_found` for any other directory [measured, item 6]. See 3.7 and 12.7.
 
+When the launcher that was chosen cannot start a session because Orca does not know the workspace, or because Orca or tmux is missing or not running, `claude-bg` stands in for it (3.7).
+
 `orca agent launch` is not used because it cannot pass arguments such as `--session-id` and `--plugin-dir`.
 
 ### 4.2 How a session knows its position
@@ -227,7 +273,7 @@ Every session that scripts spawn gets a spawn token, a UUID generated before the
 3. The `env` block of `--settings <file>` carries `ASTERISM_ROOT`, `ASTERISM_POSITION` and `ASTERISM_SPAWN`, the token. It reaches the hooks and the Bash tool [measured, item 2]. `claude --bg` only promises to pass on `PATH` and the cloud-provider variables [docs], so a casually exported variable may not reach a background session, whereas the `env` block of `--settings` is documented.
 4. The session name `<position>-<first 8 characters of the token>`, for people to read, and to find the row in `claude agents --json` when no short ID was printed.
 
-**What the settings file may say.** Claude Code keeps the path of that file among a background session's saved options and uses it again on every resume (3.3), so whatever it says about identity has to stay true for the session's whole life. The project root, the position and the spawn token do. The session ID does not: a background session gets its own, and `/clear` changes it. That is why the file names the token and the registry maps the token to the session that runs it now (`spawns`). Version 0.3.0 wrote the pre-chosen ID there as `ASTERISM_SESSION`. The file, `.asterism/run/settings-<token>.json`, is rewritten at every start and resume with the same identity and the project's current `.asterism/claude-settings.json`; whether a resumed background session reads it again is [unverified]. The documentation does not say whether `--settings` can be given more than once [unverified], which is why the two are merged into one file.
+**What the settings file may say.** Claude Code keeps the path of that file among a background session's saved options and uses it again on every resume (3.3), so whatever it says about identity has to stay true for the session's whole life. The project root, the position and the spawn token do. The session ID does not: a background session gets its own, and `/clear` changes it. That is why the file names the token and the registry maps the token to the session that runs it now (`spawns`). Version 0.3.0 wrote the pre-chosen ID there as `ASTERISM_SESSION`. The file, `.asterism/run/settings-<token>.json`, is rewritten at every start and resume with the same identity, the project's current `.asterism/claude-settings.json`, and what section 6 adds for a session nobody watches; whether a resumed background session reads it again is [unverified]. The documentation does not say whether `--settings` can be given more than once [unverified], which is why the two are merged into one file.
 
 **The mail moves with the ID.** `registry.adopt` re-keys the entry and, under the same lock, moves every piece of the position's mail that was claimed by or assigned to the earlier ID. The courier claims through `registry.claim_mail`, which takes that lock and claims for whichever ID is current. Whether the courier or the hook is first, the mail ends up claimed by the real session, and at no moment is it lost. Until the real ID is known the mail is held under the token, where the session's own commands find it too: `asterism whoami` and `asterism mail` fall back from the session ID to the token.
 
@@ -235,7 +281,7 @@ Every session that scripts spawn gets a spawn token, a UUID generated before the
 
 **A session that arrives under another ID with a token already in use** takes that place when the session that held it is not running as another process: the session after `/clear` (the same process), or a copy that Claude Code started on resume all the same. The earlier entry is retired with a pointer to its successor, and the mail moves. When the holder is alive as another process, the newcomer merely inherited the environment, for example `claude -p` run from the session's Bash tool; it is left alone and gets no position.
 
-**A spawn that never becomes a session.** When 120 seconds pass with no `SessionStart` and no row in `claude agents --json`, `asterism hr sync` closes what the launcher opened, puts the mail back in the queue, removes the entry and counts a failed start (3.7).
+**A spawn that never becomes a session.** When 120 seconds pass with no `SessionStart` and no row in `claude agents --json`, `asterism hr sync` closes what the launcher opened, puts the mail back in the queue, removes the entry and its settings file, and counts a failed start (3.7).
 
 ### 4.3 The state directory is found by absolute path
 
@@ -249,12 +295,12 @@ A session the user opened is registered with the launcher `current`. Scripts nev
 
 ### 4.5 Hook commands use exec form
 
-The seven commands in `hooks/hooks.json` are all in exec form: `"command"` holds only the executable `${CLAUDE_PLUGIN_ROOT}/bin/asterism`, and the arguments are in `"args"`.
+The eight commands in `hooks/hooks.json` are all in exec form: `"command"` holds only the executable `${CLAUDE_PLUGIN_ROOT}/bin/asterism`, and the arguments are in `"args"`.
 
 - In exec form Claude Code starts the executable directly, with no shell. `${CLAUDE_PLUGIN_ROOT}` is substituted as a plain string into `command` and into each element of `args`, and each element is one argument, so a plugin installed under a path with spaces is not split apart. The documentation recommends exec form for any hook that references a path placeholder; in shell form every placeholder has to be wrapped in double quotes [docs: hooks, "Exec form and shell form"].
-- Claude Code 2.1.352 supports it: its own `claude plugin validate` offers exec form as a fix, the hook field descriptions inside the binary include `args` ("Argument list for exec form"), and after the change the validator no longer warns about these seven hooks [measured].
+- Claude Code 2.1.352 supports it: its own `claude plugin validate` offers exec form as a fix, the hook field descriptions inside the binary include `args` ("Argument list for exec form"), and after the change the validator no longer warns about these hooks [measured, for the seven there were then; the eighth, `PermissionRequest`, was added later in the same form].
 - Exec form has no shell to fall back on, so `bin/asterism` must be executable (Git records it as 100755).
-- The tests run all seven hooks from a plugin path with spaces, the way exec form does: no shell, one argument each [measured]. How Claude Code calls these hooks in a real session is [unverified].
+- The tests run all eight hooks from a plugin path with spaces, the way exec form does: no shell, one argument each [measured]. How Claude Code calls these hooks in a real session is [unverified].
 
 ## 5. The assistant: going to the background, and handoff
 
@@ -296,22 +342,58 @@ How well the re-injected content prevents drift after a compaction is [unverifie
 
 ## 6. Permission configuration
 
-An unattended session that meets a permission prompt stops and waits for a person [docs], and the whole chain stops with it. The approach:
+An unattended session that meets a permission prompt stops and waits for a person, and the whole chain stops with it: a background session with nobody attached stays paused at the prompt, and `claude agents --json` lists it as `blocked`, `waiting`, with `waitingFor: "permission prompt"` [docs: agent-view]. Nobody watches a position session. So a position session never waits at a prompt: what would be one is refused, and the session is told how to go on. In this section [docs] is the documentation as read on 2026-12-30.
+
+### 6.1 The settings file of a position session
 
 - A dedicated project-level file, `.asterism/claude-settings.json`, is passed with `--settings` to every position session Asterism spawns. It can be committed.
-- Its default content does not change the permission mode. It only allows the workflow's own command (`Bash(asterism *)`), so the effect is that the default session permissions are kept. In this version the built-in default mode in a terminal is `auto` [docs: permission-modes, since v2.1.283].
-- To adjust all position sessions at once, the user edits this one file, for example by adding `permissions.defaultMode` or `permissions.denyInsteadOfPrompting`.
+- Its default content does not change the permission mode. It only allows the workflow's own command (`Bash(asterism *)`), so the effect is that the default session permissions are kept. In this version the built-in default mode in a terminal is `auto`, and a session starts in manual mode where `auto` is not available [docs: permission-modes, since v2.1.283].
+- To adjust all position sessions at once, the user edits this one file, for example by adding allow rules or `permissions.defaultMode`.
 - The Permission mode column of the position table can override the mode per position. It becomes `--permission-mode`, which has the highest precedence.
 - The project's `.claude/settings.json` is never changed.
-- When `claude agents --json` lists a session as waiting, `asterism hr sync` sends a notice to that session's superior position, in the listing's own terms. The listing has `state`, `status` and sometimes `waitingFor`. A text in `waitingFor` is quoted. The state `blocked` or the status `waiting` without one is reported as exactly that: sessions that ended a turn saying they could not go on were `blocked` with no prompt anywhere [measured], so `blocked` alone is never called a permission prompt (D10). No permission prompt appeared in the real-session run, so what the listing shows at one is [unverified].
 
 Why a dedicated file rather than `.claude/settings.json` [docs: settings, permissions]:
 
 - `.claude/settings.json` applies to every session opened in the project, including the ones the user opens for everyday work and, once committed, those of collaborators. The dedicated file only affects position sessions that Asterism spawns.
-- `auto` and `bypassPermissions` have no effect when written in a project's `.claude/settings.json`, and `denyInsteadOfPrompting` cannot be set by a repository either; all of them can be set through `--settings`. `denyInsteadOfPrompting` makes a call that would otherwise prompt fail directly while the session carries on, which is exactly what an unattended session needs.
+- `auto` and `bypassPermissions` have no effect when written in a project's `.claude/settings.json`, and `denyInsteadOfPrompting` cannot be set by a repository either; all of them can be set through `--settings`.
 - When the project already has a `.claude/settings.json`, the two would have to be merged, with the risk of damaging the user's configuration.
 
 Precedence from high to low: managed settings, `--settings`, `.claude/settings.local.json`, `.claude/settings.json`, `~/.claude/settings.json`. The `--permission-mode` argument is above all settings.
+
+### 6.2 No prompt that nobody can answer
+
+The means the documentation offers, and what was made of each:
+
+| Means | Page | What it does | Verdict |
+| --- | --- | --- | --- |
+| `permissions.denyInsteadOfPrompting: true` | settings-reference, "permissions.denyInsteadOfPrompting"; settings, "Settings precedence" | Claude Code refuses a call that would wait at a prompt, and the turn continues. It works with whatever permission mode the session is in: what an allow rule, the mode or auto mode's classifier approves still runs. It is honored from user settings and from `--settings`, not from a repository (v2.1.319 or later). It also leaves out `AskUserQuestion`, `EnterPlanMode` and `ExitPlanMode` and cancels an MCP server's request for input, which are waits a hook does not reach. The refusal Claude reads is a fixed text | **Used**, as the floor: it is in the settings file built for a position session |
+| A `PermissionRequest` hook that answers `deny` with a `message` | hooks, "PermissionRequest" | It runs when Claude Code is about to ask for permission, or would refuse a call because nobody can be asked. `hookSpecificOutput.decision.behavior: "deny"` refuses the call and `message` tells Claude why; without `interrupt` the session goes on. A hook that prints nothing makes no decision | **Used**, as the voice: it says what to do instead, which the setting cannot |
+| `dontAsk` permission mode (`permissions.defaultMode`, `--permission-mode`) | permissions, "Permission modes"; permission-modes | Refuses every call that would prompt | Rejected as the default. It is a mode of its own, so it replaces the one the session would have: in `auto`, which is the default here, the classifier's approvals would be gone and far more would be refused than today. It would also override the Permission mode column. A user can still choose it there |
+| `bypassPermissions`, or a `PermissionRequest` hook that answers `allow` | permission-modes; hooks | Nothing prompts because everything is allowed | Rejected: it grants. What a position session may do is the user's decision |
+| `--permission-prompts none` | headless | The same refusal for one non-interactive `-p` run | Not applicable: position sessions are not `-p` runs |
+| A `Notification` hook (`permission_prompt`, `agent_needs_input`) | hooks, "Notification" | Tells that a prompt has waited about six seconds; `agent_needs_input` only fires while agent view is open in a terminal | Rejected: it reports the wait, it does not end it |
+| Leave the prompt and tell the superior (`asterism hr sync`) | agent-view, "Read session state from a script" | The session waits until somebody attaches and answers | Kept only as the fallback when prompting is turned back on (6.3) |
+
+Two layers were chosen because each covers what the other does not, and both only refuse:
+
+1. **The setting.** `lib/asterism/launchers.py` (`build_settings`) adds `permissions.denyInsteadOfPrompting: true` to the settings file it builds for a session. With it nothing waits, also at a question tool or an MCP request for input, and also when a hook fails or times out.
+2. **The hook.** `hooks/hooks.json` has a `PermissionRequest` hook (`asterism hook permission-request`). For a position session that scripts spawned it answers `deny` with a message: the call was refused and not asked, do not wait and do not repeat it, go on without it if the task can be done another way, and otherwise tell the superior by mail exactly what is needed, the tool, the exact command or path, and why. The position brief at `SessionStart` says the same in advance. Each refusal is a `permission-refused` line in the journal.
+
+What this does and does not do:
+
+- **Nothing is granted.** Neither layer allows a call. What the session's permission mode, its allow rules or auto mode's classifier approve runs as before; only what would have prompted is refused.
+- **The user's own sessions are untouched.** The setting is only in the file built for a spawned session. The hook is in the plugin and so runs in every session that has the plugin, but it answers only for a session scripts spawned for a position other than the assistant: it tells by the registry entry, or by the spawn token that only a spawn's settings file sets. For any other session it prints nothing, which is no decision, and Claude Code prompts as it always does. The assistant keeps its prompts also when `asterism assistant start` made it a background session.
+- **It can be turned back to prompting.** `unattended_prompts` in `.asterism/config.json` is `deny` by default; `ask` leaves both layers out. `asterism doctor` then warns that a position session waits at a prompt.
+- **An explicit choice is kept.** When `.asterism/claude-settings.json` sets `permissions.denyInsteadOfPrompting` itself, `true` or `false`, that value is passed on as it is and decides for the hook as well, whatever the config says. Everything else in that file is passed on unchanged, a `permissions.defaultMode` included. The Permission mode column is passed on as `--permission-mode`, as before: the mode decides what runs without asking, and the refusal only applies to what the mode would still have asked about.
+- **The way out is mail.** A refused session writes to its superior, and that goes up to the assistant, which faces the user. The user then decides whether to allow the command in `.asterism/claude-settings.json`. That decision is theirs and is not automated.
+
+The documentation lists where `denyInsteadOfPrompting` applies as `-p` runs, interactive terminal sessions, the VS Code extension, the desktop app, subagents and agent teams. Background sessions are not in that list, and whether the key applies in one is [unverified]; the hook does not depend on it. Whether a `PermissionRequest` hook's `deny` reaches a background session the way it is documented is [unverified] too. No permission prompt has appeared in any real-session run so far, because every test session ran in `auto` mode.
+
+### 6.3 What the Orca check needs, and what `hr sync` says
+
+A session in an Orca tab that has no mail waiter is woken with `orca orchestration send` (3.3). Orca then asks the session to run `orca-ide orchestration check`, which `Bash(asterism *)` does not allow [measured, item 6 of section 9]; with prompts refused, the woken session could not read its message at all. The settings file built for a session the `orca-tab` launcher starts therefore has one more allow rule, `Bash(orca-ide orchestration check *)`. It allows that one subcommand and nothing else of the Orca CLI, and never the bare name `orca` (12.4). Whether the rule matches the command Orca types in a real session is [unverified].
+
+When `claude agents --json` lists a session as waiting, `asterism hr sync` sends a notice to that session's superior position, in the listing's own terms. The listing has `state`, `status` and, when `status` is `waiting`, `waitingFor`. Its documented values are `permission prompt`, `input needed`, `sandbox request`, `worker request` and `dialog open` [docs: agent-view, "List sessions as JSON"]; the notice quotes the value and says in a sentence what it means, and quotes any other text as it is. The state `blocked` without `waitingFor` is reported as exactly that: sessions that ended a turn saying they could not go on were `blocked` with no prompt anywhere [measured], so `blocked` alone is never called a permission prompt (D10). With prompts refused, a position session should not be listed at a permission prompt at all; the notice remains for a project that turned prompting back on, for a sandbox request, which no `PermissionRequest` hook is run for [docs: hooks], and for a session that says it cannot go on. None of the `waitingFor` values was seen in a real session [unverified].
 
 ## 7. MCP server
 
@@ -332,7 +414,7 @@ Precedence from high to low: managed settings, `--settings`, `.claude/settings.l
 | Entry point | `bin/asterism` (a bash wrapper) | A plugin's `bin/` directory is put on the Bash tool's `PATH` while the plugin is enabled [docs], so a session can run `asterism` directly. claude.ai does not accept plugins with a `bin/` directory; there is no plan to publish there |
 | Where state lives | `.asterism/` in the root of the target project | The position table is per project, and the state goes with the project. The directory has its own `.gitignore` for runtime state; the two configuration files can be committed |
 | Concurrency | atomic renames for mailboxes; `fcntl.flock` plus atomic replace for the registry | JSON files can be opened and read directly by people and agents, which suits a registry |
-| Monitor | a polling loop; for hosting, only a systemd user unit template that is never installed automatically | The monitor is not required: sending mail routes on the spot and every session's hooks sweep as well. The monitor only makes redelivery after a crashed session faster |
+| Monitor | a polling loop in a process of its own, started automatically while there is time-based work and gone when there is none (3.8); for permanent hosting, a systemd user unit template that is never installed automatically | Sending mail routes on the spot and every session's hooks sweep as well, but a retry after a wait, or the redelivery after a crashed session, needs a process when every session is idle. One detached process per project does it, with a file lock for "one" |
 | Install | loaded per session with `claude --plugin-dir <path>` | Nothing needs installing. `--plugin-dir` is carried along by `/bg` [docs], and the scripts pass it when they spawn position sessions |
 | Tests | the standard library's `unittest`, with fake executables for `claude`, `orca`, `tmux` and `gh` | No real session is started and no issue is filed |
 
@@ -347,7 +429,7 @@ Until 2026-12-30 only stubs were used: the tests show that the scripts issue the
 | 3 | Does an `asyncRewake` hook exiting with code 2 wake an idle session, and is `timeout: 3600` accepted? | Yes for background sessions [measured]: woken about a second after the mail arrived; the waiter survived 645 seconds idle. Not tried in an interactive session, and the full `wait_max_seconds` was not waited out. |
 | 4 | Does `claude --resume <ID> --bg "<prompt>"` after `claude stop` continue under the same ID? | **Not with the flags Asterism passes** [measured]. With `--plugin-dir` and `--settings`, Claude Code starts a copy under a new ID (`the flags you passed started a copy`); without flags it continues the same session with its saved options. See D4. Asterism 0.4.0 resumes a background session without flags: in the re-verification four resumes, one of them a wake by stop and resume, kept the session's ID and started no copy [measured]. |
 | 5 | Does the detached process started in the `Stop` hook survive the session and complete the close? | Yes [measured], for an Orca tab and for a background session whose registration was correct. Re-verified on 0.4.0 without any manual correction: four closes, all `ok` [measured]. |
-| 6 | Is a session started by `orca terminal create --command` an agent to Orca, and does `orca orchestration send --to <handle>` wake it? | Yes [measured]: Orca reports `agentIdentity: claude`, and the session ran the check command Orca typed and acknowledged the mail. The project has to be a workspace Orca knows, otherwise `selector_not_found` (D7). The woken session runs `orca-ide orchestration check`, which `Bash(asterism *)` does not allow. |
+| 6 | Is a session started by `orca terminal create --command` an agent to Orca, and does `orca orchestration send --to <handle>` wake it? | Yes [measured]: Orca reports `agentIdentity: claude`, and the session ran the check command Orca typed and acknowledged the mail. The project has to be a workspace Orca knows, otherwise `selector_not_found` (D7). The woken session runs `orca-ide orchestration check`, which `Bash(asterism *)` does not allow. (The settings file built for a session in an Orca tab allows that one command since then, 6.3.) |
 | 7 | Does `ASTERISM_ROOT` still point at the main project after a background session moved into its own worktree? | Yes [measured]. The session's transcript moves with it, so the transcript path registered at `SessionStart` goes stale (usage is computed from the path in the hook input, which stays right). |
 | 8 | Does `SessionStart` with source `compact` re-inject the position's context? | The mechanism works [measured]: after `/compact` the `PreCompact` hook ran and the full position brief arrived as additional context. How well it prevents drift was not assessed. |
 | 9 | How do exec-form hooks behave in a real session? | As intended [measured]: all seven hook commands ran with `claude` as their direct parent, with no shell in between. |
@@ -381,30 +463,43 @@ These were found in that run, and all ten are fixed in version 0.4.0. The automa
 | D6 | `doctor` reports ready while `claude --bg` refuses a workspace that was never trusted (`Workspace not trusted. Run claude in <dir> once and accept the trust prompt, then retry.`). | `doctor.py` | A required check, Workspace trust, reads the trust record (12.7) |
 | D7 | The `orca-tab` launcher needs the project to be a workspace Orca knows (`selector_not_found` otherwise), and `doctor` does not say so. | `launchers.py` (`orca-tab`), `doctor.py` | `doctor` lists it as a warning that says it was not checked; the launcher's error and the notice name the cause and the fix (3.7, 12.7) |
 | D8 | A spawn that fails because of the environment (an untrusted workspace, an unknown Orca workspace) is recorded as a problem in Asterism itself. | `launchers.py` | Classified as a condition of the environment: nothing is recorded, and the user is told through the command's output and a notice to the assistant (3.7) |
-| D9 | Each failed spawn leaves a `retired` registry entry and the mail stays new, so later deliveries retry it (the retry is read from the code). | `courier.py` | A failed spawn leaves no entry. Retries wait longer each time and stop after `spawn_max_attempts`; `asterism session retry` starts them again (3.7) |
+| D9 | Each failed spawn leaves a `retired` registry entry and the mail stays new, so later deliveries retry it (the retry is read from the code). | `courier.py` | A failed spawn leaves no entry. Retries wait longer each time and stop after `spawn_max_attempts`; `asterism session retry` starts them again. (Since then the courier no longer stops, see 3.7.) |
 | D10 | `hr sync` treats the `claude agents` state `blocked` as waiting on a permission prompt; sessions that ended a turn saying they could not go on were `blocked` with no prompt (the false notice is read from the code). | `hr.py` | The notice repeats what the listing says (`state`, `status`, `waitingFor`) and claims no prompt (section 6) |
 
-What the re-verification showed besides [measured]: `claude agents --json` did list the session right after `claude --bg` returned, but the session's own `SessionStart` hook bound the real ID first; one full cycle of deliver, acknowledge, reply and close with `claude-bg` took 12 seconds; a wake by stop and resume without flags kept the ID; a background manager delegating through `auto` spawned `claude-bg`, although its environment carried another terminal's Orca markers; all three delivery paths of 3.3 were seen (`decision: block` in the `Stop` hook, the `asyncRewake` waiter, stop and resume). Still unverified: whether `claude --bg` accepts a workspace whose trust is recorded only for a folder above it, the growing wait and the stop after `spawn_max_attempts`, a failed close, D10, and the `orca-tab` and `tmux` launchers on 0.4.0.
+What the re-verification showed besides [measured]: `claude agents --json` did list the session right after `claude --bg` returned, but the session's own `SessionStart` hook bound the real ID first; one full cycle of deliver, acknowledge, reply and close with `claude-bg` took 12 seconds; a wake by stop and resume without flags kept the ID; a background manager delegating through `auto` spawned `claude-bg`, although its environment carried another terminal's Orca markers; all three delivery paths of 3.3 were seen (`decision: block` in the `Stop` hook, the `asyncRewake` waiter, stop and resume). Still unverified: whether `claude --bg` accepts a workspace whose trust is recorded only for a folder above it (12.7 has the documented rule), the growing wait between retries, a failed close, D10, and the `orca-tab` and `tmux` launchers on 0.4.0.
 
 Observed as well, and working as designed: when a turn ends normally, mail delivered to that session is acknowledged automatically, also when the session was told not to acknowledge it.
 
 ### 9.2 Found in the re-verification
 
-Open, found on 2026-12-31 in the re-verification of 0.4.0. None of them stopped a task in that run.
+Found on 2026-12-31 in the re-verification of 0.4.0. None of them stopped a task in that run. All five are fixed in the code since then, and the fixes are tested with stubs. None of the fixes has been run with real sessions yet.
 
-| # | Finding | Where |
-| --- | --- | --- |
-| N1 | A possible race, not triggered. When a turn ends, the registry entry is marked `closed` first, and the detached process runs `claude stop` two to three seconds later [measured window]. Mail arriving in that window makes the courier resume a session that is still running, which makes Claude Code start a copy, and the scheduled close does not check whether the session was taken up again (the consequences are read from the code). | `hooks.py` (mark closed, then schedule the close); `courier.py` (resume a closed session); `launchers.py` (`do_close`) |
-| N2 | Mail that has to wait writes a `deliver ... wait` line to the journal on every delivery pass, so the journal grows without bound while the monitor runs. For the assistant the stated reason, the session limit, is wrong: no assistant session was registered. | `courier.py` |
-| N3 | A failed spawn leaves its `settings-<token>.json` in `.asterism/run/`, although 3.7 says that nothing is left behind. | `launchers.py` |
-| N4 | A failed manual `asterism session spawn --launcher orca-tab` puts the whole position on hold and notifies the assistant, although the position's own launcher would not meet that cause. | `launchers.py` (`_failed`) |
-| N5 | Cosmetic: `closed_reason` changes from `task finished` to `other` when `SessionEnd` runs; a stopped session leaves its `wait-<session>.json`; a session spawned with a first prompt is registered as `idle` for under a second. | `hooks.py` |
+| # | Finding | Where (0.4.0) | Fix: in the code, not re-verified |
+| --- | --- | --- | --- |
+| N1 | A possible race, not triggered. When a turn ends, the registry entry is marked `closed` first, and the detached process runs `claude stop` two to three seconds later [measured window]. Mail arriving in that window makes the courier resume a session that is still running, which makes Claude Code start a copy, and the scheduled close does not check whether the session was taken up again (the consequences are read from the code). | `hooks.py` (mark closed, then schedule the close); `courier.py` (resume a closed session); `launchers.py` (`do_close`) | A `closing` state that the courier neither delivers to nor resumes; the `Stop` hook decides under the courier's lock; the scheduled close rechecks under the registry lock and stops nothing when the session was taken up again; a delivery pass follows the close; no session is resumed while `claude agents --json` lists it with a process (3.3, 3.5) |
+| N2 | Mail that has to wait writes a `deliver ... wait` line to the journal on every delivery pass, so the journal grows without bound while the monitor runs. For the assistant the stated reason, the session limit, is wrong: no assistant session was registered. | `courier.py` | A wait is written when it starts and when its reason changes. The assistant's wait says that no session of the position is open (3.2) |
+| N3 | A failed spawn leaves its `settings-<token>.json` in `.asterism/run/`, although 3.7 says that nothing is left behind. | `launchers.py` | The file is removed with the entry, also for a spawn that never started; `hr sync` removes what earlier versions left (3.7) |
+| N4 | A failed manual `asterism session spawn --launcher orca-tab` puts the whole position on hold and notifies the assistant, although the position's own launcher would not meet that cause. | `launchers.py` (`_failed`) | A start run by hand is not counted: no hold, no notice (3.7) |
+| N5 | Cosmetic: `closed_reason` changes from `task finished` to `other` when `SessionEnd` runs; a stopped session leaves its `wait-<session>.json`; a session spawned with a first prompt is registered as `idle` for under a second. | `hooks.py` | `closed_reason` stays and `SessionEnd`'s reason is `end_reason`; the waiter's marker is removed when the session is closed, and the waiter removes it itself on SIGTERM; `SessionStart` leaves the activity of a session that was started with a prompt alone (3.1, 3.5, 3.7) |
+
+Added in the same change, tested with stubs and [unverified] with real sessions, listed here so that the next real-session run can take them one by one:
+
+- The retries that never stop, the wait that stops growing at `spawn_max_attempts`, and the retirement of a session that cannot be resumed (3.7).
+- The fallback to `claude-bg`, and the two ways the launcher's own failure is recognized that were not triggered: `runtime_unavailable` from the Orca CLI and tmux without a server (3.7).
+- That `claude agents --json` shows a stopped session without a process soon enough for the resume that follows a stop (3.3).
+- The automatic monitor: that a monitor a hook started outlives that session, and that exactly one runs (3.8).
+- The refusal instead of a prompt: `permissions.denyInsteadOfPrompting` in a background session, the `PermissionRequest` hook's `deny`, and the allow rule for `orca-ide orchestration check` (section 6).
+- The documented values of `waitingFor` in `hr sync`'s notice (6.3), and the trust rule by repository root in `doctor` (12.7).
 
 ## 10. What is not implemented
 
 - Typing keystrokes into a terminal to run `/bg` and `/clear`: decided against, see 5.3.
+- Approving anything for an unattended session: a permission prompt is refused, never answered with an approval (6.2). What a position session may do is decided by the user, in `.asterism/claude-settings.json` or the Permission mode column.
+- A fallback for an untrusted workspace, and accepting the trust prompt: only the user can do that (3.7, 12.7).
+- A fallback on resume: a session is resumed by the launcher that started it. One that cannot be resumed for a reason of its own is retired and replaced (3.7).
+- Checking whether Orca runs or knows the project before a spawn: that would execute the Orca CLI for nothing; the spawn itself finds out, and `claude-bg` stands in (3.7).
 - `inotify`: polling is used instead, see 1.2.
-- Installing and enabling the systemd unit: only the template `systemd/asterism-monitor@.service` is provided.
+- Installing and enabling the systemd unit: only the template `systemd/asterism-monitor@.service` is provided. It is not needed for the monitor to run: the monitor starts by itself while there is work (3.8).
 - Other agents, such as Codex, as the runtime of position sessions: the requirements do not ask for it.
 - Publishing on claude.ai: the `bin/` directory is not accepted there. There is no plan to publish there. (The plugin icon now exists: `assets/asterism-icon.png`, named in `plugin.json`.)
 - A free-text field in a report: decided against, see 11.3.
@@ -534,7 +629,7 @@ Its limits are why it is the second layer and not the first: it knows this machi
 | `courier.sweep_acks`: mail given up on after `max_attempts` deliveries | `courier`, `delivery-gave-up` |
 | The monitor loop catching an `AsterismError` | `monitor`, `error` |
 
-Not recorded: an `AsterismError` from a command somebody typed (a wrong mail id is the caller's error, not a problem in Asterism); a start that failed because of the environment, that is an untrusted workspace, a project Orca does not know as a workspace, or a missing command (3.7); a failed close (closing a session that has already exited is expected to fail; real sessions were not observed [unverified]); a broken pipe.
+Not recorded: an `AsterismError` from a command somebody typed (a wrong mail id is the caller's error, not a problem in Asterism); a start that failed because of the environment, that is an untrusted workspace, a project Orca does not know as a workspace, a missing command, or a launcher's program that is not running (3.7); a failed close (closing a session that has already exited is expected to fail; real sessions were not observed [unverified]); a broken pipe.
 
 The state is `.asterism/issues/reports.json`, written under a file lock:
 
@@ -566,7 +661,7 @@ The target is read from the `repository` field of the plugin's own `.claude-plug
 ### 12.1 Read-only and local
 
 - It changes nothing: no file is written, nothing is installed, no service and no session is started. The tests compare the project tree before and after a run [measured].
-- It asks nothing of the network. One external command is run, `claude --version`, the same one drafting a report runs (item 15 of section 9). Everything else is answered by finding a command on `PATH` or by reading a file: `/etc/os-release`, the plugin's own files, the project's files, the type of the user manager's socket, the first 16 KiB of a candidate for the Orca CLI, and one key of Claude Code's own configuration file (12.7).
+- It asks nothing of the network. One external command is run, `claude --version`, the same one drafting a report runs (item 15 of section 9). Everything else is answered by finding a command on `PATH` or by reading a file: `/etc/os-release`, the plugin's own files, the project's files, the type of the user manager's socket, the first 16 KiB of a candidate for the Orca CLI, the `.git` entry of the folders from the project upward, and one key of Claude Code's own configuration file (12.7).
 - No other tool is executed, not even with `--version`. A version is only needed where a minimum is stated, and that is Claude Code alone.
 
 Established means that were looked at:
@@ -577,6 +672,7 @@ Established means that were looked at:
 | `gh auth status` | no | It contacts GitHub. `gh` is only used by `asterism issue send`, which already reports a missing login at the moment it matters (exit code 4, section 11.2). There is no flag that turns such a check on |
 | `systemctl --user is-system-running` | no | A request to the user manager. The file type of `$XDG_RUNTIME_DIR/systemd/private`, its socket, answers the same question by reading |
 | `git check-ignore` | no | It needs git and a repository. The lines of `.asterism/.gitignore` are compared with the ones `init` writes |
+| `git rev-parse --show-toplevel` | no | It needs git, which is optional. The repository root is found by reading: the nearest folder upward that holds `.git`. Where `.git` is a file, its `gitdir:` line tells a linked worktree, whose root is the main checkout's, from a submodule, which is a repository of its own |
 | `rpm`, `dnf` | no | The distribution family is read from `ID` and `ID_LIKE` in `/etc/os-release` |
 | `shutil.which`, `platform`, `sys.version_info`, `os.access`, `os.stat` | yes | The standard library answers everything else without running anything |
 | Reading `projects[<path>].hasTrustDialogAccepted` in Claude Code's configuration file | yes | It is where Claude Code records an accepted trust prompt (12.7). No command reports it without starting a session |
@@ -618,11 +714,13 @@ The project is the root given with `--root`, otherwise `ASTERISM_ROOT`, otherwis
 | Position table | yes | it exists, it parses, and the checks behind `asterism table check` find no problem |
 | State directory | yes | `.asterism/` exists and can be written to |
 | `config.json` | yes | it exists, it is a JSON object, and every known key has a valid value. An unknown key is a warning |
-| `claude-settings.json` | yes | it exists, it is a JSON object, and `env`, `permissions` and `permissions.allow` have the right shape. Without a `Bash(asterism ...)` rule it is a warning |
+| `claude-settings.json` | yes | it exists, it is a JSON object, and `env`, `permissions`, `permissions.allow` and, when it is there, `permissions.denyInsteadOfPrompting` have the right shape. Without a `Bash(asterism ...)` rule it is a warning |
 | Mailboxes | yes | every position in the table has its `tmp`, `new`, `cur` and `done` |
 | Runtime state ignored | yes | `.asterism/.gitignore` has the lines `init` writes. `issues/` is not asked for, because that directory ignores itself (11.4) |
 | Launchers in use | no | always; it lists which launcher opens which position |
-| Workspace trust | yes | Claude Code's configuration file has a trust record for the project root. A record that only a folder above it has is a warning, and so is a file that cannot be read; no record at all is missing. See 12.7 |
+| Launcher fallback | no | always, except that `launcher_fallback: none` is a warning while a position uses a launcher other than `claude-bg`. It lists which launcher falls back to `claude-bg` for which positions (3.7) |
+| Unattended prompts | no | a position session refuses what would be a permission prompt (6.2). It is a warning when prompting was turned back on, by `unattended_prompts: ask` or by `permissions.denyInsteadOfPrompting: false` in `claude-settings.json`: a position session then waits at a prompt |
+| Workspace trust | yes | Claude Code's configuration file has a trust record that covers the project by the documented rule: for the root of the git repository the project is in, or, outside a repository, for the project or a folder above it. A file that cannot be read is a warning; no covering record is missing. See 12.7 |
 | Orca workspace | no | never. It is listed only when a position opens in an Orca tab, and always as a warning that says it was not checked. See 12.7 |
 | Git repository | no | the project is inside a git repository. Outside one it is a warning: what a background session does there is [unverified] |
 
@@ -632,6 +730,7 @@ Notes on a few of them:
 - `core.read_json` returns the default for a file it cannot parse, so a broken `config.json` silently becomes the defaults and an invalid `launcher` silently becomes `auto`. `doctor` parses the two configuration files itself and reports exactly that.
 - Whether a launcher is needed is decided the way the courier decides it: the Launcher column first, then `launcher` in the configuration, and for `auto` the environment (4.1). `doctor` can only resolve `auto` for the environment it runs in, and says which one that is. Run inside Orca it reports `orca-tab`; run in a plain shell, or in a background session whatever Orca markers that inherited, it reports `claude-bg`.
 - Running in an Orca terminal does not by itself make the Orca CLI required. A session the user opened is never woken through Orca (3.3); until version 0.3.0 it was, and the check was required there.
+- The Orca CLI and tmux stay required where a position's launcher reaches them, although `claude-bg` would stand in when they fail (3.7). Ready means that the launchers the project chose can work, not that something else would cover for them. The Launcher fallback check says what would.
 
 ### 12.4 The Orca CLI is never executed
 
@@ -651,6 +750,7 @@ Ready is about prerequisites. It verifies none of the behaviors of section 9. It
 
 - that Claude Code is logged in, or that `claude --bg` works on this machine beyond the workspace being trusted;
 - that the Orca application is running, that Orca knows the project as a workspace (12.7), or that `gh` is logged in;
+- that a position session really refuses what would be a permission prompt. The check reports how the project is configured; what Claude Code does with it in a background session is [unverified] (6.2);
 - the environment of the sessions Asterism spawns. `PATH`, `ORCA_CLI_COMMAND` and the Orca markers are read from the shell `doctor` runs in; a background session sees other values [measured, item 18 of section 9].
 
 ### 12.6 Surfaces
@@ -673,19 +773,25 @@ How Claude Code 2.1.352 records trust was established by reading only. No trust 
 | The record is `projects["<absolute path>"].hasTrustDialogAccepted` in `~/.claude.json`, a boolean | [measured] The file on the development machine has 21 entries under `projects`, each with that key. The key is named in the messages inside the `claude` binary (`... set projects[...].hasTrustDialogAccepted: true in ...`), and no other key in the file mentions trust |
 | The keys are absolute paths with symbolic links resolved | [measured] Every key whose directory still exists equals its own real path |
 | The project the user works in has `true`; a project deleted with `claude purge` has no entry | [measured] The maintenance workspace has `true`. The test project of the run of 2026-12-31 was trusted, used, then purged, and has no entry; the `--help` text of `purge` says it deletes the project's "entry in ~/.claude.json" |
-| Trust for the home directory is never saved | [measured] Its entry has `false`; the binary's message says "home-directory trust is never saved" |
-| A trusted folder above covers the folders in it, and accepting the prompt inside a git repository trusts the whole repository | Read from messages in the binary ("no trust dialog will appear there because a folder above it is already trusted", "Saying yes trusts that whole repository"). Consistent with the file: none of the 12 trusted entries that still exist lies inside a repository below its root. That `claude --bg` accepts such a workspace was not tried [unverified] |
+| Inside a git repository trust is keyed on the repository root and covers the whole repository, apart from a git repository nested in it, such as a submodule. In a worktree it is the main checkout's root | [docs: permissions, "Project allow rules and workspace trust"]. Consistent with the file: none of the 12 trusted entries that still exist lies inside a repository below its root |
+| Outside a repository trust is keyed on the folder Claude Code was started in and covers its subfolders, apart from a git repository nested in it, such as a clone | [docs: the same section] |
+| Trust for the home directory is held for the session only and never saved | [docs: the same section] and [measured]: its entry has `false`, and the binary's message says "home-directory trust is never saved" |
+| Before it starts or restarts a background session, Claude Code checks workspace trust for the folder the session runs in; where no dialog can appear, `claude --bg` exits with `Workspace not trusted` | [docs: the same section, and agent-view] and [measured, section 9] |
 | With `CLAUDE_CONFIG_DIR` set, the file is `.claude.json` in that directory | [unverified] Not set on the development machine |
 
-From this the check reports, for the project root with symbolic links resolved and as it was named:
+From this the check decides by the folder trust is keyed on. The repository root is found by reading, never by running git (12.1), with symbolic links resolved:
 
 | Found | Status |
 | --- | --- |
-| a record with `true` for the project root | `ready` |
-| none for the root, one for a folder above it | `warning`: the last fact but one is unverified, and the report says so. To be sure the user runs `claude` there once |
-| the root is the home directory | `missing`: use a project directory |
-| no record for the root or any folder above it | `missing`: the user runs `claude` in the project once and accepts the prompt |
+| the project is in a repository, and the repository root has a record with `true` | `ready`, also for a project in a subfolder: the whole repository is covered |
+| the project is in a repository whose root has no record | `missing`. A record for a folder above the repository root does not count, and the report says so when there is one |
+| the project is in a repository whose root has no record, and the project folder below the root has one | `warning`: the rule does not key on that folder, and what Claude Code does with such a record could not be established by reading |
+| the project is not in a repository, and the project or a folder above it has a record | `ready` |
+| the folder trust is keyed on is the home directory | `missing`: use a project directory |
+| no record covers the project | `missing`: the user runs `claude` in the project once and accepts the prompt |
 | the file is absent, unreadable or not a JSON object | `warning`: it could not be established |
+
+Until version 0.4.0 a record that only a folder above the project had was a `warning` in every case, because the rule was only known from messages in the binary. With the documented rule it is `ready` outside a repository and does not count inside one. That `claude --bg` behaves as documented in both cases was not tried with a real session [unverified].
 
 The check is required, because every project needs it: the assistant's own session cannot start without the prompt being accepted either. `doctor` opens the file for reading, looks at that one key along the project's path, and prints the path of the file and the path of the folder whose record it found. Nothing else from the file is printed or kept; the file holds account data. It never writes the file and never accepts a prompt: the fix is always the user's.
 

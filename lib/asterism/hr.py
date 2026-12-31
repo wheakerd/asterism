@@ -32,13 +32,25 @@ def retire(root, sid, reason="retired manually"):
     return rec
 
 
+# What `waitingFor` can say, and what that means for whoever is told [docs: agent-view, "List sessions as
+# JSON"; none of them was seen in a real session]. A text that is not in this list is quoted as it is.
+WAITING_FOR = {
+    "permission prompt": "it waits at a permission prompt for an approval",
+    "input needed": "it waits for an answer to a question it asked, or to an MCP server's request for input",
+    "sandbox request": "it waits for a decision on a sandbox request",
+    "worker request": "it waits for a decision on a request of one of its workers",
+    "dialog open": "it has a dialog open that somebody has to answer",
+}
+
+
 def waiting(entry: dict):
     """What `claude agents --json` tells about a session that is not moving on, as a sentence, or None when
     the listing does not say that it waits.
 
-    The listing has `state`, `status` and sometimes `waitingFor`. A session is `blocked` when it ended its
-    turn saying it could not go on, with no permission prompt anywhere (measured on Claude Code 2.1.352), so
-    `blocked` alone is never reported as a prompt: the sentence repeats what the listing says and no more."""
+    The listing has `state`, `status` and, when `status` is `waiting`, `waitingFor`, which names the open
+    prompt: one of the documented values in WAITING_FOR. A session is `blocked` also when it ended its turn
+    saying it could not go on, with no prompt anywhere (measured on Claude Code 2.1.352), so `blocked`
+    without `waitingFor` is never reported as a prompt: the sentence repeats what the listing says."""
     state, status, what = entry.get("state"), entry.get("status"), entry.get("waitingFor")
     what = " ".join(what.split())[:200] if isinstance(what, str) else ""
     if not (what or state == "blocked" or status == "waiting"):
@@ -46,7 +58,9 @@ def waiting(entry: dict):
     listed = " and ".join("%s `%s`" % (k, v) for k, v in (("state", state), ("status", status))
                           if isinstance(v, str) and v)
     if what:
-        return "`claude agents` lists it as waiting for: %s%s." % (what, " (%s)" % listed if listed else "")
+        meaning = WAITING_FOR.get(what)
+        return ("`claude agents` lists it as waiting for: %s%s.%s"
+                % (what, " (%s)" % listed if listed else "", " That is: %s." % meaning if meaning else ""))
     return ("`claude agents` lists it with %s and does not say what it waits for. A session that ended its turn "
             "saying it could not go on is listed the same way, so it may or may not be at a prompt." % listed)
 
@@ -54,15 +68,22 @@ def waiting(entry: dict):
 def sync(root) -> list:
     """Sync the registry with `claude agents --json`: a background session that is still registered under
     its spawn token gets its real ID; a spawn that never became a session is dropped and its mail requeued;
-    a session whose process is gone is marked closed; a session the listing shows as waiting is reported to
-    its superior position, in the listing's own terms."""
+    a session whose process is gone is marked closed; a session whose scheduled close never ran is closed
+    now; a session the listing shows as waiting is reported to its superior position, in the listing's own
+    terms. Files that sessions which are gone left in .asterism/run/ are removed."""
     changes = []
-    live = registry.sessions(root, states=("starting", "live"))
+    live = registry.sessions(root, states=registry.RUNNING)
     if not live:
+        launchers.sweep_run_files(root)
         return changes
     seen = launchers.agents()
     tbl = table_mod.load(root)
     for s in live:
+        if s.get("state") == "closing":
+            # the process that was to close it is gone (it was killed, or the machine went down in between)
+            if launchers.close_overdue(root, s):
+                changes.append({"session": s["id"], "change": "its scheduled close was overdue; closed now"})
+            continue
         if s.get("pending") and s.get("launcher") == "claude-bg":
             token = s.get("spawn") or s["id"]
             row = launchers.locate(seen.values(), s.get("handle"), launchers.session_name(s["position"], token))
@@ -81,12 +102,13 @@ def sync(root) -> list:
                 launchers.abandon(root, s)
                 changes.append({"session": sid, "change": "never started; dropped, its mail requeued"})
                 continue
-            if s.get("state") == "starting":    # resumed, and it never came back
-                issue.record(root, "launcher:%s" % s.get("launcher"), "session-never-started")
-                launchers.note_failure(root, s["position"], s.get("launcher"), "never-started", resume=True)
-            registry.set_fields(root, sid, state="closed", activity="idle", closed_reason="process gone")
+            registry.closed(root, sid, "process gone")
+            mailbox.release(root, s["position"], sid)      # what it never acknowledged goes back into the queue
+            launchers.forget_run_files(root, sid)
             registry.journal(root, "sync", session=sid, result="process gone, marked closed")
             changes.append({"session": sid, "change": "closed"})
+            if s.get("state") == "starting":    # resumed, and it never came back
+                launchers.never_resumed(root, s)
             continue
         if entry:
             fields = {}
@@ -111,6 +133,7 @@ def sync(root) -> list:
                 fields["blocked_notified"] = False
             if fields:
                 registry.set_fields(root, sid, **fields)
+    launchers.sweep_run_files(root)
     return changes
 
 

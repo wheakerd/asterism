@@ -128,7 +128,8 @@ Every check ends as `ready`, `missing` or `warning`, with what was observed and,
 - **Environment**, required: Linux, x86_64, Python 3.9 or later with `python3` on `PATH`, `bash`, Claude Code 2.1.345 or later, and Asterism's own plugin files. A distribution outside the RPM family is a warning, and so is a missing `git`.
 - **Optional components**, judged against the project: the Orca CLI is required when a position opens in an Orca tab from this environment (the `orca-tab` launcher, or `auto` inside Orca); `tmux` is required when a position uses the `tmux` launcher. `gh` and a systemd user session are never required. Without a project all four are optional.
 - **Project**, required: the position table exists and `asterism table check` finds no problem in it; `.asterism/` exists and can be written to; `config.json` and `claude-settings.json` are valid; every position has a mailbox; `.asterism/.gitignore` ignores the runtime state. What is absent here is what `asterism init` creates: running it again adds it and overwrites nothing. A file that exists but is wrong has to be corrected by hand, and its `fix:` line says how. A project outside a git repository is a warning.
-- **Workspace trust**, required: Claude Code has a trust record for the project. `claude --bg` refuses to start a session in a workspace that was never trusted, and no script can accept the trust prompt for you. When the check is `missing`, run `claude` in the project once and accept the prompt. A record that only a folder above the project has is a warning, because what that means for `claude --bg` has not been verified.
+- **Workspace trust**, required: Claude Code has a trust record that covers the project. `claude --bg` refuses to start a session in a workspace that was never trusted, and no script can accept the trust prompt for you. When the check is `missing`, run `claude` in the project once and accept the prompt. The check follows Claude Code's documented rule: inside a git repository the record of the repository root decides, so a project in a subfolder of a trusted repository is covered and a record for a folder above the repository does not count; outside a repository the project or any folder above it counts.
+- **Launcher fallback** and **Unattended prompts**, never required: what starts a position's sessions when its own launcher cannot here, and whether a position session refuses what would be a permission prompt or waits at it. Both are warnings when you turned the default off.
 - **Orca workspace**, listed only when a position opens in an Orca tab: the `orca-tab` launcher needs the project to be a workspace Orca knows. Only the Orca CLI can tell, and `doctor` never runs it, so this is always a warning that says it was not checked.
 
 The Orca CLI is what `ORCA_CLI_COMMAND` names (Orca sets that variable in its own terminals), otherwise `orca-ide` on `PATH`. Asterism never runs the bare name `orca`: on Linux that is also GNOME's screen reader, which starts speaking when it is run. `doctor` resolves the Orca CLI the same way and executes no candidate; it reports when `orca-ide` is missing, or when the command found is the screen reader.
@@ -150,15 +151,17 @@ The session the user opens in this project is the assistant. Tell it what you wa
 ## How it works
 
 - **Mailboxes**: one directory per position, `.asterism/mail/<position>/`, one JSON file per piece of mail. `new` is unclaimed, `cur` is claimed, `done` is finished.
-- **The courier**: runs when mail is sent or replied to and whenever a session's turn ends. It picks a session for each piece of mail: a reply goes to the original session first, then an idle session, a session that can be resumed, or a new one.
-- **Getting mail into a session**: a busy session gets it when its turn ends (the Stop hook); an idle one is woken by its own mail waiter (an `asyncRewake` hook); a closed one is resumed with the mail through `claude --resume`.
+- **The courier**: runs when mail is sent or replied to and whenever a session's turn ends. It picks a session for each piece of mail: a reply goes to the original session first, then an idle session, a session that can be resumed, or a new one. Mail that cannot be delivered yet waits in the mailbox, and the journal says once why.
+- **Getting mail into a session**: a busy session gets it when its turn ends (the Stop hook); an idle one is woken by its own mail waiter (an `asyncRewake` hook); a closed one is resumed with the mail through `claude --resume`, never while Claude Code still lists it with a process.
 - **The registry**: `.asterism/registry.json`, kept up to date by the hooks. `.asterism/journal.jsonl` is an append-only journal.
 - **Retirement**: a session whose context usage reaches 80% of the auto-compact window, or that is compacted, retires and is closed once its current tasks are finished. Nobody replaces it; a new session is created when the next task arrives. The assistant does not retire.
-- **End of task**: a session with no unanswered task is closed, and its conversation remains. A stationed position, or one whose After task is `keep`, is not closed.
-- **How sessions are opened**: in a new tab when running inside Orca, otherwise as a `claude --bg` background session. This can be set per position or per call. Claude Code assigns the ID of a background session itself, so such a session is spawned under a spawn token and registered under its real ID as soon as that is known.
-- **When a session cannot be started**: the mail waits in the mailbox and nothing is left in the registry. An untrusted workspace, a project Orca does not know as a workspace or a missing command is a condition of the environment: you are told what to do, and no problem is recorded. The courier tries again after a growing wait and stops after `spawn_max_attempts` failures in a row; `asterism session retry <position>` starts it again once the cause is fixed.
+- **End of task**: a session with no unanswered task is closed, and its conversation remains. A stationed position, or one whose After task is `keep`, is not closed. For the two or three seconds between the end of its turn and the close the session is `closing`: it gets no mail and is not resumed, the close stops it only if nothing took it up again, and mail that arrived meanwhile is delivered right after.
+- **How sessions are opened**: in a new tab when running inside Orca, otherwise as a `claude --bg` background session. This can be set per position or per call. Claude Code assigns the ID of a background session itself, so such a session is spawned under a spawn token and registered under its real ID as soon as that is known. When the chosen launcher cannot start a session because Orca does not know the project as a workspace, or because Orca or tmux is missing or not running, the session starts as a background session instead, and you are told once.
+- **When a session cannot be started**: the mail waits in the mailbox and nothing is left behind, neither a registry entry nor a file. An untrusted workspace, a project Orca does not know as a workspace, a missing command or a launcher that is not running is a condition of the environment: you are told once what to do, and no problem is recorded. The courier tries again after a growing wait and keeps trying for as long as mail waits; nobody has to start it again, and `asterism session retry <position>` is only a shortcut to the next try. A session that cannot be resumed is retired after a few tries, and a new one takes its mail. Only an untrusted workspace needs you: accept the trust prompt once.
+- **No prompt that nobody can answer**: a position session that would stop at a permission prompt refuses the call instead and goes on, or tells its superior by mail exactly what it needs; that reaches you through the assistant. Nothing is granted by this, and the sessions you open yourself, the assistant included, keep their prompts. `unattended_prompts` turns it back to prompting.
+- **The monitor**: the process that does what only time moves on (the next try after a failed start, mail that was never acknowledged, a session that is not moving). It starts by itself while there is such work and exits when there is none.
 - **Problems in Asterism itself**: the error paths record them in `.asterism/issues/`, as a fixed list of fields with no free text. A report can be drafted from a record; only the user can send it. See "Report a problem in Asterism" below.
-- **What it never does**: use subagents, type keystrokes into any terminal, or send anything off the machine without the user.
+- **What it never does**: use subagents, type keystrokes into any terminal, approve a permission for a session, or send anything off the machine without the user.
 
 ## Commands
 
@@ -171,9 +174,9 @@ Every subcommand has `--help`.
 | `asterism table show\|check` | show or validate the position table |
 | `asterism whoami` | position, superior, subordinates and open tasks of the current session |
 | `asterism mail send\|reply\|ack\|show\|open\|inbox` | mailboxes |
-| `asterism monitor once\|run\|start\|stop\|status` | the courier and the monitor |
+| `asterism monitor once\|run\|start\|stop\|status` | the courier and the monitor; the monitor starts by itself, and after `stop` it stays off until `start` |
 | `asterism hr list\|add-position\|station\|unstation\|retire\|register\|sync` | hr and the registry |
-| `asterism session spawn\|resume\|close\|retry` | manage sessions by hand; `retry` delivers a position's waiting mail after failed starts |
+| `asterism session spawn\|resume\|close\|retry` | manage sessions by hand; `retry` delivers a position's waiting mail now instead of at the courier's next try |
 | `asterism assistant status\|background\|start\|resume-bg\|handoff` | the assistant |
 | `asterism issue list\|draft\|show\|send\|discard` | report a problem in Asterism itself; `send` only runs for the user at a terminal |
 | `asterism statusline` | optional: wire it into the status line to record the context usage Claude Code computed |
@@ -194,10 +197,16 @@ Outside a session, name the position with `--as <position>`, for example `asteri
 | `ack_timeout_seconds` | 300 | how long delivered mail may stay unacknowledged before it is redelivered |
 | `max_attempts` | 3 | how many times one piece of mail is delivered at most |
 | `spawn_retry_seconds` | 60 | how long the courier waits after a session of a position failed to start before it tries again; twice as long after every further failure in a row |
-| `spawn_max_attempts` | 5 | after this many failed starts in a row the courier stops trying for the position, until `asterism session retry <position>` |
+| `spawn_max_attempts` | 5 | after this many failed starts in a row the wait stops growing (16 minutes with the defaults, one hour at most) and you are told, if you were not told already. The courier keeps trying |
+| `launcher_fallback` | `claude-bg` | what starts a session when the position's own launcher cannot here (Orca does not know the workspace, Orca or tmux is missing or not running). `none` waits for that launcher instead |
+| `unattended_prompts` | `deny` | what a position session does where a permission prompt would appear: `deny` refuses the call and tells the session how to go on; `ask` lets Claude Code prompt, and the session waits until somebody answers |
+| `monitor_autostart` | true | start the monitor automatically while there is time-based work. `asterism monitor stop` turns it off for the project until `asterism monitor start` |
+| `monitor_idle_seconds` | 60 | a monitor that was started automatically exits after this long without work |
 | `mcp` | false | whether spawned position sessions also get the MCP server |
 
-`.asterism/claude-settings.json` holds the Claude Code settings shared by all position sessions; it is passed with `--settings` when they are spawned. By default it only allows the `asterism` command and leaves the permission mode alone. To adjust permissions for all of them, edit this one file, for example by adding `permissions.defaultMode` or `permissions.denyInsteadOfPrompting`. It does not affect sessions you open by hand, and it never touches the project's `.claude/settings.json`. The Permission mode column of the position table can override the mode per position.
+`.asterism/claude-settings.json` holds the Claude Code settings shared by all position sessions; it is passed with `--settings` when they are spawned. By default it only allows the `asterism` command and leaves the permission mode alone. To adjust permissions for all of them, edit this one file, for example by adding allow rules or `permissions.defaultMode`. It does not affect sessions you open by hand, and it never touches the project's `.claude/settings.json`. The Permission mode column of the position table can override the mode per position.
+
+Two things are added to what a position session gets, and neither changes this file. `permissions.denyInsteadOfPrompting: true`, so that the session refuses what would be a permission prompt instead of waiting at it: it is left out when `unattended_prompts` is `ask`, and a value you set for that key in this file yourself, `true` or `false`, is kept and decides. And, for a session in an Orca tab, an allow rule for `orca-ide orchestration check`, the one command Orca asks a session to run when it wakes it. A permission mode you chose, here or in the position table, is passed on as it is: the mode decides what runs without asking, and the refusal applies only to what would still have asked.
 
 ## Report a problem in Asterism (Quick Issue)
 
@@ -221,16 +230,19 @@ Issues in a public repository can be read by anyone. The design, with what it do
 
 `asterism mcp` is a thin wrapper over the command line with eleven tools: `mail_send`, `mail_reply`, `mail_ack`, `mail_show`, `mail_open`, `mail_inbox`, `positions`, `registry_list`, `station`, `issue_list` and `issue_draft`. None of them sends a report. It suits sessions without the Bash tool and other agents that speak MCP. `mcp/asterism.mcp.json` is an example configuration; with `mcp` set to `true` in `config.json`, spawned position sessions get the server automatically.
 
-## Monitor (optional)
+## Monitor
 
-The monitor is not required. It makes redelivery after a crashed session faster, and it tells a session's superior when `claude agents` lists that session as waiting. The notice repeats what the listing says; a session listed as `blocked` is not necessarily at a permission prompt.
+The monitor is the process that does time-based work while every session is idle: the next try after a failed start, requeuing mail that was not acknowledged, dropping a spawn that never started, and telling a session's superior when `claude agents` lists that session as waiting. That notice repeats what the listing says; a session listed as `blocked` is not necessarily at a permission prompt.
+
+Nobody has to start it. Asterism starts one when a session starts or mail is delivered and there is such work, there is one per project, and it exits by itself when the work is done.
 
 ```bash
-asterism monitor start      # start in the background
-asterism monitor stop
+asterism monitor status     # is it running, and is the automatic start on
+asterism monitor stop       # stop it; it stays off in this project until `asterism monitor start`
+asterism monitor start      # start it yourself: it then stays until you stop it
 ```
 
-To run it at login, use `systemd/asterism-monitor@.service`; the install steps are at the top of that file.
+To run it permanently, use `systemd/asterism-monitor@.service`; the install steps are at the top of that file. That is optional.
 
 ## Tests
 
@@ -244,11 +256,12 @@ PYTHONPATH=lib python3 -m unittest tests.test_asterism.Lifecycle    # one group
 claude plugin validate "$PWD"   # validate the plugin manifest (read-only, starts no session)
 ```
 
-In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs/`. They record what they were called with, and the `claude` stub keeps a list of the background sessions it "started", so that it answers the way Claude Code 2.1.352 was measured to: it ignores `--session-id` with `--bg`, assigns the session ID itself, starts a copy when a background session is resumed with flags, and lists its sessions in `claude agents --json`. No real session starts, no issue is filed and nothing reaches the network.
+In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs/`. They record what they were called with, and the `claude` stub keeps a list of the background sessions it "started", so that it answers the way Claude Code 2.1.352 was measured to: it ignores `--session-id` with `--bg`, assigns the session ID itself, starts a copy when a background session is resumed with flags or while it still runs, and lists its sessions in `claude agents --json`. Where a test relies on documented behavior that was not measured, the stub says so in a comment. No real session starts, no issue is filed and nothing reaches the network.
 
 ## Known limitations
 
-- In version 0.3.0, position sessions started with the `claude-bg` launcher could not finish a task on Claude Code 2.1.352. Version 0.4.0 fixes that, and the fix was re-verified with real sessions on 2026-12-31: a background position went through deliver, acknowledge, reply and close, and resumes kept its session ID. Still open: a possible race when mail arrives in the two to three seconds between the end of a turn and the close, a few smaller findings, and the `orca-tab` and `tmux` launchers, which have not been run with real sessions on 0.4.0. All of it is in section 9 of [docs/design.md](docs/design.md).
+- In version 0.3.0, position sessions started with the `claude-bg` launcher could not finish a task on Claude Code 2.1.352. Version 0.4.0 fixes that, and the fix was re-verified with real sessions on 2026-12-31: a background position went through deliver, acknowledge, reply and close, and resumes kept its session ID. That run found a possible race when mail arrives in the two to three seconds between the end of a turn and the close, and a few smaller things. They are fixed in the code since then, with tests against stubs, and have not been run with real sessions again. All of it is in section 9 of [docs/design.md](docs/design.md).
+- What makes position sessions run unattended is tested with stubs only: the retries that never stop, the fallback to a background session, the refusal instead of a permission prompt, and the monitor that starts by itself. The refusal rests on Claude Code's documentation (`permissions.denyInsteadOfPrompting` and the `PermissionRequest` hook); no permission prompt has appeared in a real-session run yet. The `orca-tab` and `tmux` launchers have not been run with real sessions since 0.3.0.
 - A session cannot run `/bg` or `/clear` itself; the user has to type them.
 - `asterism issue send` has only run against a stub of `gh`. No real issue was filed during development, and the issue form was never rendered by GitHub.
 - Claude Code is the only supported session runtime.

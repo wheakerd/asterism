@@ -1,6 +1,6 @@
 ---
 name: asterism-doctor
-description: Doctor - read-only checks of whether Asterism can run on this machine and in this project (Claude Code version, launchers, position table, configuration, mailboxes, workspace trust). Use it after setting up a project, before relying on position sessions, and first of all when a session does not spawn or a launcher fails.
+description: Doctor - read-only checks of whether Asterism can run on this machine and in this project (Claude Code version, launchers and their fallback, position table, configuration, mailboxes, workspace trust, unattended permission prompts). Use it after setting up a project, before relying on position sessions, and first of all when a session does not spawn or a launcher fails.
 ---
 
 # Doctor
@@ -25,8 +25,13 @@ Whether Orca or tmux is required depends on the project: only when a position's 
 
 Two checks are about what a script cannot do for the user:
 
-- **Workspace trust**, required. `claude --bg` refuses to start a session in a workspace that was never trusted. `doctor` reads the one key in Claude Code's own configuration file that records it, reports nothing else from that file and never writes it. `missing` means there is no record: the user has to run `claude` in the project once and accept the trust prompt. A record that only exists for a folder above the project is a `warning`, because what that means for `claude --bg` was not verified. A file that cannot be read is a `warning` too.
+- **Workspace trust**, required. `claude --bg` refuses to start a session in a workspace that was never trusted. `doctor` reads the one key in Claude Code's own configuration file that records it, reports nothing else from that file and never writes it. It decides by Claude Code's documented rule. Inside a git repository the record of the repository root counts: a project in a subfolder of a trusted repository is covered, and a record for a folder above the repository is not enough. Outside a repository the project or any folder above it counts. `missing` means no record covers the project: the user has to run `claude` in the project once and accept the trust prompt. A file that cannot be read is a `warning`.
 - **Orca workspace**, listed only when a position opens in an Orca tab. The `orca-tab` launcher needs the project to be a workspace Orca knows. Only the Orca CLI can tell, and `doctor` never runs it, so this is always a `warning` that says it was not checked. It is never `ready`.
+
+Two more say how the project is set up to run without anybody stepping in. Neither is ever required:
+
+- **Launcher fallback**: which launcher falls back to `claude-bg` for which positions when it cannot start a session here. A `warning` when `launcher_fallback` is `none` while a position uses another launcher.
+- **Unattended prompts**: whether a position session refuses what would be a permission prompt (the default) or waits at it. A `warning` when prompting was turned back on, because a waiting session stops the chain.
 
 ## When to run it
 
