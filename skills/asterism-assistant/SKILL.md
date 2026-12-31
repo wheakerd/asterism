@@ -21,22 +21,24 @@ asterism assistant status        # "background": true means it is a background s
 
 It works as it is. Do not ask the user to type `/bg`.
 
-- When the user wants the assistant in the background, run `asterism assistant background`, tell the user what its output says, and end the turn. When the turn ends, a background copy of this conversation takes over the position with its mail and open tasks. Inside Orca or tmux a tab or window named `assistant` opens for it; anywhere else the user runs `asterism assistant start`. This session then no longer holds the position: prompts typed here are refused, with a message that says where the assistant is.
+- When the user wants the assistant in the background, run `asterism assistant background`, tell the user what its output says, and end the turn. The command opens the new view at once, where it can: an Orca tab or a tmux window named `assistant`, which shows the assistant as soon as this turn has ended. Its output says what was opened. When nothing could be opened, it says so and gives the one command that opens the assistant; pass that command to the user as it is. When the turn ends, a background copy of this conversation takes over the position with its mail and open tasks. This session then no longer holds the position: prompts typed here are refused, with a message that says where the assistant is.
 - When the user closes the terminal while work is pending, the session goes on as a background session by itself. Nothing has to be done for that.
 
 ## Passing work to the manager
 
 ```bash
-asterism mail send --to manager --subject <subject> --body-file <file>
+asterism mail send --to manager --subject <subject> --body "<text>"
 ```
 
-End the turn once it is sent. The manager's reply is delivered automatically: it wakes the session when it is idle, or arrives together with the user's next message. `asterism mail inbox` shows it too.
+End the turn once it is sent. The manager's reply is delivered automatically: it wakes the session when it is idle, arrives between two tool calls while a turn runs, or together with the user's next message. `asterism mail inbox` shows it too. Do not wait for it in a command: a loop or a `sleep` around the mailbox is refused, because mail never arrives while a command runs.
 
 ## Notices from hr, and requests for a permission
 
-hr sends the assistant a notice when something needs the user: sessions of a position cannot be started (the notice says why and what removes the cause), a launcher is being stood in for by `claude-bg`, or a handover of the assistant position failed. Tell the user what the notice says. Position sessions keep being started without anybody doing anything; only an untrusted workspace needs the user, who answers Claude Code's trust dialog.
+hr sends the assistant a notice when something needs the user: sessions of a position cannot be started (the notice says why and what removes the cause), a launcher is being stood in for by `claude-bg`, or a handover of the assistant position failed. Tell the user what the notice says. Position sessions keep being started without anybody doing anything; only an untrusted workspace needs the user, who answers Claude Code's trust dialog. A notice that a session could not be resumed and was retired needs nothing: a new session has taken its mail.
 
 A position session runs unattended and refuses a tool call that would need approval. When it cannot do its task without that call, the request comes up by mail and ends with you. Pass it to the user as it is: which position, which tool, the exact command or path, and why. Whether to allow it is the user's decision; they add an allow rule to `.asterism/claude-settings.json`, or tell you to. Do not edit that file on your own, and never widen permissions beyond what the user named.
+
+The same request can reach you as a notice from hr, "A task is open and its session waits for nothing": the manager's session ended its turn with your task open and wrote nothing, so hr tells you what it was refused and what it said last. The task is still with that session. Answer it with a notice to that very session (`asterism mail send --to manager --session <session ID> --type notice ...`, as the notice shows), after asking the user where their decision is needed.
 
 ## At the context limit
 

@@ -105,16 +105,22 @@ def cmd_mail(args) -> int:
     if a == "send":
         body = core.read_text_arg(args.body, args.body_file)
         mail = mailbox.send(root, me["position"], me["session"], args.to, args.subject, body,
-                            type=args.type, force=args.force)
+                            type=args.type, force=args.force, affinity=args.session)
+        _wrote(root, me, args.to)
         acts = courier.route_all(root)
         print("Sent %s -> %s" % (mail["id"], args.to))
         for x in acts:
             if x.get("mail") == mail["id"]:
                 print("Delivery: %s%s" % (x["action"], " (session %s)" % x["session"] if x.get("session") else ""))
                 _why(x)
+        if args.type == "task" and me["session"] and registry.get(root, me["session"]) and args.to != core.HR:
+            # said to a session, where it reads it whichever skill it loaded: what to do after sending
+            print("The reply is delivered into this session by itself. End the turn now; a command that waits "
+                  "or polls for it does not bring it sooner and is refused.")
     elif a == "reply":
         body = core.read_text_arg(args.body, args.body_file)
         rep = mailbox.reply(root, args.id, me["position"], me["session"], body, subject=args.subject)
+        _wrote(root, me, rep["to"]["position"])
         courier.route_all(root)
         print("Replied to %s -> %s (reply %s); the original task is finished."
               % (args.id, rep["to"]["position"], rep["id"]))
@@ -135,6 +141,20 @@ def cmd_mail(args) -> int:
                              "from": m["from"]["position"], "state": m["state"], "claimed_by": m.get("claimed_by")})
         _print(rows, True)
     return 0
+
+
+def _wrote(root, me: dict, to: str) -> None:
+    """A session wrote to its superior position. What it was refused is taken as told, and the notice the
+    Stop hook would send in its place is not sent (hooks._idle_with_task)."""
+    pos = table_mod.load(root).positions.get(me["position"])
+    if not me.get("session") or not pos or pos.parent != to:
+        return
+
+    def fn(s):
+        s["refusals"] = []
+        if s.get("nudge"):
+            s["nudge"] = dict(s["nudge"], wrote=core.iso())
+    registry.change(root, me["session"], fn)
 
 
 def _why(action: dict) -> None:
@@ -294,7 +314,7 @@ def cmd_assistant(args) -> int:
     elif a == "resume-bg":
         print(assistant.resume_bg(root, args.session))
     elif a == "start":
-        return assistant.start(root, prompt=args.prompt, attach=not args.no_attach)
+        return assistant.start(root, prompt=args.prompt, attach=not args.no_attach, moving=args.moving)
     elif a == "handover":
         return 0 if assistant.handover_run(root, args.session, args.expect, delay=args.delay) else 1
     elif a == "handoff":
@@ -409,6 +429,9 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--to", required=True, metavar="POSITION")
     x.add_argument("--subject", required=True, metavar="SUBJECT")
     x.add_argument("--type", default="task", choices=["task", "notice"], help="task (default) or notice")
+    x.add_argument("--session", metavar="SESSION_ID",
+                   help="the session of the receiving position this is for, when one of them is meant: the one "
+                        "that holds a task, for a notice about that task. Without it the courier picks")
     x.add_argument("--force", action="store_true", help="skip the superior/subordinate check")
     body(x); who(x)
     x = ms.add_parser("reply", help="reply to the superior: answer the sending position and finish the task")
@@ -491,6 +514,9 @@ def build_parser() -> argparse.ArgumentParser:
                                      "and attach again by itself when the position moves to another session")
     x.add_argument("--prompt", metavar="PROMPT", help="first prompt of a session that is started now")
     x.add_argument("--no-attach", action="store_true", help="start or find it only, do not attach")
+    x.add_argument("--await", dest="moving", metavar="SESSION_ID",
+                   help="internal: wait for the background session that takes the position over from this "
+                        "session, which asked to become one, and open that; start none")
     x = as_.add_parser("resume-bg", help="by hand: continue an ended session of the assistant as a background "
                                          "session (it happens by itself when work is pending)")
     x.add_argument("session", metavar="SESSION_ID")

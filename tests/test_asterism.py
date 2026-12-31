@@ -89,6 +89,14 @@ class Base(unittest.TestCase):
             rc = hooks.main(event, io.StringIO(json.dumps(data)))
         return rc, out.getvalue(), err.getvalue()
 
+    def ends_turn(self, sid, **data):
+        """The turn of a session ends for good. A position session that holds a task and has nothing on its
+        way is kept going once by the Stop hook, to be told so; this is its turn ending again."""
+        rc, out, err = self.hook("stop", sid, **data)
+        if "nothing is on its way to this session" in out:
+            rc, out, err = self.hook("stop", sid, **data)
+        return rc, out, err
+
     def journal(self, event=None):
         """The lines of the project's journal, optionally those of one event."""
         path = self.root / ".asterism/journal.jsonl"
@@ -240,7 +248,7 @@ class MailAndRouting(Base):
         self.assertEqual(call[call.index("--settings") + 1], m["settings"])
         settings = json.loads(Path(m["settings"]).read_text(encoding="utf-8"))
         self.assertEqual(settings["env"], {"ASTERISM_ROOT": str(self.root), "ASTERISM_POSITION": "manager",
-                                           "ASTERISM_SPAWN": token})
+                                           "ASTERISM_SPAWN": token, "CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF": "1"})
         self.assertEqual(settings["permissions"]["allow"], ["Bash(asterism *)"])
         self.assertNotIn("--permission-mode", call)
         # registered, and its mail claimed, under the ID Claude Code assigned (`claude agents --json`)
@@ -455,7 +463,7 @@ class Lifecycle(Base):
         a = self.assistant()
         self.send(a, "manager")
         m, _ = self.boot("manager")
-        self.hook("stop", m)
+        self.ends_turn(m)
         result = {}
 
         def waiter():
@@ -693,7 +701,7 @@ class BackgroundIdentity(Base):
             time.sleep(0.4)
             self.assertFalse(courier.waiter_alive(self.root, real))
             self.hook("session-start", real, source="startup")
-            self.hook("stop", real)              # its first turn ends; the task is not answered, so it stays open
+            self.ends_turn(real)                 # its first turn ends; the task is not answered, so it stays open
             deadline = time.time() + 5
             while time.time() < deadline and not courier.waiter_alive(self.root, real):
                 time.sleep(0.05)
@@ -881,7 +889,7 @@ class FailedStarts(Base):
 
     def notices(self):
         return [m for box in ("new", "cur", "done") for m in mailbox.listing(self.root, "assistant", box)
-                if m["subject"].startswith("Sessions of")]
+                if m["subject"].startswith(("Sessions of", "A session of"))]
 
     def test_untrusted_workspace_is_the_users_to_fix_and_not_a_problem_in_asterism(self):
         a = self.assistant()
@@ -926,8 +934,8 @@ class FailedStarts(Base):
         a = self.assistant()
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_me", "STUB_ORCA_UNKNOWN_WORKSPACE": "1"}):
             rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "s", "--body", "b", sid=a)
-            self.assertIn("Orca does not know the project as a workspace", out)
-            self.assertIn("Orca accepts that only for a project it knows as a workspace", out)
+            self.assertIn("Orca knows no workspace that is the project or contains it", out)
+            self.assertIn("Add the project, or a folder above it, to Orca as a workspace", out)
             self.assertIn("claude-bg or tmux", out)
             rc, _, err = self.run_cli("session", "spawn", "supervisor", "--launcher", "orca-tab")
             self.assertEqual(rc, 1)
@@ -1044,12 +1052,12 @@ class FailedStarts(Base):
                              [("orca-tab", "claude-bg", "orca-workspace-unknown", "manager")])
             (notice,) = said()
             self.assertEqual(notice["subject"], "Sessions start with claude-bg instead of orca-tab")
-            for words in ("Orca does not know the project as a workspace", "Nothing has to be done",
-                          "`launcher_fallback` to `none`", "Add the project to Orca as a workspace"):
+            for words in ("Orca knows no workspace that is the project or contains it", "Nothing has to be done",
+                          "`launcher_fallback` to `none`", "Add the project, or a folder above it, to Orca"):
                 self.assertIn(words, notice["body"])
             self.assertEqual(registry.fallback(self.root, "orca-tab")["positions"], ["manager", "supervisor"])
-            self.assertIn("fallback: sessions of the orca-tab launcher start with claude-bg (Orca does not know the "
-                          "project as a workspace).", self.run_cli("hr", "list")[1])
+            self.assertIn("fallback: sessions of the orca-tab launcher start with claude-bg (Orca knows no "
+                          "workspace that is the project or contains it).", self.run_cli("hr", "list")[1])
             self.assertEqual(len(self.run_files("settings-*")), 2)  # the two that started; the failed tries left none
             self.assertEqual(len(registry.sessions(self.root)), 3)
         # Orca knows the workspace by now: its launcher is tried at every start, and the fallback ends by itself
@@ -1084,13 +1092,18 @@ class FailedStarts(Base):
         self.assertEqual(rc, 1)
         self.assertIn("selector_not_found", err)
         self.assertEqual(registry.load(self.root)["holds"], {})
+        # ... and nothing tries a start by hand again, so its error does not say that the courier does
+        self.assertIn("Add the project, or a folder above it, to Orca as a workspace", err)
+        self.assertNotIn("The courier tries again by itself", err)
+        self.assertNotIn("asterism session retry", err)
         # An untrusted workspace has no fallback: only the user can accept that. Here the stand-in meets it.
         with mock.patch.dict(os.environ, dict(inside, STUB_ORCA_UNKNOWN_WORKSPACE="1", STUB_CLAUDE_UNTRUSTED="1")):
             rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "s", "--body", "b", sid=a)
         self.assertIn("Delivery: spawn failed", out)
         self.assertIn("accept the trust prompt", out)
+        self.assertIn("The courier tries again by itself; `asterism session retry manager`", out)
         self.assertIn("Before that the orca-tab launcher, the one chosen for the position, could not start it "
-                      "either: Orca does not know the project as a workspace.", out)
+                      "either: Orca knows no workspace that is the project or contains it.", out)
         hold = registry.hold(self.root, "manager")
         self.assertEqual((hold["failures"], hold["cause"], hold["launcher"]), (1, "workspace-not-trusted", "claude-bg"))
         (notice,) = self.notices()
@@ -1102,36 +1115,139 @@ class FailedStarts(Base):
         self.assertIsNone(launchers.fallback_for({}, "claude-bg", "command-not-found"))
         self.assertIsNone(launchers.fallback_for({"launcher_fallback": "none"}, "orca-tab", "command-not-found"))
 
-    def test_a_session_that_cannot_be_resumed_is_given_up_on_and_a_new_one_takes_its_mail(self):
-        core.write_json(self.root / ".asterism/config.json", {"spawn_retry_seconds": 10, "spawn_max_attempts": 2})
+    def gone(self):
+        """A manager session that took a task, never answered it, and went away; Claude Code no longer has its
+        conversation. Returns (assistant, manager session, the task)."""
         a = self.assistant()
         t1 = self.send(a, "manager")
         m, _ = self.boot("manager")
-        self.assertEqual(self.run_cli("mail", "ack", t1, sid=m)[0], 0)      # it took the task and never answered
-        self.hook("session-end", m, reason="other")                 # the session went away
-        core.write_json(self.state, [])                             # and Claude Code no longer has the conversation
-        t2 = self.send(a, "manager", "a second thing")              # the first failed resume
-        self.assertEqual(registry.get(self.root, m)["resume_failures"], 1)
-        self.assertEqual(self.notices(), [])
-        with mock.patch.object(core, "now_ts", return_value=time.time() + 11):
-            courier.route_all(self.root)                            # the second: nobody has to retire it by hand
+        self.assertEqual(self.run_cli("mail", "ack", t1, sid=m)[0], 0)
+        self.hook("session-end", m, reason="other")
+        core.write_json(self.state, [])
+        return a, m, t1
+
+    def test_a_session_that_cannot_be_resumed_is_given_up_on_and_a_new_one_takes_its_mail(self):
+        core.write_json(self.root / ".asterism/config.json", {"spawn_retry_seconds": 10, "spawn_max_attempts": 2,
+                                                              "max_attempts": 2, "ack_timeout_seconds": 0})
+        a, m, t1 = self.gone()
+        rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "a second thing", "--body", "b", sid=a)
+        t2 = out.split()[1]
+        # `claude --bg --resume` exits 0 for a conversation that is gone (measured): the launcher reporting
+        # success shows nothing, and the failures the session has on record are not forgotten for it
+        self.assertIn("Delivery: resumed", out)
         rec = registry.get(self.root, m)
-        self.assertEqual((rec["state"], rec["retire_reason"]), ("retired", "could not be resumed (other)"))
-        self.assertEqual([(j["session"], j["failures"], j["requeued"]) for j in self.journal("resume-gave-up")],
-                         [(m, 2, 1)])
+        (copied,) = self.journal("resume-copied")
+        self.assertEqual((rec["state"], rec["resume_failures"], rec["resume_copy"]), ("starting", 0, copied["copy"]))
+        self.assertIn("started a copy as %s" % copied["copy"], copied["detail"])
+        # `hr sync` reads the listing: Claude Code lists the job as failed, and says why
+        self.assertEqual([c["change"] for c in hr.sync(self.root)], ["did not come back (job-failed)"])
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["resume_failures"]), ("closed", 1))
+        (j,) = self.journal("did-not-start")
+        self.assertEqual((j["session"], j["cause"], j["detail"]), (m, "job-failed", "source session %s not found" % m))
+        # the mail went back without counting as a delivery, and the next try is not put off
+        mail, box = mailbox.find(self.root, t2)
+        self.assertEqual((box, mail["attempts"], mail["claimed_by"]), ("new", 0, None))
+        self.assertIsNone(launchers.held(self.root, "manager"))
+        self.assertEqual(self.notices(), [])
+        courier.route_all(self.root)                            # the second try, at the next pass ...
+        hr.sync(self.root)                                      # ... fails the same way: nobody has to retire it
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["retire_reason"]), ("retired", "could not be resumed (job-failed)"))
+        self.assertEqual([(j["session"], j["cause"], j["failures"], j["requeued"]) for j in self.journal("resume-gave-up")],
+                         [(m, "job-failed", 2, 1)])
         mail, box = mailbox.find(self.root, t1)
         self.assertEqual((box, mail["claimed_by"]), ("new", None))  # the task it held is back in the queue
         self.assertIsNone(registry.hold(self.root, "manager"))      # the failures were that session's
+        # one notice, worded for what happened: no trust prompt, no tab, nothing to do
         (notice,) = self.notices()
-        self.assertIn("Session %s failed to resume 2 times in a row and was retired." % m, notice["body"])
+        self.assertEqual(notice["subject"], "A session of manager could not be resumed and was retired")
+        for words in ("Session %s of position manager could not be resumed with the claude-bg launcher, 2 time(s) "
+                      "in a row: Claude Code started the job and lists it as failed (source session %s not found)"
+                      % (m, m), "the conversation is no longer on disk", "without counting as a delivery",
+                      "Nothing has to be done."):
+            self.assertIn(words, notice["body"])
+        for words in ("trust prompt", "Orca tab", "tmux window", "asterism issue"):
+            self.assertNotIn(words, notice["body"])
+        self.assertEqual(issue.reports(self.root), [])              # Claude Code's verdict, not a problem in Asterism
         self.assertEqual(self.run_files("settings-*"), [])          # it never comes back: its file is gone
         courier.route_all(self.root)                                # the next pass starts a new session
         new = self.only_session("manager", states=("starting",))
         self.assertNotEqual(new["id"], m)
         self.assertEqual(mailbox.find(self.root, t1)[0]["claimed_by"], new["id"])
         self.assertEqual(mailbox.find(self.root, t2)[1], "new")     # one session at a time: it follows
-        # a resume that fails because of the environment is never given up on: retiring would not help
         self.assertEqual(len([c for c in self.calls("claude") if "--resume" in c["argv"]]), 2)
+        # the failed tries cost the mail nothing: it is not given up on when it is delivered at last
+        self.assertEqual(mailbox.find(self.root, t2)[0]["attempts"], 0)
+        self.assertEqual([x for x in courier.sweep_acks(self.root) if x["action"] == "gave up"], [])
+
+    def test_a_copy_that_fails_later_counts_against_the_session_it_was_to_continue(self):
+        # What F1 saw: the copy is listed as `working` at first and is taken for the session's successor; it
+        # fails eleven seconds later, and resuming the failed job is accepted with exit code 0 as well. The
+        # count goes on along that chain, and only a SessionStart resets it.
+        core.write_json(self.root / ".asterism/config.json", {"spawn_max_attempts": 2})
+        a, m, t1 = self.gone()
+        with mock.patch.dict(os.environ, {"STUB_GONE_LINGERS": "1"}):
+            t2 = self.send(a, "manager", "a second thing")
+        c = self.only_session("manager", states=("starting",))
+        self.assertEqual((c["successor_of"], c["resuming"], registry.get(self.root, m)["state"]), (m, True, "retired"))
+        self.assertEqual(hr.sync(self.root), [])                    # listed as working: nothing is known yet
+
+        def fails():
+            rows = self.stub_sessions()
+            for r in rows:
+                if r["sessionId"] == c["id"]:
+                    r.update(running=False, state="failed", detail="source session %s not found" % m)
+            core.write_json(self.state, rows)
+        fails()
+        self.assertEqual([x["change"] for x in hr.sync(self.root)], ["did not come back (job-failed)"])
+        self.assertEqual(registry.get(self.root, c["id"])["resume_failures"], 1)
+        courier.route_all(self.root)                                # resumed again: exit code 0 again
+        rec = registry.get(self.root, c["id"])
+        self.assertEqual((rec["state"], rec["failed_before"], rec["resume_failures"]), ("starting", True, 1))
+        # it was listed as failed before this try, so that listing counts only once the try has had its time
+        self.assertEqual(hr.sync(self.root), [])
+        with mock.patch.object(core, "now_ts", return_value=time.time() + launchers.FAILED_SETTLE_SECONDS + 1):
+            hr.sync(self.root)
+        self.assertEqual(registry.get(self.root, c["id"])["state"], "retired")
+        self.assertEqual([(j["session"], j["failures"]) for j in self.journal("resume-gave-up")], [(c["id"], 2)])
+        self.assertEqual(issue.reports(self.root), [])
+        courier.route_all(self.root)
+        new = self.only_session("manager", states=("starting",))
+        self.assertNotIn(new["id"], (m, c["id"]))
+        # the new session arrives: that, and nothing a launcher says, is what resets a count
+        registry.set_fields(self.root, new["id"], resume_failures=1)
+        sid, _ = self.boot("manager")
+        self.assertEqual(registry.get(self.root, sid)["resume_failures"], 0)
+
+    def test_a_session_that_runs_without_ever_sending_its_session_start_is_stopped(self):
+        # A copy that Claude Code starts without the saved options of the session it was to continue has no
+        # plugin, no settings file and the default model. It must not be left running.
+        a = self.assistant()
+        mid = self.send(a, "manager")
+        p = self.only_session("manager", states=("starting",))
+        self.assertEqual(hr.sync(self.root), [])                    # it has a process; give it a moment
+        late = time.time() + launchers.UNHOOKED_SECONDS + 1
+        with mock.patch.object(core, "now_ts", return_value=late):
+            (change,) = hr.sync(self.root)
+        self.assertEqual(change["change"], "did not start (no-hooks); dropped, its mail requeued")
+        self.assertEqual([c["argv"] for c in self.calls("claude") if c["argv"][:1] == ["stop"]], [["stop", p["handle"]]])
+        self.assertFalse([s for s in self.stub_sessions() if s.get("running")])
+        self.assertEqual((registry.sessions(self.root, position="manager"), self.run_files("settings-*")), ([], []))
+        mail, box = mailbox.find(self.root, mid)
+        self.assertEqual((box, mail["attempts"]), ("new", 0))
+        hold = registry.hold(self.root, "manager")
+        self.assertEqual((hold["cause"], hold["failures"]), ("no-hooks", 1))
+        self.assertEqual(issue.reports(self.root), [])
+        # an interactive session that has not started may be at the trust prompt in its tab: it is left alone
+        with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_me"}):
+            out = json.loads(self.run_cli("session", "spawn", "lead", "--launcher", "orca-tab")[1])
+        rows = self.tmp / "agents.json"
+        rows.write_text(json.dumps([{"sessionId": out["session"], "kind": "interactive", "pid": os.getpid(),
+                                     "status": "idle"}]), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"STUB_AGENTS": str(rows)}), mock.patch.object(core, "now_ts", return_value=late):
+            self.assertEqual(hr.sync(self.root), [])
+        self.assertEqual(registry.get(self.root, out["session"])["state"], "starting")
 
     def test_a_failed_resume_is_limited_too_and_keeps_the_session_closed(self):
         a = self.assistant()
@@ -1139,20 +1255,21 @@ class FailedStarts(Base):
         m, _ = self.boot("manager")
         self.run_cli("mail", "reply", t1, "--body", "done", sid=m)
         self.hook("stop", m)
-        core.write_json(self.state, [])                             # Claude Code no longer has that conversation
-        t2 = self.send(a, "manager", "a second thing")
-        self.assertEqual(mailbox.find(self.root, t2)[1], "new")
-        rec = registry.get(self.root, m)
-        self.assertEqual((rec["state"], rec["activity"]), ("closed", "idle"))
-        self.assertEqual([(r["component"], r["kind"], r["exit_code"]) for r in issue.reports(self.root)],
-                         [("launcher:claude-bg", "resume-failed", 1)])
-        self.assertEqual((registry.hold(self.root, "manager")["failures"], registry.hold(self.root, "manager")["resume"]),
-                         (1, True))
-        self.assertEqual([x["action"] for x in courier.route_all(self.root) if x["mail"] == t2], ["wait"])
-        self.assertEqual(len([c for c in self.calls("claude") if "--resume" in c["argv"]]), 1)
-        rc, _, err = self.run_cli("session", "resume", m)
-        self.assertEqual(rc, 1)
-        self.assertIn("Resume failed.", err)
+        with mock.patch.dict(os.environ, {"STUB_RESUME_RC": "1"}):  # the launcher's command itself fails
+            t2 = self.send(a, "manager", "a second thing")
+            self.assertEqual(mailbox.find(self.root, t2)[1], "new")
+            rec = registry.get(self.root, m)
+            self.assertEqual((rec["state"], rec["activity"], rec["resume_failures"]), ("closed", "idle", 1))
+            self.assertEqual([(r["component"], r["kind"], r["exit_code"]) for r in issue.reports(self.root)],
+                             [("launcher:claude-bg", "resume-failed", 1)])
+            hold = registry.hold(self.root, "manager")
+            self.assertEqual((hold["failures"], hold["resume"]), (1, True))
+            self.assertEqual([x["action"] for x in courier.route_all(self.root) if x["mail"] == t2], ["wait"])
+            self.assertEqual(len([c for c in self.calls("claude") if "--resume" in c["argv"]]), 1)
+            rc, _, err = self.run_cli("session", "resume", m)
+            self.assertEqual(rc, 1)
+            self.assertIn("Resume failed.", err)
+            self.assertNotIn("The courier tries again by itself", err)   # nothing tries a resume by hand again
         # an idle session with no waiter is not stopped to be woken while a resume would not be tried
         self.run_cli("hr", "retire", m)
         self.run_cli("session", "retry", "manager")
@@ -1537,6 +1654,48 @@ class Leftovers(Base):
         self.assertEqual(self.hook("wait-mail", a)[0], 0)
         self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
+    def test_a_stop_by_scripts_keeps_its_reason_when_session_end_reports_it(self):
+        a = self.assistant()
+        t1 = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        self.run_cli("hr", "station", "manager")
+        self.run_cli("mail", "reply", t1, "--body", "done", sid=m)
+        self.hook("stop", m)
+        self.assertEqual(registry.get(self.root, m)["state"], "live")      # stationed: it stays
+        real, seen = launchers._stop, []
+
+        def stop_and_end(session):
+            """Claude Code runs the session's SessionEnd hook while it stops it: that report comes first."""
+            seen.append(registry.get(self.root, session["id"])["state"])
+            out = real(session)
+            self.hook("session-end", session["id"], reason="other")
+            return out
+        # the stop inside a wake: the session has no mail waiter, so it is stopped and resumed with the mail
+        reasons = []
+        resume = launchers.resume
+
+        def resumes(root, pos, session, prompt, **kw):
+            reasons.append(registry.get(self.root, session["id"])["closed_reason"])
+            return resume(root, pos, session, prompt, **kw)
+        with mock.patch.object(launchers, "_stop", stop_and_end), mock.patch.object(launchers, "resume", resumes):
+            rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "again", "--body", "b", sid=a)
+        self.assertIn("Delivery: woken", out)
+        self.assertEqual(reasons, ["stopped to be woken"])     # in version 0.6.0: `other`
+        self.hook("session-start", m, source="resume")
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["stopping"]), ("live", None, None))
+        # a close by hand: the reason is on record before the stop, and the session is `closing` meanwhile
+        with mock.patch.object(launchers, "_stop", stop_and_end):
+            self.assertEqual(self.run_cli("session", "close", m)[0], 0)
+        self.assertEqual(seen, ["live", "closing"])
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["end_reason"]), ("closed", "closed by script", "other"))
+        # a session that ends by itself still gets Claude Code's own reason
+        t3 = self.send(a, "manager", "a third")
+        self.hook("session-start", m, source="resume")
+        self.hook("session-end", m, reason="other")
+        self.assertEqual(registry.get(self.root, m)["closed_reason"], "other")
+
     def test_a_session_spawned_with_a_prompt_is_busy_from_the_start(self):
         a = self.assistant()
         self.send(a, "manager")
@@ -1544,7 +1703,7 @@ class Leftovers(Base):
         m, _ = self.boot("manager")
         self.assertEqual((registry.get(self.root, m)["state"], registry.get(self.root, m)["activity"]),
                          ("live", "busy"))               # its first prompt is the task: never idle in between
-        self.hook("stop", m)
+        self.ends_turn(m)
         self.assertEqual(registry.get(self.root, m)["activity"], "idle")
         self.hook("prompt-submit", m)
         self.hook("session-start", m, source="compact")  # a compaction in the middle of a turn does not end it
@@ -1764,6 +1923,14 @@ class MonitorAutostart(Base):
             time.sleep(0.05)
         return fn()
 
+    def start(self):
+        """Start a monitor the way the automatic start does. It is detached on purpose and outlives the handle
+        Python has for it, which is all the warning about a subprocess that still runs would say."""
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            return courier.start_monitor(self.root, auto=True)
+
     def test_started_when_there_is_work_one_per_project_and_gone_when_the_work_is_done(self):
         a = self.assistant()                     # a session of the user's and nothing to do: no monitor
         time.sleep(0.3)
@@ -1799,6 +1966,27 @@ class MonitorAutostart(Base):
         self.assertTrue(self.wait_for(lambda: not core.pid_alive(pid)))
         self.assertEqual([j["reason"] for j in self.journal("monitor-exit")], ["no work"])
         self.assertEqual(self.run_files("monitor.json"), [])
+
+    def test_two_starts_at_the_same_moment_leave_one_monitor_and_one_line(self):
+        a = self.assistant()
+        with mock.patch.dict(os.environ, {"ASTERISM_NO_MONITOR": "1"}):
+            self.send(a, "manager")                             # work for a monitor, and none started yet
+        # what `asterism mail send` and a session's SessionStart hook did at the same moment in the real runs
+        first, second = self.start(), self.start()
+        self.assertTrue(self.wait_for(self.running))
+        # the one that did not get the lock leaves quietly: wait for it, do not race its shutdown
+        self.assertTrue(self.wait_for(lambda: sum(core.pid_alive(x) for x in (first, second)) == 1))
+        started = self.journal("monitor-started")
+        self.assertEqual([(j["pid"], j["auto"]) for j in started], [(courier.monitor_status(self.root)["pid"], True)])
+        self.assertIn(started[0]["pid"], (first, second))
+        # it is not part of the session that started it: it carries none of that session's marks
+        marks = {"CLAUDE_JOB_DIR": "/home/someone/.claude/jobs/ab12cd34", "CLAUDE_CODE_SESSION_ID": "s-1"}
+        self.stop_monitor()
+        with mock.patch.dict(os.environ, marks):
+            pid = self.start()
+        self.assertTrue(self.wait_for(self.running))
+        self.assertFalse(set(marks) & set(core.PROCS.env(pid) or marks))
+        self.assertEqual(launchers.leftovers({"id": "s-1", "kind": "background", "job_dir": marks["CLAUDE_JOB_DIR"]}), [])
 
     def test_the_time_based_work_gets_done_with_nobody_starting_anything(self):
         with mock.patch.dict(os.environ, {"ASTERISM_NO_MONITOR": "1", "STUB_CLAUDE_RC": "3"}):
@@ -2169,7 +2357,9 @@ class AssistantLifecycle(Base):
         real_call = subprocess.call
 
         def at_a_terminal(argv, **kw):           # the command gets the user's terminal: Claude Code can show a dialog
-            return real_call(argv, env=dict(os.environ, STUB_TERMINAL="1"), stdout=subprocess.DEVNULL, **kw)
+            env = kw.pop("env")                  # what the product hands to `claude`: no session marks
+            self.assertFalse(set(core.SESSION_MARKS) & set(env))
+            return real_call(argv, env=dict(env, STUB_TERMINAL="1"), stdout=subprocess.DEVNULL, **kw)
         with mock.patch.dict(os.environ, {"STUB_CLAUDE_UNTRUSTED": "1"}), \
                 mock.patch.object(subprocess, "call", at_a_terminal):
             with self.assertRaises(core.AsterismError) as e:   # the user declines, or leaves the dialog
@@ -2458,12 +2648,16 @@ class AssistantLifecycle(Base):
     def test_an_interactive_assistant_turns_itself_into_a_background_session(self):
         a = self.interactive()
         task = self.task_for(a)
-        rc, out, _ = self.run_cli("assistant", "background", sid=a)
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/default,1,0"}):
+            rc, out, _ = self.run_cli("assistant", "background", sid=a)
         self.assertEqual(rc, 0)
         self.assertIn("When this turn ends, the assistant becomes a background session", out)
         self.assertIn("Nobody has to type anything", out)
-        self.assertEqual(self.claude("--bg"), [])              # nothing happens before the turn ends
-        with self.successor(source="fork") as booted, mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/default,1,0"}):
+        # the view is opened now, and the session is told what was opened: it says only what happened
+        self.assertIn("A tmux window named `assistant` was opened for it just now.", out)
+        self.assertEqual(registry.get(self.root, a)["view"]["how"], "tmux")
+        self.assertEqual(self.claude("--bg"), [])              # the position does not move before the turn ends
+        with self.successor(source="fork") as booted:
             self.assertEqual(self.hook("stop", a)[1], "")
         (new,) = booted
         (call,) = self.claude("--bg")
@@ -2486,7 +2680,9 @@ class AssistantLifecycle(Base):
         (window,) = [c["argv"] for c in self.calls("tmux")]
         self.assertEqual(window[:6], ["new-window", "-d", "-P", "-F", "#{window_id}", "-n"])
         self.assertEqual(window[6], "assistant")
-        self.assertTrue(window[-1].endswith("bin/asterism assistant start"))
+        # it waits for the session that takes over from this one, and starts none of its own
+        self.assertTrue(window[-1].endswith("bin/asterism assistant start --await %s" % a))
+        self.assertEqual([j["view"] for j in self.journal("handover")], ["tmux"])
         self.assertNotIn("send-keys", json.dumps(self.calls("tmux")))
         # whoever types into the original is told where the assistant is, and the prompt is not processed
         out = json.loads(self.hook("prompt-submit", a, prompt="hi")[1])
@@ -2505,7 +2701,8 @@ class AssistantLifecycle(Base):
     def test_where_the_new_view_is_opened(self):
         cmd_end = "bin/asterism assistant start"
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_x", "ORCA_WORKTREE_ID": "w"}):
-            how, _ = assistant.open_view(self.root)            # inside Orca: a tab of its own
+            how, where, handle = assistant.open_view(self.root)    # inside Orca: a tab of its own
+        self.assertEqual((where, handle[:10]), (str(self.root), "term_stub_"))
         (tab,) = [c["argv"] for c in self.calls("orca")]
         self.assertEqual((how, tab[:4], tab[4:6]), ("orca-tab", ["terminal", "create", "--worktree", "path:%s" % self.root],
                                                     ["--title", "assistant"]))
@@ -2515,19 +2712,81 @@ class AssistantLifecycle(Base):
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_x", "CLAUDE_JOB_DIR": "/j/ab12"}):
             self.assertEqual(assistant.open_view(self.root)[0], None)
         with mock.patch.dict(os.environ, {"ORCA_TERMINAL_HANDLE": "term_x", "STUB_ORCA_UNKNOWN_WORKSPACE": "1"}):
-            self.assertEqual(assistant.open_view(self.root)[0], None)            # Orca does not know the project
-        self.assertEqual(assistant.open_view(self.root)[0], None)                # a plain terminal: the user is told
+            how, why, _ = assistant.open_view(self.root)       # no workspace Orca knows is or contains the project
+        self.assertEqual((how, why), (None, "Orca knows no workspace that is the project or contains it"))
+        how, why, _ = assistant.open_view(self.root)           # a plain terminal: the user is told
+        self.assertEqual((how, why), (None, "this session runs neither inside tmux nor inside Orca"))
         core.write_json(self.root / ".asterism/config.json", {"assistant_view": "none"})
         with mock.patch.dict(os.environ, {"TMUX": "/tmp/tmux-1000/default,1,0"}):
             self.assertEqual(assistant.open_view(self.root)[0], None)
-        self.assertEqual((len(self.calls("orca")), self.calls("tmux")), (2, []))
+        self.assertEqual((len(self.calls("orca")), self.calls("tmux")), (3, []))
+        core.write_json(self.root / ".asterism/config.json", {})
         a = self.interactive()                                 # and then the session says how to open it
-        self.run_cli("assistant", "background", sid=a)
+        rc, out, _ = self.run_cli("assistant", "background", sid=a)
+        command = "env ASTERISM_ROOT=%s %s assistant start" % (self.root, REPO / "bin/asterism")
+        self.assertIn("No tab or window was opened for it (this session runs neither inside tmux nor inside Orca). "
+                      "The one command that opens the assistant, in any terminal: `%s`." % command, out)
+        self.assertNotIn("was opened for it just now", out)
         with self.successor(source="fork"):
             self.hook("stop", a)
         told = json.loads(self.hook("prompt-submit", a, prompt="hi")[1])["reason"]
         self.assertIn("`asterism assistant start` opens it in a terminal.", told)
         self.assertNotIn("was opened for it", told)
+
+    def test_the_view_opens_in_the_orca_workspace_that_contains_the_project(self):
+        # F2 2.9: the project is a subfolder of a workspace Orca knows. Version 0.6.0 asked for a tab in the
+        # project itself, got `selector_not_found`, opened nothing and had already said that a tab would open.
+        inside = {"ORCA_TERMINAL_HANDLE": "term_x", "ORCA_WORKTREE_ID": "w", "STUB_ORCA_WORKSPACES": str(self.tmp)}
+        a = self.interactive()
+        with mock.patch.dict(os.environ, inside):
+            rc, out, _ = self.run_cli("assistant", "background", sid=a)
+        first, lookup, second = [c for c in self.calls("orca")]
+        self.assertEqual(first["argv"][:4], ["terminal", "create", "--worktree", "path:%s" % self.root])
+        self.assertEqual((lookup["argv"], lookup["cwd"]), (["worktree", "current", "--json"], str(self.root)))
+        where = os.path.realpath(str(self.tmp))
+        self.assertEqual(second["argv"][:6], ["terminal", "create", "--worktree", "path:%s" % where,
+                                              "--title", "assistant"])
+        # the tab is the workspace's, and the command is started in the project folder, whatever shell it is
+        command = second["argv"][second["argv"].index("--command") + 1]
+        self.assertEqual(command, "env -C %s env ASTERISM_ROOT=%s %s assistant start --await %s"
+                         % (self.root, self.root, REPO / "bin/asterism", a))
+        self.assertIn("An Orca tab named `assistant` was opened for it just now, in the Orca workspace at %s."
+                      % where, out)
+        view = registry.get(self.root, a)["view"]
+        self.assertEqual((view["how"], view["detail"], view["handle"][:10]), ("orca-tab", where, "term_stub_"))
+        self.assertEqual([(j["how"], j["handle"]) for j in self.journal("view")], [("orca-tab", view["handle"])])
+        with self.successor(source="fork") as booted:
+            self.hook("stop", a)
+        self.assertEqual(len(self.calls("orca")), 3)           # nothing is opened a second time
+        told = json.loads(self.hook("prompt-submit", a, prompt="hi")[1])["reason"]
+        self.assertIn("an Orca tab named `assistant` was opened for it", told)
+        # the view waits for the move and then shows the session that took over; it starts none itself
+        seen, said = [], []
+        rc = assistant.start(self.root, runner=lambda argv: seen.append(argv) or 0, say=said.append, terminal=True,
+                             moving=a)
+        self.assertEqual((rc, seen), (0, [[str(STUBS / "claude"), "attach", registry.get(self.root, booted[0])["handle"]]]))
+        self.assertEqual(len(self.claude("--bg")), 1)
+
+    def test_a_view_whose_move_never_comes_says_so_and_starts_nothing(self):
+        a = self.interactive()
+        said = []
+        with mock.patch.object(assistant, "MOVE_WAIT_SECONDS", 0.5):
+            rc = assistant.start(self.root, runner=lambda argv: self.fail("nothing to attach to"), say=said.append,
+                                 terminal=True, moving=a)
+        self.assertEqual(rc, 1)
+        self.assertIn("The assistant did not move to the background", said[-1])
+        self.assertEqual((self.claude("--bg"), len(registry.sessions(self.root))), ([], 1))
+        # while it is asked for, the view waits; when the request is gone and nothing took over, it gives up
+        registry.set_fields(self.root, a, convert_requested=core.iso())
+        ticks = []
+
+        def sleep(seconds):
+            ticks.append(seconds)
+            if len(ticks) == 3:
+                registry.set_fields(self.root, a, convert_requested=None)
+            time.sleep(0.75)
+        self.assertIsNone(assistant.await_move(self.root, a, sleep=sleep))
+        self.assertGreaterEqual(len(ticks), 5)
 
     def test_an_assistant_whose_terminal_closes_with_work_pending_goes_on_in_the_background(self):
         a = self.interactive()
@@ -2854,6 +3113,602 @@ class AssistantLifecycle(Base):
         self.assertEqual((len(self.calls("orca")), len(sends())), (n, 1))
 
 
+class Unstuck(Base):
+    """A task never stays open silently, and no session waits for mail inside a command (docs/design.md 3.3,
+    3.9, 6.2). What the real-session runs of 0.6.0 found (9.4): a refused session wrote its reply into a file,
+    was refused that too, and ended its turn without a word to its superior; three of four position sessions
+    waited for a reply in shell loops, for nine minutes after it had arrived."""
+
+    LOOP = ("for i in $(seq 1 55); do if asterism mail open 2>/dev/null | grep -q '\"from\": \"staff\"'; then "
+            "echo arrived; break; fi; sleep 10; done; asterism mail inbox")
+    WATCHER = "for i in $(seq 1 240); do n=$(asterism mail inbox | grep -c reply); sleep 15; done"
+
+    def manager(self):
+        a = self.assistant()
+        task = self.send(a, "manager")
+        m, brief = self.boot("manager")
+        return a, m, task, json.loads(brief)["hookSpecificOutput"]["additionalContext"]
+
+    def refuse(self, sid, command="touch probe-1.txt"):
+        out = self.hook("permission-request", sid, tool_name="Bash", tool_input={"command": command})[1]
+        return json.loads(out)["hookSpecificOutput"]["decision"]
+
+    def told(self, position="assistant"):
+        return [m for box in ("new", "cur", "done") for m in mailbox.listing(self.root, position, box)
+                if m["subject"].startswith("A task is open")]
+
+    def pre_tool(self, sid, command, **more):
+        out = self.hook("pre-tool", sid, tool_name="Bash", tool_input=dict(more, command=command))[1]
+        return json.loads(out)["hookSpecificOutput"] if out else None
+
+    # ---- a refused session gets its need to its superior ----
+    def test_every_instruction_names_a_way_that_cannot_be_refused_itself(self):
+        a, m, task, brief = self.manager()
+        # the position brief
+        for words in ('Reply to the superior: `asterism mail reply <mail id> --body "<text>"`.',
+                      "The text goes into the command itself", "That mail is never refused",
+                      "This session has no user.", "Writing that mail is not a retry of the refused call",
+                      mailbox.AFTER_SENDING, hooks.ENDS_WITH_IT):
+            self.assertIn(words, brief)
+        # what a session that is closed after its task has to know about what it starts (design 3.5)
+        self.assertIn("A background command this session starts ends with the session", hooks.ENDS_WITH_IT)
+        self.assertIn("`nohup setsid <command> >/dev/null 2>&1 &`, and named in the reply", hooks.ENDS_WITH_IT)
+        self.assertNotIn(hooks.ENDS_WITH_IT, hooks.brief(self.root, "assistant", a, "startup"))
+        # the end of every task, which is also the first prompt of a session that is started for one
+        text = self.run_cli("mail", "show", task)[1]
+        for words in ('reply to the superior with `asterism mail reply %s --body "<text>"`' % task,
+                      "so no file has to be written first", mailbox.AFTER_SENDING):
+            self.assertIn(words, text)
+        # the refusal itself: the one open task is named, so the command can be run as it is
+        d = self.refuse(m)
+        self.assertEqual(d["behavior"], "deny")
+        for words in ('`asterism mail reply %s --body "<text>"`' % task,
+                      '`asterism mail send --to assistant --subject <subject> --body "<text>"`',
+                      "That mail is not refused: `asterism` commands are allowed in this session.",
+                      "writing a file for it first would need an approval too",
+                      "Telling the superior is not a retry of the refused call.", "This session has no user"):
+            self.assertIn(words, d["message"])
+        for text in (brief, d["message"]):
+            self.assertNotIn("--body-file <file>`, or in the reply", text)
+        # the skills a position session may or may not have loaded say the same
+        roles = (REPO / "skills/asterism-roles/SKILL.md").read_text(encoding="utf-8")
+        reply = (REPO / "skills/asterism-reply/SKILL.md").read_text(encoding="utf-8")
+        for text in (roles, reply):
+            self.assertIn('asterism mail reply <task id> --body "<text>"', text)
+        self.assertIn("is not a retry", roles)
+        self.assertIn("has no user", roles)
+
+    def test_a_refused_session_that_says_nothing_is_reported_to_its_superior(self):
+        a, m, task, _ = self.manager()
+        self.refuse(m, "touch probe-1.txt")
+        self.hook("permission-request", m, tool_name="Write", tool_input={"file_path": "/x/reply.md"})
+        self.assertEqual([(r["tool"], r["what"], r["how"]) for r in registry.get(self.root, m)["refusals"]],
+                         [("Bash", "touch probe-1.txt", "refused instead of a permission prompt"),
+                          ("Write", "/x/reply.md", "refused instead of a permission prompt")])
+        # Its turn ends with the task open and nothing said to anybody. Once, the turn is kept going, and the
+        # session is given the exact command.
+        out = self.hook("stop", m, last_assistant_message="Reply not sent. A refusal is a stop.")[1]
+        block = json.loads(out)
+        self.assertEqual(block["decision"], "block")
+        for words in ('task %s ("do one thing", from assistant) is still open' % task,
+                      "nothing is on its way to this session", "is read by nobody",
+                      "  - Bash: touch probe-1.txt (refused instead of a permission prompt)",
+                      '`asterism mail reply %s --body "<text>"`' % task,
+                      "writing it is not a retry of anything that was refused",
+                      "assistant is told by a notice what this session was refused and what it said last"):
+            self.assertIn(words, block["reason"])
+        self.assertEqual((registry.get(self.root, m)["activity"], self.told()), ("busy", []))
+        self.assertEqual([(j["task"], j["refusals"]) for j in self.journal("nudge")], [(task, 2)])
+        # It ends its turn again without writing: its superior learns by script what it was refused and for
+        # which task, and what it said last. Nothing depends on the model for that.
+        self.assertEqual(self.hook("stop", m, last_assistant_message="To finish I need Bash to run\n`touch "
+                                   "probe-1.txt` in the project root. The task stays open.")[1], "")
+        (notice,) = self.told()
+        self.assertEqual((notice["type"], notice["from"]["position"], notice["to"]["session"]), ("notice", "hr", a))
+        self.assertEqual(notice["subject"], "A task is open and its session waits for nothing: manager")
+        for words in ("Session %s of position manager ended its turn twice without answering task %s" % (m, task),
+                      "  - Bash: touch probe-1.txt (refused instead of a permission prompt)",
+                      "  - Write: /x/reply.md (refused instead of a permission prompt)",
+                      "To finish I need Bash to run `touch probe-1.txt` in the project root. The task stays open.",
+                      "`asterism mail send --to manager --session %s --type notice" % m,
+                      "that is the user's decision", "Nothing was granted by this notice."):
+            self.assertIn(words, notice["body"])
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["activity"], rec["refusals"]), ("live", "idle", []))
+        self.assertEqual(mailbox.find(self.root, task)[1], "cur")                 # still open, and not silently
+        self.assertEqual([(j["session"], j["task"], j["to"], j["mail"], j["refusals"])
+                          for j in self.journal("stuck-reported")], [(m, task, "assistant", notice["id"], 2)])
+        self.assertEqual(self.hook("stop", m)[1], "")                             # said once
+        self.assertEqual(len(self.told()), 1)
+        # The superior answers that very session, by a notice. With it the session has something to go on
+        # with, and should it end the same way again, all of this starts over.
+        rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--session", m, "--type", "notice",
+                                  "--subject", "go on", "--body", "leave the file out", sid=a)
+        self.assertIn("(session %s)" % m, out)
+        self.hook("session-start", m, source="resume")         # it had no waiter here: stopped and resumed with it
+        self.assertIsNone(registry.get(self.root, m)["nudge"])
+        self.assertEqual(json.loads(self.hook("stop", m)[1])["decision"], "block")
+        self.assertEqual(len(self.journal("nudge")), 2)
+
+    def test_a_session_that_answers_on_its_second_chance_is_not_reported(self):
+        a, m, task, _ = self.manager()
+        self.refuse(m)
+        self.assertEqual(json.loads(self.hook("stop", m)[1])["decision"], "block")
+        rc, out, _ = self.run_cli("mail", "reply", task, "--body", "I need Bash: touch probe-1.txt", sid=m)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.hook("stop", m)[1], "")
+        rec = registry.get(self.root, m)
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["refusals"]), ("closed", "task finished", []))
+        self.assertEqual((self.told(), self.journal("stuck-reported")), ([], []))
+        # mail to the superior that is not the reply counts as telling too: no notice is sent in its place
+        task2 = self.send(a, "manager", "another thing")
+        m2 = registry.sessions(self.root, position="manager", states=("starting",))[0]["id"]
+        self.hook("session-start", m2, source="resume")
+        self.refuse(m2)
+        self.hook("stop", m2)
+        self.run_cli("mail", "send", "--to", "assistant", "--type", "notice", "--subject", "need", "--body",
+                     "I need Bash: touch probe-1.txt", sid=m2)
+        self.assertEqual(self.hook("stop", m2)[1], "")
+        rec = registry.get(self.root, m2)
+        self.assertEqual((rec["nudge"]["told"], rec["refusals"], self.told()), ("by itself", [], []))
+        self.assertEqual(mailbox.find(self.root, task2)[1], "cur")
+
+    def test_a_session_that_waits_for_something_is_left_alone(self):
+        a, m, task, _ = self.manager()
+        # a background command of its own is running: Claude Code wakes the session when it ends
+        tasks = [{"id": "b1", "type": "shell", "status": "running", "command": "make all"}]
+        self.assertEqual(self.hook("stop", m, background_tasks=tasks, session_crons=[])[1], "")
+        self.assertEqual(self.hook("stop", m, session_crons=[{"id": "c1", "schedule": "* * * * *"}])[1], "")
+        # a task is out with a subordinate: the reply wakes it
+        self.send(m, "supervisor")
+        self.assertEqual(self.hook("stop", m)[1], "")
+        self.assertEqual((self.journal("nudge"), self.told()), ([], []))
+        self.assertEqual(registry.get(self.root, m)["activity"], "idle")
+        # the assistant is the user's session, and so is a session the user opened for a position: never
+        task_up = self.send(m, "assistant", "for the user", extra=("--type", "task"))
+        self.hook("prompt-submit", a)
+        self.assertEqual(self.hook("stop", a)[1], "")
+        own = str(uuid.uuid4())
+        self.hook("session-start", own, position="lead", source="startup")
+        t = self.run_cli("mail", "send", "--as", "supervisor", "--to", "lead", "--subject", "s", "--body", "b")[1].split()[1]
+        self.hook("prompt-submit", own, position="lead")
+        self.assertEqual(mailbox.find(self.root, t)[0]["claimed_by"], own)
+        self.assertEqual(self.hook("stop", own, position="lead")[1], "")
+        self.assertEqual((self.journal("nudge"), mailbox.find(self.root, task_up)[1]), ([], "cur"))
+
+    def test_what_auto_mode_denied_is_kept_for_the_superior_too(self):
+        a, m, task, _ = self.manager()
+        rc, out, _ = self.hook("permission-denied", m, tool_name="Bash", tool_input={"command": "rm -rf build"},
+                               reason="[Irreversible Local Destruction]")
+        self.assertEqual((rc, out), (0, ""))                   # the denial stands; nothing is decided here
+        (r,) = registry.get(self.root, m)["refusals"]
+        self.assertEqual((r["tool"], r["what"], r["how"]),
+                         ("Bash", "rm -rf build", "denied by auto mode: [Irreversible Local Destruction]"))
+        (j,) = self.journal("permission-denied")
+        self.assertEqual((j["session"], j["position"], j["reason"]), (m, "manager", "[Irreversible Local Destruction]"))
+        self.hook("stop", m)
+        self.hook("stop", m)
+        self.assertIn("  - Bash: rm -rf build (denied by auto mode: [Irreversible Local Destruction])",
+                      self.told()[0]["body"])
+        self.hook("permission-denied", a, tool_name="Bash", tool_input={"command": "rm -rf build"}, reason="x")
+        self.assertIsNone(registry.get(self.root, a).get("refusals"))        # the user's session: left alone
+        many = [self.refuse(m, "cmd %d" % i) for i in range(hooks.REFUSALS_KEPT + 3)]
+        self.assertEqual(len(registry.get(self.root, m)["refusals"]), hooks.REFUSALS_KEPT)
+        self.assertEqual(len(many), hooks.REFUSALS_KEPT + 3)
+
+    # ---- a session ends its turn after sending mail ----
+    def test_sending_mail_says_to_end_the_turn(self):
+        a, m, task, _ = self.manager()
+        rc, out, _ = self.run_cli("mail", "send", "--to", "supervisor", "--subject", "s", "--body", "b", sid=m)
+        lines = out.splitlines()
+        self.assertTrue(lines[1].startswith("Delivery: spawned"))
+        self.assertEqual(lines[-1], "The reply is delivered into this session by itself. End the turn now; a "
+                         "command that waits or polls for it does not bring it sooner and is refused.")
+        # a notice expects no reply, and somebody at a shell has no turn to end
+        for argv in (("mail", "send", "--to", "supervisor", "--type", "notice", "--subject", "s", "--body", "b"),):
+            self.assertNotIn("End the turn now", self.run_cli(*argv, sid=m)[1])
+        self.assertNotIn("End the turn now", self.run_cli("mail", "send", "--as", "manager", "--to", "supervisor",
+                                                          "--subject", "s", "--body", "b")[1])
+
+    def test_a_command_that_waits_for_mail_is_refused(self):
+        a, m, task, _ = self.manager()
+        d = self.pre_tool(m, self.LOOP)
+        self.assertEqual((d["hookEventName"], d["permissionDecision"]), ("PreToolUse", "deny"))
+        for words in ("Not run: this command waits for Asterism mail (it pauses or loops around the mailbox)",
+                      "waiting inside a command cannot work", "end the turn now",
+                      "The reply is delivered into this session by itself and wakes it.",
+                      "`asterism mail inbox` shows what has arrived so far"):
+            self.assertIn(words, d["permissionDecisionReason"])
+        # a watcher left in the background is the same wait, and it would outlive the session
+        self.assertEqual(self.pre_tool(m, self.WATCHER, run_in_background=True)["permissionDecision"], "deny")
+        self.assertEqual([(j["session"], j["position"], j["background"]) for j in self.journal("wait-refused")],
+                         [(m, "manager", False), (m, "manager", True)])
+        # a command that only sleeps is a wait while a task is out with another position, and only then
+        self.assertIsNone(self.pre_tool(m, "sleep 30"))
+        self.send(m, "supervisor")
+        d = self.pre_tool(m, "sleep 30")
+        self.assertIn("it only sleeps while a task is out with another position", d["permissionDecisionReason"])
+        # everything else is none of this hook's business: no output is no decision
+        for command in ("asterism mail inbox", "npm start & sleep 3; curl localhost:3000", "sleep 2",
+                        'asterism mail reply %s --body "it slept; while I waited, until then, nothing"' % task,
+                        "for id in a b; do asterism mail show $id; done", "tail -f .asterism/journal.jsonl"):
+            self.assertIsNone(self.pre_tool(m, command), command)
+        self.assertEqual(self.hook("pre-tool", m, tool_name="Read", tool_input={"file_path": self.LOOP})[1], "")
+        self.assertIsNone(self.pre_tool(str(uuid.uuid4()), self.LOOP))        # not a session of this project
+        # the assistant gets its mail the same way, so it is refused the same wait
+        self.assertEqual(self.pre_tool(a, self.WATCHER)["permissionDecision"], "deny")
+
+    def test_what_counts_as_a_wait_for_mail(self):
+        waits = [(self.LOOP, False), (self.WATCHER, False),
+                 ('for i in $(seq 1 55); do n=$(asterism mail list 2>/dev/null | grep -c "from.*lead" ); sleep 10; done', False),
+                 ('for i in 1 2 3; do n="$(asterism mail inbox)"; sleep 15; done', False),
+                 ("sleep 60 && asterism mail inbox", False),
+                 ("until asterism mail inbox | grep -q reply; do :; done", False),
+                 ("while true\ndo\n  asterism whoami\ndone", False),
+                 ('until [ -n "$(ls .asterism/mail/lead/new)" ]; do sleep 5; done', False),
+                 ("watch -n 5 asterism mail inbox", False), ("tail -f .asterism/mail/lead/new/a.json", False),
+                 ("sleep 30", True), ("sleep 20; echo done", True), ("sleep 1m", True), ("sleep 3 && sleep 3", True),
+                 ("while read id; do asterism mail show $id; sleep 5; done < ids.txt", False)]
+        for command, awaiting in waits:
+            self.assertTrue(hooks.waits_for_mail(command, awaiting), command)
+        not_waits = [("sleep 30", False), ("sleep 2", True), ("asterism mail inbox", True),
+                     ("for id in m-1 m-2; do asterism mail show $id; done", True),
+                     ("npm start & sleep 3; curl localhost:3000", True), ("sleep 30; make test", True),
+                     ('asterism mail send --to staff --subject x --body "sleep until done; while you do it, wait"', True),
+                     ("asterism mail reply m-1 --body 'I will sleep; until then do nothing'", True),
+                     ("asterism mail reply m-1 --body-file - <<'EOF'\nwhile the build ran; do not sleep\nEOF", True),
+                     ("tail -f .asterism/journal.jsonl", False), ("", True),
+                     # going through a list of mail is no wait, whichever loop does it
+                     ('while read id; do asterism mail show "$id"; done < ids.txt', True),
+                     ("cat ids.txt | while IFS= read -r id; do asterism mail show $id; done", True)]
+        for command, awaiting in not_waits:
+            self.assertIsNone(hooks.waits_for_mail(command, awaiting), command)
+
+    def test_mail_that_arrives_during_a_turn_is_handed_over_at_the_next_tool_call(self):
+        a, m, task, _ = self.manager()
+        down = self.send(m, "supervisor")
+        s, _ = self.boot("supervisor")
+        self.assertEqual(self.hook("tool-batch", m, tool_calls=[])[1], "")       # nothing has arrived
+        self.run_cli("mail", "reply", down, "--body", "the answer is 391", sid=s)   # while the manager's turn runs
+        (reply,) = mailbox.listing(self.root, "manager", "new")
+        self.assertEqual((reply["to"]["session"], reply["claimed_by"]), (m, None))
+        # a session that looks does find it: its own commands show it at once
+        inbox = json.loads(self.run_cli("mail", "inbox", sid=m)[1])
+        self.assertIn(("new", reply["id"], "reply"), [(r["box"], r["id"], r["type"]) for r in inbox])
+        # and it does not have to look: the next tool call brings it, not the end of the turn
+        ctx = json.loads(self.hook("tool-batch", m, tool_calls=[])[1])["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "PostToolBatch")
+        self.assertTrue(ctx["additionalContext"].startswith("New Asterism mail arrived while this turn was running:"))
+        self.assertIn("the answer is 391", ctx["additionalContext"])
+        mail, box = mailbox.find(self.root, reply["id"])
+        self.assertEqual((box, mail["claimed_by"], mail["state"]), ("cur", m, "delivered"))
+        self.assertEqual([(j["mail"], j["how"]) for j in self.journal("claim") if j["session"] == m][-1],
+                         (reply["id"], "tool-batch"))
+        self.assertEqual(self.hook("tool-batch", m, tool_calls=[])[1], "")       # handed over once
+        # a session whose close is scheduled gets nothing this way either: the mail waits for the close
+        self.run_cli("mail", "reply", task, "--body", "391", sid=m)
+        with mock.patch.object(launchers, "schedule_close"):   # the close is scheduled, and has not run yet
+            self.hook("stop", m)
+        self.assertEqual(registry.get(self.root, m)["state"], "closing")
+        late = self.send(a, "manager", "one more")
+        self.assertEqual(self.hook("tool-batch", m, tool_calls=[])[1], "")
+        self.assertEqual(mailbox.find(self.root, late)[1], "new")
+
+    def test_the_mail_waiter_leaves_a_running_turn_alone(self):
+        core.write_json(self.root / ".asterism/config.json", {"wait_poll_seconds": 0.05, "wait_max_seconds": 0.6})
+        a, m, task, _ = self.manager()                         # its first turn is running
+        t2 = self.send(a, "manager", "the second thing", extra=("--session", m))
+        self.assertEqual(mailbox.find(self.root, t2)[0]["to"]["session"], m)
+        rc, _, err = self.hook("wait-mail", m)
+        self.assertEqual((rc, err), (0, ""))                   # not claimed: the turn would not see it until its end
+        self.assertEqual(mailbox.find(self.root, t2)[1], "new")
+        # The registry learns the end of a turn from the Stop hook, which an interrupted turn and an API error
+        # do not run. When mail has waited a while for a busy session, the listing is asked.
+        rows = self.tmp / "agents.json"
+        rows.write_text(json.dumps([{"sessionId": m, "kind": "background", "id": m[:8], "pid": os.getpid(),
+                                     "state": "done", "status": "idle"}]), encoding="utf-8")
+        with mock.patch.object(hooks, "BUSY_PROBE_SECONDS", 0.2), mock.patch.dict(os.environ, {"STUB_AGENTS": str(rows)}):
+            rc, _, err = self.hook("wait-mail", m)
+        self.assertEqual(rc, 2)
+        self.assertIn("the second thing", err)
+        self.assertEqual([(j["mail"], j["how"]) for j in self.journal("claim")][-1], (t2, "waiter"))
+        self.assertEqual(registry.get(self.root, m)["activity"], "busy")
+
+
+class Outlives(Base):
+    """What closing a session ends (docs/design.md 3.5). `claude stop` leaves a session's background shell
+    commands running unless the session was started with CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF, and a process
+    that detached itself outlives `claude rm` as well (measured, 9.4). The close ends what was part of the
+    session's own process tree when it began and is still there, found by the tree and by the session's
+    marks together. What detached itself is left running and journaled: a server that is meant to stay, or a
+    daemon that serves others by now, is exactly what detaches itself."""
+
+    def carrier(self, argv=("sleep", "60"), **env):
+        """A process below this one, which stands in for the session's own process in these tests."""
+        p = subprocess.Popen(list(argv), env=dict({"PATH": os.environ["PATH"]}, **env), stdout=subprocess.PIPE)
+
+        def end():
+            if p.poll() is None:
+                p.kill()
+            p.wait(10)
+            p.stdout.close()
+        self.addCleanup(end)
+        return p
+
+    def detached(self, **env):
+        """A process that detached itself, the way `nohup setsid <command> &` does: the shell that started it
+        is gone, so it is nobody's child here any more. Returns its process ID."""
+        import signal
+        out = subprocess.run(["sh", "-c", "nohup setsid sleep 60 >/dev/null 2>&1 & echo $!"], capture_output=True,
+                             text=True, env=dict({"PATH": os.environ["PATH"]}, **env), timeout=30).stdout
+        pid = int(out.strip())
+        self.addCleanup(lambda: core.pid_alive(pid) and os.kill(pid, signal.SIGKILL))
+        deadline = time.time() + 5               # until the shell has gone and the process was handed on
+        while time.time() < deadline and (core.PROCS.stat(pid) or {}).get("ppid") == os.getpid():
+            time.sleep(0.05)
+        return pid
+
+    def manager(self):
+        a = self.assistant()
+        task = self.send(a, "manager")
+        m, _ = self.boot("manager")
+        return a, m, task
+
+    def test_closing_a_session_ends_what_is_left_of_its_own_tree_and_nothing_else(self):
+        import signal
+        a, m, task = self.manager()
+        rec = registry.get(self.root, m)
+        job = rec["job_dir"]
+        self.assertEqual(job, "/home/someone/.claude/jobs/%s" % rec["handle"])  # as its own SessionStart named it
+        self.assertEqual(rec["pid"], os.getpid())              # the session's own process, in these tests
+        shell = self.carrier(CLAUDE_JOB_DIR=job, CLAUDE_CODE_SESSION_ID=m)       # a background command it left
+        own_session = self.carrier(("setsid", "sleep", "60"), CLAUDE_JOB_DIR=job)   # another session, still its child
+        unmarked = self.carrier()                              # in its tree, and without its mark: not its own
+        other_job = self.carrier(CLAUDE_JOB_DIR=job + "x", CLAUDE_CODE_SESSION_ID=m)
+        gone = self.detached(CLAUDE_JOB_DIR=job, CLAUDE_CODE_SESSION_ID=m)       # detached before the close
+        self.assertEqual(sorted(launchers.snapshot(rec)), sorted([shell.pid, own_session.pid]))
+        self.assertEqual(launchers.leftovers(rec), sorted([shell.pid, own_session.pid, gone]))
+        self.run_cli("mail", "reply", task, "--body", "done", sid=m)
+        self.hook("stop", m)                                   # its task is over: it is closed
+        self.assertEqual(registry.get(self.root, m)["state"], "closed")
+        self.assertEqual((shell.wait(10), own_session.wait(10)), (-signal.SIGTERM, -signal.SIGTERM))
+        # what was in the tree without the mark, what carries another mark, and what detached itself: left
+        self.assertEqual((unmarked.poll(), other_job.poll(), core.pid_alive(gone)), (None, None, True))
+        (j,) = self.journal("reaped")
+        self.assertEqual((j["session"], j["position"], j["own"], j["stopped"], j["processes"], j["what"]),
+                         (m, "manager", 2, 0, 2, ["sleep"]))
+        # ... and what detached itself is on record, once, with its process ID and command name
+        (left,) = self.journal("left-running")
+        self.assertEqual((left["session"], left["position"], left["processes"]),
+                         (m, "manager", [{"pid": gone, "comm": "sleep"}]))
+        self.send(a, "manager", "again")                       # the session is resumed and closed once more
+        self.hook("session-start", m, source="resume")
+        self.run_cli("mail", "reply", mailbox.open_tasks(self.root, "manager", m)[0]["id"], "--body", "done", sid=m)
+        self.hook("stop", m)
+        self.assertEqual((len(self.journal("left-running")), core.pid_alive(gone)), (1, True))
+        self.assertEqual(len(self.journal("reaped")), 1)       # nothing of its own was there this time
+
+    def test_what_the_stop_itself_ended_is_counted_and_not_signalled(self):
+        a, m, task = self.manager()
+        rec = registry.get(self.root, m)
+        shell = self.carrier(CLAUDE_JOB_DIR=rec["job_dir"])
+        before = launchers.snapshot(rec)
+        self.assertEqual(list(before), [shell.pid])
+        shell.kill()                                           # what `claude stop` does with the setting on
+        shell.wait(10)
+        signalled = []
+        with mock.patch.object(core.PROCS, "kill", lambda pid, sig: signalled.append(pid)):
+            self.assertEqual(launchers.reap(self.root, rec, before), [])
+        self.assertEqual(signalled, [])
+        (j,) = self.journal("reaped")
+        self.assertEqual((j["own"], j["stopped"], j["processes"], j["what"]), (1, 1, 0, []))
+        # a process ID that was given out anew is not the process the snapshot saw
+        other = self.carrier(CLAUDE_JOB_DIR=rec["job_dir"])
+        stale = {other.pid: (core.PROCS.stat(other.pid) or {})["start"] - 1}
+        self.assertEqual(launchers.reap(self.root, rec, stale), [])
+        self.assertIsNone(other.poll())
+
+    def test_what_ignores_sigterm_is_killed_and_the_reaper_never_ends_itself(self):
+        import signal
+        a, m, task = self.manager()
+        # the session's own process is the one above this one here, so this very process is in its tree
+        rec = dict(registry.get(self.root, m), pid=os.getppid())
+        stubborn = self.carrier((sys.executable, "-c", "import signal, time\nsignal.signal(signal.SIGTERM, "
+                                 "signal.SIG_IGN)\nprint('ready', flush=True)\ntime.sleep(60)"),
+                                CLAUDE_JOB_DIR=rec["job_dir"])
+        self.assertEqual(stubborn.stdout.readline().strip(), b"ready")
+        # this process, and whatever is above it, is left out even when it carries the marks: a session that
+        # closes itself with `asterism session close` does not end the command that closes it
+        real = core.PROCS.env
+        with mock.patch.object(core.PROCS, "env", lambda pid: dict(real(pid) or {}, CLAUDE_JOB_DIR=rec["job_dir"])
+                               if pid == os.getpid() else real(pid)), \
+                mock.patch.object(launchers, "REAP_WAIT_SECONDS", 0.3):
+            before = launchers.snapshot(rec)
+            self.assertEqual(list(before), [stubborn.pid])
+            self.assertEqual(launchers.leftovers(rec), [stubborn.pid])
+            self.assertEqual(launchers.reap(self.root, rec, before), [stubborn.pid])
+        self.assertEqual(stubborn.wait(10), -signal.SIGKILL)
+
+    def test_without_marks_on_record_nothing_is_looked_for(self):
+        # A background session whose SessionStart never said where its job directory is: nothing is derived,
+        # and nothing is ended on a guess.
+        p = self.carrier(CLAUDE_JOB_DIR="/home/someone/.claude/jobs/ab12cd34", CLAUDE_CODE_SESSION_ID="s-1")
+        nameless = {"id": "s-1", "kind": "background", "handle": "ab12cd34", "pid": os.getpid()}
+        self.assertEqual((launchers.leftovers(nameless), launchers.snapshot(nameless)), ([], {}))
+        self.assertEqual((launchers.leftovers({}), launchers.snapshot({})), ([], {}))
+        # an interactive session (an Orca tab, a tmux window) has no job directory: the session ID that Claude
+        # Code sets for whatever the session starts is its mark
+        tab = {"id": "s-1", "kind": "interactive", "pid": os.getpid()}
+        self.assertEqual((launchers.leftovers(tab), list(launchers.snapshot(tab))), ([p.pid], [p.pid]))
+        self.assertEqual(launchers.leftovers({"id": "s-2", "kind": "interactive"}), [])
+        # no process on record, no tree: nothing is ended, whatever carries the mark
+        self.assertEqual(launchers.snapshot({"id": "s-1", "kind": "interactive"}), {})
+        self.assertEqual(launchers.reap(self.root, dict(tab, pid=None), {}), [])
+        self.assertIsNone(p.poll())
+        (left,) = self.journal("left-running")
+        self.assertEqual(left["processes"], [{"pid": p.pid, "comm": "sleep"}])
+
+    def test_the_assistants_predecessor_is_stopped_and_nothing_of_it_is_ended(self):
+        # The assistant is the session the user talks to, and what it started may be the user's: at a
+        # handover its predecessor is stopped, as before, and no more.
+        seen = []
+        real = launchers.close
+        with mock.patch.object(launchers, "close", lambda root, session, **kw: seen.append(kw) or real(root, session, **kw)):
+            old = self.bg_assistant()
+            rec = registry.get(self.root, old)
+            token = str(uuid.uuid4())
+            registry.register(self.root, token, "assistant", state="live", launcher="claude-bg", handle="cafe0001",
+                              spawn=token, pending=False)
+            assistant._finish(self.root, rec, registry.get(self.root, token), "limit", core.load_config(self.root))
+        self.assertEqual(seen, [{}])
+        self.assertEqual((self.journal("reaped"), self.journal("left-running")), ([], []))
+        self.assertEqual(registry.get(self.root, old)["state"], "retired")
+
+    def test_asterisms_own_claude_commands_hand_no_session_marks_on(self):
+        # A mark in the environment is inherited by whatever a command starts, the Claude Code daemon included,
+        # whose environment every background session takes its own from.
+        marks = {"CLAUDE_JOB_DIR": "/home/someone/.claude/jobs/ab12cd34", "CLAUDE_CODE_SESSION_ID": "s-1"}
+        real, seen = core.run_cmd, []
+
+        def run_cmd(argv, **kw):
+            seen.append(([str(x) for x in argv], kw.get("env")))
+            return real(argv, **kw)
+        a = self.assistant()
+        with mock.patch.object(core, "run_cmd", run_cmd), mock.patch.dict(os.environ, marks):
+            task = self.send(a, "manager")                     # claude --bg, claude agents --json
+            m, _ = self.boot("manager")
+            self.run_cli("mail", "reply", task, "--body", "done", sid=m)
+            self.hook("stop", m)                               # claude stop
+            self.send(a, "manager", "again")                   # claude agents --json, claude --bg --resume
+            self.run_cli("doctor", "--root", str(self.root))   # claude --version
+            issue.environment(self.root)
+        ran = [argv[1:3] for argv, env in seen if argv[0] == str(STUBS / "claude")]
+        for what in (["--bg", "--name"], ["agents", "--json"], ["stop", m[:8]], ["--bg", "--resume"], ["--version"]):
+            self.assertIn(what, ran)
+        for argv, env in seen:
+            self.assertIsNotNone(env, argv)
+            self.assertFalse(set(marks) & set(env), argv)
+
+    def test_a_position_session_ends_its_own_background_commands_when_it_is_stopped(self):
+        # Claude Code carries a session's background shell commands over to its next process unless this is
+        # set [docs: env-vars]; measured: with it, `claude stop` ends them (design 9.4)
+        a, m, task = self.manager()
+        env = json.loads(Path(registry.get(self.root, m)["settings"]).read_text(encoding="utf-8"))["env"]
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF"], "1")
+        # the assistant is the session the user talks to: Claude Code's default stays
+        b = self.bg_assistant()
+        env = json.loads(Path(registry.get(self.root, b)["settings"]).read_text(encoding="utf-8"))["env"]
+        self.assertNotIn("CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF", env)
+        # a value the project's own file sets is kept
+        base = self.root / ".asterism/claude-settings.json"
+        core.write_json(base, dict(core.read_json(base), env={"CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF": "0"}))
+        path = launchers.build_settings(self.root, "staff", "tok")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["env"]["CLAUDE_CODE_DISABLE_BG_EXIT_HANDOFF"], "0")
+
+    def test_asterisms_own_helpers_are_not_part_of_the_session_that_starts_them(self):
+        inherited = {"CLAUDE_JOB_DIR": "/j/ab12", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_PID": "5", "PATH": "/bin",
+                     "ASTERISM_SPAWN": "tok", "ASTERISM_POSITION": "manager", "ORCA_TERMINAL_HANDLE": "term_x",
+                     "ORCA_WORKTREE_ID": "w", "ORCA_CLI_COMMAND": "/x/orca-ide"}
+        clean = core.clean_env(inherited)
+        self.assertEqual(clean, {"PATH": "/bin", "ORCA_CLI_COMMAND": "/x/orca-ide"})
+        # A background session's Orca markers are some other terminal's (item 18), told apart by the job
+        # directory, which goes: so they go with it, and what it starts is still not "inside Orca"
+        self.assertFalse(core.in_orca(clean))
+        own = core.clean_env({"ORCA_TERMINAL_HANDLE": "term_x", "CLAUDE_CODE_SESSION_ID": "s", "PATH": "/bin"})
+        self.assertEqual(own, {"ORCA_TERMINAL_HANDLE": "term_x", "PATH": "/bin"})   # a real Orca terminal stays one
+        a, m, task = self.manager()
+        marks = {"CLAUDE_JOB_DIR": registry.get(self.root, m)["job_dir"], "CLAUDE_CODE_SESSION_ID": m}
+        with mock.patch.dict(os.environ, dict(marks, ASTERISM_SYNC_CLOSE="0")), mock.patch("subprocess.Popen") as popen:
+            launchers.schedule_close(self.root, m, "c1")       # the detached close of that very session
+            assistant.handover_schedule(self.root, m, "h1")    # and a detached handover
+            self.assertEqual(popen.call_count, 2)
+            for call in popen.call_args_list:
+                self.assertFalse(set(marks) & set(call.kwargs["env"]), call.kwargs["env"])
+                self.assertEqual(call.kwargs["env"]["ASTERISM_ROOT"], str(self.root))
+
+
+class OrcaWorkspace(Base):
+    """The orca-tab launcher opens its tab in the Orca workspace that is the project or contains it, and starts
+    the session in the project folder (docs/design.md 4.1). Version 0.6.0 asked for the project itself only,
+    so a project in a subfolder of a workspace always fell back to a background session (9.4)."""
+
+    INSIDE = {"ORCA_TERMINAL_HANDLE": "term_me", "ORCA_WORKTREE_ID": "w"}
+
+    def test_a_project_inside_a_workspace_gets_its_tab_in_that_workspace(self):
+        a = self.assistant()
+        with mock.patch.dict(os.environ, dict(self.INSIDE, STUB_ORCA_WORKSPACES=str(self.tmp))):
+            rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "s", "--body", "b", sid=a)
+        self.assertIn("Delivery: spawned", out)
+        m = self.only_session("manager", states=("starting",))
+        self.assertEqual(m["launcher"], "orca-tab")            # its own launcher: nothing stands in for it
+        self.assertEqual((self.journal("launcher-fallback"), self.calls("claude")), ([], []))
+        first, lookup, second = self.calls("orca")
+        self.assertEqual(first["argv"][:4], ["terminal", "create", "--worktree", "path:%s" % self.root])
+        self.assertEqual((lookup["argv"], lookup["cwd"]), (["worktree", "current", "--json"], str(self.root)))
+        where = os.path.realpath(str(self.tmp))
+        self.assertEqual(second["argv"][:6], ["terminal", "create", "--worktree", "path:%s" % where,
+                                              "--title", "manager-%s" % m["id"][:8]])
+        command = second["argv"][second["argv"].index("--command") + 1]
+        self.assertTrue(command.startswith("env -C %s %s --session-id %s " % (self.root, STUBS / "claude", m["id"])),
+                        command)
+        self.assertTrue(m["handle"].startswith("term_stub_"))  # the handle of the tab that was opened
+        # the settings file of a session in a tab allows the one command Orca asks it to run when it is woken
+        settings = json.loads(Path(m["settings"]).read_text(encoding="utf-8"))
+        self.assertIn(launchers.ORCA_CHECK_RULE, settings["permissions"]["allow"])
+        # a project that is a workspace itself needs no lookup
+        with mock.patch.dict(os.environ, dict(self.INSIDE, STUB_ORCA_WORKSPACES=str(self.root))):
+            out = json.loads(self.run_cli("session", "spawn", "lead")[1])
+        self.assertEqual((out["launcher"], len(self.calls("orca"))), ("orca-tab", 4))
+        last = self.calls("orca")[-1]["argv"]
+        self.assertFalse(last[last.index("--command") + 1].startswith("env -C"))
+
+    def test_a_project_no_workspace_contains_falls_back_as_before(self):
+        a = self.assistant()
+        with mock.patch.dict(os.environ, dict(self.INSIDE, STUB_ORCA_WORKSPACES=str(self.tmp / "elsewhere"))):
+            rc, out, _ = self.run_cli("mail", "send", "--to", "manager", "--subject", "s", "--body", "b", sid=a)
+        self.assertIn("Delivery: spawned", out)
+        self.assertEqual(self.only_session("manager", states=("starting",))["launcher"], "claude-bg")
+        self.assertEqual([(j["launcher"], j["used"], j["cause"]) for j in self.journal("launcher-fallback")],
+                         [("orca-tab", "claude-bg", "orca-workspace-unknown")])
+        self.assertEqual([c["argv"][:2] for c in self.calls("orca")], [["terminal", "create"], ["worktree", "current"]])
+        (notice,) = [n for n in mailbox.listing(self.root, "assistant", "new") if n["subject"].startswith("Sessions start")]
+        self.assertIn("Add the project, or a folder above it, to Orca as a workspace", notice["body"])
+
+    def test_the_answer_of_the_lookup_is_checked_before_it_is_used(self):
+        real = core.run_cmd
+        answers = {"path": str(self.tmp / "elsewhere")}
+
+        def run_cmd(argv, **kw):
+            if [str(x) for x in argv][1:3] == ["worktree", "current"]:
+                return 0, json.dumps({"ok": True, "result": {"worktree": {"path": answers["path"]}}}), ""
+            return real(argv, **kw)
+        with mock.patch.object(core, "run_cmd", run_cmd):
+            self.assertIsNone(launchers.orca_workspace(self.root))         # a folder that does not contain it
+            for bad in ("relative/path", "", None, 7, str(self.root) + "-other"):
+                answers["path"] = bad
+                self.assertIsNone(launchers.orca_workspace(self.root), bad)
+            answers["path"] = str(self.tmp)
+            self.assertEqual(launchers.orca_workspace(self.root), str(self.tmp))
+            answers["path"] = str(self.root)
+            self.assertEqual(launchers.orca_workspace(self.root), str(self.root))
+        with mock.patch.dict(os.environ, {"STUB_ORCA_NOT_RUNNING": "1"}):
+            self.assertIsNone(launchers.orca_workspace(self.root))
+        # Orca is asked by the folder, never by the markers in the environment: a background session carries
+        # those of an unrelated terminal, and they do not reach the Orca CLI
+        seen = []
+
+        def spy(argv, **kw):
+            seen.append(kw.get("env"))
+            return real(argv, **kw)
+        with mock.patch.object(core, "run_cmd", spy), mock.patch.dict(os.environ, {
+                "CLAUDE_JOB_DIR": "/j/ab12", "ORCA_TERMINAL_HANDLE": "term_other", "ORCA_WORKTREE_ID": "w-other"}):
+            launchers.orca_workspace(self.root)
+            launchers.orca_tab(self.root, "t", ["true"])
+        self.assertTrue(seen)
+        for env in seen:
+            self.assertFalse({"CLAUDE_JOB_DIR", "ORCA_TERMINAL_HANDLE", "ORCA_WORKTREE_ID"} & set(env))
+
+
 class HumanResources(Base):
     def test_hr_mailbox_executes_json_requests_and_replies(self):
         a = self.assistant()
@@ -2889,14 +3744,16 @@ class HumanResources(Base):
             hr.sync(self.root)
         self.assertEqual(registry.get(self.root, dead)["state"], "closed")
         notices = {m["body"].split(" ")[1]: m for m in mailbox.listing(self.root, "manager", "new")}
-        self.assertEqual(sorted(notices), sorted([blocked, silent]))               # one each, none for `fine`
+        # One, for the session at a prompt. `blocked` alone says nothing a person can act on: a session with no
+        # turn yet, or one whose turn a hook kept going, is listed the same way (measured, design 9.4)
+        self.assertEqual(sorted(notices), [blocked])
+        self.assertIsNone(hr.waiting({"state": "blocked", "status": "idle"}))
+        self.assertIn("lists it with status `waiting` and does not say what it waits for",
+                      hr.waiting({"status": "waiting"}))
         self.assertEqual({m["subject"] for m in notices.values()}, {"A session is not moving on: supervisor"})
         self.assertIn("`claude agents` lists it as waiting for: permission prompt (state `blocked` and status "
                       "`waiting`).", notices[blocked]["body"])
         self.assertIn("`claude attach bb`", notices[blocked]["body"])
-        self.assertIn("lists it with state `blocked` and status `idle` and does not say what it waits for",
-                      notices[silent]["body"])
-        self.assertNotIn("permission", notices[silent]["body"])                    # no prompt is claimed
         self.assertEqual(registry.get(self.root, silent)["handle"], "cc")          # the short ID `claude stop` takes
         self.assertIsNone(hr.waiting({"state": "working", "status": "busy"}))
         self.assertIsNone(hr.waiting({"state": "done", "status": "idle", "waitingFor": None}))
@@ -2908,10 +3765,12 @@ class HumanResources(Base):
         self.assertNotIn("That is", hr.waiting({"status": "waiting", "waitingFor": "something new"}))
         self.assertEqual(sorted(hr.WAITING_FOR), ["dialog open", "input needed", "permission prompt",
                                                   "sandbox request", "worker request"])
-        agents.write_text(json.dumps([dict(rows[1], state="working", status="busy")]), encoding="utf-8")
+        self.assertTrue(registry.get(self.root, blocked)["blocked_notified"])
+        agents.write_text(json.dumps([dict(rows[0], state="working", status="busy", waitingFor=None)]),
+                          encoding="utf-8")
         with mock.patch.dict(os.environ, {"STUB_AGENTS": str(agents)}):
             hr.sync(self.root)                                                    # moving again: told anew next time
-        self.assertFalse(registry.get(self.root, silent)["blocked_notified"])
+        self.assertFalse(registry.get(self.root, blocked)["blocked_notified"])
 
     def test_list_and_retire_commands(self):
         sid = str(uuid.uuid4())
@@ -3001,7 +3860,8 @@ class McpAndCli(Base):
         self.assertNotIn("email", manifest["author"])
         hooks_cfg = json.loads((REPO / "hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
         entries = [h for groups in hooks_cfg.values() for g in groups for h in g["hooks"]]
-        self.assertEqual(len(entries), 8)
+        self.assertEqual(len(entries), 11)
+        self.assertEqual(hooks_cfg["PreToolUse"][0]["matcher"], "Bash")     # only the Bash tool can wait for mail
         for h in entries:
             # exec form: command is just the executable and every argument is in args; no shell is involved,
             # so a path with spaces is not split
@@ -3040,8 +3900,9 @@ class McpAndCli(Base):
                     ran.append(h["args"][1])
                     if h["args"][1] == "session-start":
                         self.assertIn("assistant", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
-        self.assertEqual(ran, ["session-start", "wait-mail", "prompt-submit", "stop", "wait-mail",
-                               "permission-request", "pre-compact", "session-end"])
+        self.assertEqual(ran, ["session-start", "wait-mail", "prompt-submit", "stop", "wait-mail", "pre-tool",
+                               "tool-batch", "permission-request", "permission-denied", "pre-compact",
+                               "session-end"])
         rec = registry.get(self.root, sid)
         self.assertEqual((rec["position"], rec["state"]), ("assistant", "closed"))
 
@@ -3865,7 +4726,8 @@ class Doctor(Base):
         self.assertIn("refused, not asked (`unattended_prompts` in %s)" % (self.root / ".asterism/config.json"),
                       u["observed"])
         self.assertIn("Nothing is granted by this.", u["note"])
-        self.assertIn("was not verified with a real session", u["note"])
+        self.assertIn("Measured with real background sessions", u["note"])
+        self.assertIn("its superior is told for it", u["note"])
         inside = {"ORCA_TERMINAL_HANDLE": "term_me"}
         rc, report, checks = self.doctor(**inside)
         self.assertEqual(checks["launcher-fallback"]["observed"],
@@ -3935,10 +4797,12 @@ class Doctor(Base):
         # launcher needs. Only the Orca CLI can tell and doctor never runs it: a warning that says so, not ready.
         w = checks["orca-workspace"]
         self.assertEqual((w["status"], "orca-workspace" in report["warnings"]), ("warning", True))
-        self.assertIn("not checked: whether Orca knows %s as a workspace" % self.root, w["observed"])
+        self.assertIn("not checked: whether Orca knows a workspace that is %s or contains it" % self.root,
+                      w["observed"])
+        self.assertIn("otherwise in the workspace that contains it", w["note"])
         self.assertIn("selector_not_found", w["note"])
         self.assertIn("`doctor` never executes it", w["note"])
-        self.assertIn("orca-ide worktree ps --json", w["fix"])
+        self.assertIn("`orca-ide worktree current` in the project folder", w["fix"])
         self.assertNotIn("orca-workspace", self.doctor()[2])               # no position opens a tab: not listed
         # in a background session the inherited Orca markers do not count: `auto` is claude-bg there
         rc, report, checks = self.doctor(CLAUDE_JOB_DIR="/home/someone/.claude/jobs/ab12cd34", **inside)

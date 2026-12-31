@@ -7,7 +7,7 @@ description: The monitor - a background process that checks mailboxes on a timer
 
 The monitor loops over three jobs: sync the registry (a session whose process is gone is marked closed; a spawn that never became a session is dropped and its mail requeued), requeue mail that was not acknowledged in time, and run the courier.
 
-Sending mail and every session's hooks already run the courier. The monitor is the process that does what only time moves on while every session is idle: the next try after a failed start, redelivery after a crashed session, closing a session whose scheduled close never ran, and telling a session's superior when `claude agents` lists that session as waiting.
+Sending mail and every session's hooks already run the courier. The monitor is the process that does what only time moves on while every session is idle: the next try after a failed start, redelivery after a crashed session, closing a session whose scheduled close never ran, giving up on a session whose job Claude Code lists as failed, stopping a session that runs without the plugin's hooks, and telling a session's superior when `claude agents` lists that session as waiting for a person.
 
 ## It starts by itself
 
@@ -15,7 +15,7 @@ Nobody has to start the monitor. After every delivery pass, and so whenever a se
 
 `asterism monitor stop` is respected: after it, nothing starts a monitor in this project until `asterism monitor start`. Do not run `stop` unless the user asked for it. `monitor_autostart: false` in `.asterism/config.json` turns the automatic start off for good.
 
-That notice repeats what the listing says and no more. When the listing names what the session waits for (`permission prompt`, `input needed`, `sandbox request`, `worker request`, `dialog open`), the notice quotes it and says what it means. A session listed as `blocked` without that is not necessarily at a permission prompt: one that ended its turn saying it could not go on is listed the same way. Look at the session (`claude attach <short ID>`, `claude logs <short ID>`) before assuming a prompt. A position session normally never waits at a permission prompt: it refuses the call instead (see `asterism-roles`).
+That notice repeats what the listing says and no more. It is sent only when the listing names what the session waits for (`waitingFor`: `permission prompt`, `input needed`, `sandbox request`, `worker request`, `dialog open`); the notice quotes it and says what it means. The state `blocked` alone is not reported: a session that has had no turn yet is listed that way, and so is one whose turn a hook kept going. A position session normally never waits at a permission prompt: it refuses the call instead, and when its turn ends with its task open, the end of that turn sees to it that its superior learns why (see `asterism-roles`).
 
 ```bash
 asterism monitor status    # is it running, is the automatic start on, is there work

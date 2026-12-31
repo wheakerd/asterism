@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -26,6 +27,10 @@ def _context(event: str, text: str) -> None:
 
 
 REGISTRATION_WAIT_SECONDS = 15    # how long the mail waiter waits for session-start, which runs beside it
+BUSY_PROBE_SECONDS = 15           # how long mail may wait for a session the registry calls busy before the mail
+                                  # waiter asks `claude agents --json` whether its turn is really still running
+REFUSALS_KEPT = 8                 # how many refused tool calls of a session are kept for its superior
+SAID_CHARS = 1500                 # how much of a session's last message its superior is told
 
 
 def _identify(root, data):
@@ -66,13 +71,20 @@ def _moved_from():
     return moved if isinstance(moved, str) and moved else None
 
 
-def _claim_assigned(root, position, sid):
+def _claim_assigned(root, position, sid, how):
+    """Claim the mail the courier assigned to this session. `how` says where the session gets it: at its
+    start, with a prompt, between two tool calls, at the end of its turn, or from its mail waiter. New mail
+    is something to go on with, so what was said to a session that had nothing to go on with (the nudge)
+    is over."""
     out = []
     for m in mailbox.listing(root, position, "new"):
         if m["to"].get("session") == sid:
             c = mailbox.claim(root, m, sid)
             if c:
                 out.append(c)
+                registry.journal(root, "claim", mail=c["id"], session=sid, position=position, how=how)
+    if out and (registry.get(root, sid) or {}).get("nudge"):
+        registry.set_fields(root, sid, nudge=None)
     return out
 
 
@@ -102,9 +114,10 @@ def brief(root, position: str, sid: str, source: str) -> str:
             lines.append("  - %s: %s (%d sessions in service, limit %s)"
                          % (k.name, k.duty, n, k.cap if k.cap is not None else "none"))
     lines.append("Mail only goes between direct superiors and subordinates. Send: `asterism mail send --to "
-                 "<position> --subject <subject> --body-file <file>`. Reply to the superior: `asterism mail reply "
-                 "<mail id> --body-file <file>`. Open tasks: `asterism mail open`. The asterism-* skills describe "
-                 "each feature.")
+                 "<position> --subject <subject> --body \"<text>\"`. Reply to the superior: `asterism mail reply "
+                 "<mail id> --body \"<text>\"`. The text goes into the command itself; `--body-file <file>` reads "
+                 "a longer one from a file. %s What has arrived so far: `asterism mail inbox`. Open tasks: "
+                 "`asterism mail open`. The asterism-* skills describe each feature." % mailbox.AFTER_SENDING)
     tasks = mailbox.open_tasks(root, position, sid)
     if tasks:
         lines.append("Open tasks (full text with `asterism mail show <id>`):")
@@ -138,15 +151,28 @@ def brief(root, position: str, sid: str, source: str) -> str:
     elif source == "compact":
         lines.append("This session has just been compacted. Under the workflow's rules it retires once the tasks "
                      "it holds are finished, and it takes no new ones.")
+    if position != core.ASSISTANT and (registry.get(root, sid) or {}).get("launcher") in launchers.NAMES:
+        lines.append(ENDS_WITH_IT)
     if position != core.ASSISTANT and _unattended(root, registry.get(root, sid)):
         lines.append(UNATTENDED_BRIEF % (pos.parent or "the superior"))
     return "\n".join(lines)
 
 
+# Said to a session that scripts start and close (docs/design.md 3.5).
+ENDS_WITH_IT = ("A background command this session starts ends with the session, which is closed when its work is "
+                "over. What has to keep running after it (a server another position will use) has to be started "
+                "detached, `nohup setsid <command> >/dev/null 2>&1 &`, and named in the reply.")
+
+
 UNATTENDED_BRIEF = ("This session runs unattended: nobody is there to answer a permission prompt, so a tool call "
                     "that would need approval is refused instead of asked, and nothing waits. When that happens, "
                     "go on without it if the task can be done another way. If it cannot, tell the superior "
-                    "position (%s) by mail exactly what is needed: the tool, the exact command or path, and why.")
+                    "position (%s) by mail exactly what is needed: the tool, the exact command or path, and why. "
+                    "That mail is never refused: `asterism` commands are allowed in this session, and the text "
+                    "goes into the command itself (`asterism mail reply <task id> --body \"<text>\"`), so no file "
+                    "has to be written for it. This session has no user. Where a refusal says to tell the user, "
+                    "or to stop, that means: tell the superior by mail. Writing that mail is not a retry of the "
+                    "refused call, and nobody reads what is only written in this conversation.")
 
 
 def _unattended(root, rec) -> bool:
@@ -165,7 +191,13 @@ def session_start(root, data) -> int:
     job = _job_id()
     fields = {"state": "live", "pid": pid, "cwd": data.get("cwd"),
               "transcript": data.get("transcript_path"), "kind": "background" if job else "interactive",
-              "pending": False, "closed_reason": None, "close_id": None, "closing_ts": None, "waking": None}
+              "pending": False, "closed_reason": None, "close_id": None, "closing_ts": None, "waking": None,
+              # the session's own job directory, as its own environment names it: what is left of the session
+              # when it is closed is found by it (launchers.reap)
+              "job_dir": os.environ.get("CLAUDE_JOB_DIR") or None,
+              # The session is here: whatever resume was tried before, it came back (launchers._resume_failed).
+              "resume_failures": 0, "resume_copy": None, "failed_before": None, "resuming": None,
+              "stopping": None, "nudge": None}
     token, moved_from = os.environ.get("ASTERISM_SPAWN"), None
     if rec is not None and token and job:
         # A session the registry knows, running a spawn it does not know it for: Claude Code continued an
@@ -244,7 +276,7 @@ def session_start(root, data) -> int:
     except core.AsterismError:
         pass
     text = brief(root, position, sid, source)
-    mails = _claim_assigned(root, position, sid)
+    mails = _claim_assigned(root, position, sid, "start")
     if mails:
         text += "\n\nNew Asterism mail:\n\n" + "\n\n".join(mailbox.render(m) for m in mails)
     _context("SessionStart", text)
@@ -308,8 +340,8 @@ def prompt_submit(root, data) -> int:
         registry.take_up(root, sid, activity="busy")
     elif rec.get("state") == "closed":
         registry.set_fields(root, sid, state="live", activity="busy", closed_reason=None)   # evidently running
-    registry.set_fields(root, sid, activity="busy")
-    mails = _claim_assigned(root, position, sid)
+    registry.set_fields(root, sid, activity="busy", nudge=None)      # a prompt is something to go on with
+    mails = _claim_assigned(root, position, sid, "prompt")
     if mails:
         _context("UserPromptSubmit", "New Asterism mail:\n\n" + "\n\n".join(mailbox.render(m) for m in mails))
     return 0
@@ -340,15 +372,17 @@ def stop(root, data) -> int:
         courier.route_all(root, self_sid=sid)
     except core.AsterismError:
         pass
-    close, close_id = False, None
+    close, close_id, tasks = False, None, []
     # What follows is decided under the courier's lock. Mail is assigned to this session either before this
     # point, and then it is claimed here and the session goes on, or after it, and then the courier sees
     # what was decided here: a session that is `closing` gets no mail (docs/design.md 3.5).
     with core.locked(core.state(root) / "route"):
-        mails = _claim_assigned(root, position, sid)
+        mails = _claim_assigned(root, position, sid, "stop")
         now = registry.get(root, sid) or rec
-        if mails or is_assistant or now.get("activity") == "busy" or mailbox.open_tasks(root, position, sid):
-            pass      # mail to go on with; the user's session; its waiter just woke it; or a task is not over
+        if mails or is_assistant or now.get("activity") == "busy":
+            pass      # mail to go on with; the user's session; or its waiter just woke it
+        elif mailbox.open_tasks(root, position, sid):
+            tasks = mailbox.open_tasks(root, position, sid)      # a task is not over: see _idle_with_task
         else:
             scripted = rec.get("launcher") in launchers.NAMES     # scripts never close a session the user opened
             if rec.get("retiring"):
@@ -368,8 +402,93 @@ def stop(root, data) -> int:
         return 0
     if is_assistant:
         return _assistant_turn_end(root, cfg, sid, rec, tokens, pct, over)
+    if tasks:
+        return _idle_with_task(root, sid, position, registry.get(root, sid) or rec, tasks, data)
     if close:
         launchers.schedule_close(root, sid, close_id)     # outside the lock: the close ends with a delivery pass
+    return 0
+
+
+def _refused(rows) -> str:
+    return "\n".join("  - %s: %s (%s)" % (r.get("tool"), r.get("what") or "(no command or path on record)",
+                                          r.get("how")) for r in rows)
+
+
+def _idle_with_task(root, sid, position, rec, tasks, data) -> int:
+    """The turn of a position session has ended while it holds a task it has not answered.
+
+    That is in order while something is on its way to it: the reply to a task it sent, or the end of a
+    background command it started (Claude Code wakes the session then; the Stop hook's input lists those as
+    `background_tasks`). With neither, nothing will ever wake it, and what it wrote in its own conversation
+    is read by nobody: its superior only gets mail. This is how a session that was refused a tool call left
+    its task open in the real-session runs (docs/design.md 9.4). A task must not stay open silently:
+
+      1. Once, the session is told so, with the exact command, and its turn goes on (`decision: "block"`).
+      2. When its turn ends again in the same way and it wrote nothing to its superior, the superior is told
+         by a notice: which task, what the session was refused, as the journal has it, and the last thing
+         the session said. Nothing depends on the model for that.
+
+    New mail, or a prompt, starts this over (_claim_assigned, prompt_submit)."""
+    if rec.get("launcher") not in launchers.NAMES:
+        return 0                                  # a session the user opened: the user is there
+    if mailbox.sent_open(root, position, sid) or data.get("background_tasks") or data.get("session_crons"):
+        return 0                                  # a reply, or the end of its own background work, wakes it
+    tbl = table_mod.load(root)
+    pos = tbl.positions.get(position)
+    task = tasks[0]
+    sender = (task.get("from") or {}).get("position")
+    boss = sender if sender in tbl.positions and sender != core.HR else (pos.parent if pos else None)
+    nudge, refused = dict(rec.get("nudge") or {}), list(rec.get("refusals") or [])
+    if not nudge.get("asked"):
+        registry.set_fields(root, sid, nudge={"asked": core.iso()}, activity="busy")
+        registry.journal(root, "nudge", session=sid, position=position, task=task["id"], refusals=len(refused))
+        _out({"decision": "block", "reason":
+              "This turn is ending while task %s (\"%s\", from %s) is still open, and nothing is on its way to "
+              "this session: it has no task out with another position and no background command running. "
+              "Nothing wakes a session in that state, and what is written in this conversation is read by "
+              "nobody: the superior position only gets mail.%s\n\nWhichever applies:\n"
+              "- The task is done, or it cannot be done: `asterism mail reply %s --body \"<text>\"`, with the "
+              "result, or with exactly what is missing (the tool, the exact command or path, and why). A "
+              "question for the superior goes into the same reply. That reply is mail: `asterism` commands "
+              "are allowed in this session, and writing it is not a retry of anything that was refused.\n"
+              "- Part of the work belongs to a subordinate position: send it there, then end the turn.\n\n"
+              "If the turn ends again with none of these, %s is told by a notice what this session was "
+              "refused and what it said last."
+              % (task["id"], task.get("subject"), sender or "the superior",
+                 "\nRefused in this session so far:\n" + _refused(refused) if refused else "",
+                 task["id"], boss or "the superior")})
+        return 0
+    if nudge.get("told"):
+        return 0
+    if nudge.get("wrote") or not boss or boss == core.USER:
+        registry.set_fields(root, sid, nudge=dict(nudge, told="by itself"), refusals=[])
+        return 0                                  # it wrote to its superior itself after it was asked
+    said = " ".join(str(data.get("last_assistant_message") or "").split())
+    body = ("Session %s of position %s ended its turn twice without answering task %s (\"%s\") and without "
+            "writing to you. Nothing is on its way to it, so it stays idle with the task open until it gets "
+            "mail.\n\n%s%s"
+            "The task stays with that session. A notice sent to it tells it how to go on: `asterism mail send "
+            "--to %s --session %s --type notice --subject <subject> --body \"<text>\"`. If it needs a tool call "
+            "allowed, that is the user's decision: pass the request up as it is, and the user adds an allow rule "
+            "to .asterism/claude-settings.json. Nothing was granted by this notice."
+            % (sid, position, task["id"], task.get("subject"),
+               "Tool calls it was refused (it runs unattended; what would need an approval is refused, not "
+               "asked):\n%s\n\n" % _refused(refused) if refused else "",
+               "The last thing it said in its own conversation:\n  %s%s\n\n"
+               % (said[:SAID_CHARS], " [...]" if len(said) > SAID_CHARS else "") if said else "",
+               position, sid))
+    try:
+        notice = mailbox.send(root, core.HR, None, boss, "A task is open and its session waits for nothing: %s"
+                              % position, body, type="notice", affinity=(task.get("from") or {}).get("session"))
+    except core.AsterismError:
+        return 0
+    registry.set_fields(root, sid, nudge=dict(nudge, told=core.iso()), refusals=[])
+    registry.journal(root, "stuck-reported", session=sid, position=position, task=task["id"], to=boss,
+                     mail=notice["id"], refusals=len(refused))
+    try:
+        courier.route_all(root, self_sid=sid)
+    except core.AsterismError:
+        pass
     return 0
 
 
@@ -432,6 +551,19 @@ def wait_mail(root, data) -> int:
         """Whether session-start has registered this very process: the record is there, and it is not the
         one a stopped process left behind."""
         return bool(r) and (r.get("state") not in ("closed", "starting") or r.get("pid") == me)
+    def _turn_over(session, now):
+        """Whether a session the registry calls busy has in fact ended its turn. The registry learns that
+        from the Stop hook, which does not run when a turn is interrupted or ends with an API error
+        [docs: hooks]. So when mail has waited BUSY_PROBE_SECONDS for a busy session, `claude agents --json`
+        is asked, at most that often: `status: idle` means no turn is running."""
+        nonlocal waiting_since, probed
+        if waiting_since is None:
+            waiting_since = now
+        if now - waiting_since < BUSY_PROBE_SECONDS or now - probed < BUSY_PROBE_SECONDS:
+            return False
+        probed = now
+        return (launchers.agents().get(session) or {}).get("status") == "idle"
+
     while not registered(rec) and sid and time.time() < deadline:
         # At SessionStart this hook runs beside session-start, which registers the session (a background
         # session only gets its place in the registry there, and a session that was stopped and is back is
@@ -450,7 +582,7 @@ def wait_mail(root, data) -> int:
             return 0                              # this session already has a mail waiter
         core.write_json(marker, {"pid": os.getpid(), "started": core.iso()})
     deadline = time.time() + float(cfg["wait_max_seconds"])
-    previous = None
+    previous, waiting_since, probed = None, None, 0.0
     try:
         # The waiter is stopped with its session. Leave on SIGTERM the way a timeout does, so that the marker
         # goes; a waiter that is killed outright leaves it to `hr sync`.
@@ -462,7 +594,16 @@ def wait_mail(root, data) -> int:
             rec = registry.get(root, sid)
             if not rec or rec.get("state") in ("closing", "closed", "retired"):
                 return 0
-            if any(m["to"].get("session") == sid for m in mailbox.listing(root, position, "new")):
+            if not any(m["to"].get("session") == sid for m in mailbox.listing(root, position, "new")):
+                waiting_since = None
+            elif rec.get("activity") == "busy" and not _turn_over(sid, time.time()):
+                # A turn is running. This waiter wakes an idle session; what it hands over mid-turn, Claude
+                # Code holds back until the turn has ended, and until then the mail would be claimed and seen
+                # by nobody (in the real-session run a reply waited nine minutes that way, docs/design.md
+                # 9.4). The mail stays where the running turn finds it: the PostToolBatch hook hands it over
+                # between two tool calls, the Stop hook when the turn ends, and `asterism mail inbox` shows it.
+                pass
+            else:
                 # Claimed under the courier's lock, like the decision of the Stop hook that runs beside this
                 # waiter: either the session is closing by now and the mail stays for the close to deliver,
                 # or the session is marked busy here and that hook leaves it open.
@@ -470,7 +611,7 @@ def wait_mail(root, data) -> int:
                     rec = registry.get(root, sid)
                     if not rec or rec.get("state") in ("closing", "closed", "retired"):
                         return 0
-                    mails = _claim_assigned(root, position, sid)
+                    mails = _claim_assigned(root, position, sid, "waiter")
                     if mails:
                         registry.set_fields(root, sid, activity="busy")
                 if mails:
@@ -520,8 +661,11 @@ def session_end(root, data) -> int:
     # retired), that reason stays; what Claude Code says about the end of the process is `end_reason`.
     # /clear is the exception: the session that follows in the same process is found through it.
     kept = rec.get("state") in ("closing", "closed", "retired") and rec.get("closed_reason")
-    if reason == "clear" or not kept:
+    if rec.get("stopping") and reason != "clear":
+        fields["closed_reason"] = rec["stopping"]   # scripts stopped it, and said why before they did
+    elif reason == "clear" or not kept:
         fields["closed_reason"] = reason
+    fields["stopping"] = None
     if rec.get("state") != "retired":
         fields["state"] = "closed"
     if reason != "clear":
@@ -555,24 +699,166 @@ def permission_request(root, data) -> int:
     pos = table_mod.load(root).positions.get(position)
     boss = pos.parent if pos and pos.parent and pos.parent != core.USER else None
     tool = str(data.get("tool_name") or "this tool")
-    told = ("`asterism mail send --to %s --subject <subject> --body-file <file>`, or in the reply to the task"
-            % boss if boss else "the reply to the task")
+    tasks = mailbox.open_tasks(root, position, rec.get("id") or sid or "")
+    reply = "`asterism mail reply %s --body \"<text>\"`" % (tasks[0]["id"] if len(tasks) == 1 else "<task id>")
+    told = ("%s, or `asterism mail send --to %s --subject <subject> --body \"<text>\"`" % (reply, boss)
+            if boss else reply)
     _out({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
         "behavior": "deny",
         "message": "Refused, not asked: this session of the Asterism position \"%s\" runs unattended, and nobody "
                    "is there to approve this use of %s. Do not wait for an approval and do not repeat the same "
                    "call. Go on without it if the task can be done another way. If it cannot, tell your "
-                   "superior by mail exactly what you need (the tool, the exact command or path, and why): %s."
+                   "superior by mail exactly what you need (the tool, the exact command or path, and why): %s. "
+                   "That mail is not refused: `asterism` commands are allowed in this session. Put the text "
+                   "into the command itself; writing a file for it first would need an approval too. Telling "
+                   "the superior is not a retry of the refused call. This session has no user: where a refusal "
+                   "says to tell the user, or to stop, the superior is who is told, by mail, and what is only "
+                   "written in this conversation is read by nobody."
                    % (position, tool, told)}}})
-    what = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
-    what = what.get("command") or what.get("file_path") or what.get("url") or ""
-    registry.journal(root, "permission-refused", session=sid, position=position, tool=tool, what=str(what)[:120])
+    what = _what(data)
+    registry.journal(root, "permission-refused", session=sid, position=position, tool=tool, what=what)
+    _refusal(root, rec.get("id") or sid, tool, what, "refused instead of a permission prompt")
+    return 0
+
+
+def _what(data) -> str:
+    """What a tool call was about, for the journal and for the session's superior: the command, path or
+    address in its input, cut short."""
+    given = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    return " ".join(str(given.get("command") or given.get("file_path") or given.get("url") or "").split())[:240]
+
+
+def _refusal(root, sid, tool, what, how) -> None:
+    """Keep what a position session was refused until it has reached the session's superior: in the reply or
+    mail the session writes itself, or in the notice the Stop hook sends for it (_idle_with_task)."""
+    def fn(s):
+        s["refusals"] = (list(s.get("refusals") or []) + [{"tool": tool, "what": what, "how": how,
+                                                         "at": core.iso()}])[-REFUSALS_KEPT:]
+    registry.change(root, sid, fn)
+
+
+def permission_denied(root, data) -> int:
+    """PermissionDenied: auto mode's classifier denied a tool call [docs: hooks]. No prompt was involved, so
+    the PermissionRequest hook never saw the call, and in auto mode, the default, this is how a position
+    session is refused. The denial stands; this only records it, so that the session's superior learns what
+    it was when the session itself does not say (_idle_with_task). A session the user opened is left alone."""
+    sid, position, rec = _identify(root, data)
+    if not rec or rec.get("launcher") not in launchers.NAMES or position == core.ASSISTANT:
+        return 0
+    tool, what = str(data.get("tool_name") or "a tool"), _what(data)
+    why = " ".join(str(data.get("reason") or "").split())[:160]
+    registry.journal(root, "permission-denied", session=sid, position=position, tool=tool, what=what, reason=why)
+    _refusal(root, sid, tool, what, "denied by auto mode%s" % (": %s" % why if why else ""))
+    return 0
+
+
+# ---- waiting for mail inside a command ---------------------------------------------
+
+_WORD = r"(?<![\w./-])%s(?![\w-])"
+_MAIL = re.compile(_WORD % r"asterism\s+(?:mail|whoami|hr)" + r"|\.asterism/mail")
+_PAUSE = re.compile(_WORD % r"(?:sleep|usleep|inotifywait|watch)" + r"|\bsleep\s*\(|" + _WORD % r"tail\s+-\w*[fF]")
+# `while read ...; do` goes through lines it is given and waits for nothing
+_UNTIL = re.compile(_WORD % r"(?:while|until)" + r"(?!\s+(?:IFS=\S*\s+)?read(?![\w-]))[^\n]*?[;\n]\s*do(?![\w-])",
+                    re.S)
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1.*?^\s*\2\s*$", re.S | re.M)
+_QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|'[^']*'")
+_SLEEP = re.compile(r"^(?:sleep|usleep)\s+([0-9]*\.?[0-9]+)([smhd]?)$")
+_FILLER = re.compile(r"^(?:echo|printf|true|:|date)(?:\s.*)?$")
+BARE_SLEEP_SECONDS = 5            # a command that only sleeps this long, or longer, is a wait
+
+
+def waits_for_mail(command: str, awaiting: bool):
+    """Why a Bash command is a wait for mail, as a short phrase, or None when it is not one.
+
+      - It pauses or loops (`sleep`, `watch`, `inotifywait`, `tail -f`, `while`, `until`) and reads the
+        mailbox (`asterism mail`, `asterism whoami`, `asterism hr`, or the files under `.asterism/mail`).
+      - It does nothing but sleep, for BARE_SLEEP_SECONDS or longer, while the session has a task out with
+        another position (awaiting).
+
+    Three of four position sessions in the real-session run waited in loops of the first kind, for 550
+    seconds each and one for an hour in the background (docs/design.md 9.4). A `for` loop over mail IDs is
+    not a wait, neither is `while read id; do ...; done` over a list of them, and neither is a pause in a
+    command that has nothing to do with mail. The words are looked
+    for where the shell reads them as commands: the text a command only carries, in quotes or in a here
+    document, is not read, so a mail body may say "sleep" or "while"."""
+    text = _HEREDOC.sub("", command or "")
+    words = _QUOTED.sub('""', text)
+    if _MAIL.search(text) and (_PAUSE.search(words) or _UNTIL.search(words)):
+        return "it pauses or loops around the mailbox"
+    if not awaiting:
+        return None
+    total, slept = 0.0, False
+    for part in re.split(r"[;\n&|]+", text):
+        part = part.strip()
+        if not part:
+            continue
+        m = _SLEEP.match(part)
+        if m:
+            slept = True
+            total += float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+        elif not _FILLER.match(part):
+            return None
+    if slept and total >= BARE_SLEEP_SECONDS:
+        return "it only sleeps while a task is out with another position"
+    return None
+
+
+def pre_tool(root, data) -> int:
+    """PreToolUse, for the Bash tool: a command that waits for mail is refused, and the refusal says what
+    works instead. Mail reaches a session at the end of its turn or between two tool calls and never while
+    a command runs, so such a command only holds the reply back until it has finished, and a watcher left
+    in the background keeps a process going for nothing until the session is closed. Nothing else is decided here: no output is no
+    decision, and the call goes through Claude Code's permission flow as it always does."""
+    if data.get("tool_name") not in (None, "Bash"):
+        return 0
+    given = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    command = str(given.get("command") or "")
+    if not (_PAUSE.search(command) or _UNTIL.search(command)):
+        return 0                                  # nothing in it can wait: no need to know who is asking
+    sid, position, rec = _identify(root, data)
+    if not rec or rec.get("state") == "retired":
+        return 0
+    why = waits_for_mail(command, bool(mailbox.sent_open(root, position, sid)))
+    if not why:
+        return 0
+    _out({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+          "permissionDecisionReason":
+              "Not run: this command waits for Asterism mail (%s), and waiting inside a command cannot work. "
+              "Mail reaches this session at the end of its turn or between two tool calls, never while a "
+              "command runs, so a loop or a sleep only holds the reply back until it has finished, and a "
+              "watcher left in the background is ended with the session. Nothing is lost by not waiting: "
+              "when the work is with another position, end the turn now. The reply is delivered into this "
+              "session by itself and wakes it. `asterism mail inbox` shows what has arrived so far." % why}})
+    registry.journal(root, "wait-refused", session=sid, position=position, why=why,
+                     what=" ".join(command.split())[:200], background=bool(given.get("run_in_background")))
+    return 0
+
+
+def tool_batch(root, data) -> int:
+    """PostToolBatch: every tool call of a batch has resolved, and the next request to the model has not
+    been sent [docs: hooks]. Mail that was assigned to this session while its turn was running is handed
+    over here, as context beside the tool results, instead of waiting for the end of the turn."""
+    sid, position, rec = _identify(root, data)
+    if not rec or rec.get("state") in ("closing", "closed", "retired") or assistant.handing_over(rec):
+        return 0
+    if not any(m["to"].get("session") == sid for m in mailbox.listing(root, position, "new")):
+        return 0
+    with core.locked(core.state(root) / "route"):
+        rec = registry.get(root, sid)
+        if not rec or rec.get("state") in ("closing", "closed", "retired") or assistant.handing_over(rec):
+            return 0
+        mails = _claim_assigned(root, position, sid, "tool-batch")
+    if mails:
+        registry.set_fields(root, sid, activity="busy")
+        _context("PostToolBatch", "New Asterism mail arrived while this turn was running:\n\n"
+                 + "\n\n".join(mailbox.render(m) for m in mails))
     return 0
 
 
 HANDLERS = {"session-start": session_start, "prompt-submit": prompt_submit, "stop": stop,
             "wait-mail": wait_mail, "pre-compact": pre_compact, "session-end": session_end,
-            "permission-request": permission_request}
+            "permission-request": permission_request, "permission-denied": permission_denied,
+            "pre-tool": pre_tool, "tool-batch": tool_batch}
 
 
 def main(event: str, stdin=None) -> int:

@@ -31,6 +31,8 @@ import time
 from . import core, issue, launchers, mailbox, registry, table as table_mod
 
 SYNC_SECONDS = 30                 # how often the monitor runs `hr sync`
+SYNC_STARTING_SECONDS = 5         # and how often while a session scripts started has not shown up yet: whether
+                                  # its job failed is read from `claude agents --json` (docs/design.md 3.7)
 _in_monitor = False               # set in the monitor's own process: it does not start another one
 
 
@@ -354,7 +356,9 @@ def has_work(root) -> bool:
 
 def start_monitor(root, auto=False):
     """Start the monitor as a process of its own, detached from this one. Returns its pid."""
-    env = dict(os.environ, ASTERISM_ROOT=str(root), PYTHONPATH=str(core.PACKAGE_ROOT / "lib"))
+    # The monitor is not part of the session whose hook or command starts it: it carries none of that
+    # session's marks, and closing that session does not end it (core.clean_env, launchers.reap).
+    env = dict(core.clean_env(), ASTERISM_ROOT=str(root), PYTHONPATH=str(core.PACKAGE_ROOT / "lib"))
     with open(core.run_dir(root) / "monitor.log", "a") as log:
         p = subprocess.Popen([sys.executable, "-m", "asterism", "monitor", "run"] + (["--auto"] if auto else []),
                              env=env, cwd=str(root), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
@@ -376,12 +380,11 @@ def ensure_monitor(root) -> bool:
     if not has_work(root):
         return False
     try:
-        pid = start_monitor(root, auto=True)
+        start_monitor(root, auto=True)
     except OSError as e:
         registry.journal(root, "monitor-error", error="could not start the monitor: %s" % type(e).__name__)
         return False
-    registry.journal(root, "monitor-started", pid=pid, auto=True)
-    return True
+    return True                                  # the monitor journals its own start, once it holds the lock
 
 
 def monitor_loop(root, once=False, ticks=None, auto=False) -> int:
@@ -405,6 +408,9 @@ def monitor_loop(root, once=False, ticks=None, auto=False) -> int:
                                      % (core.read_json(_pidfile(root)) or {}).get("pid"))
         core.write_json(_pidfile(root), {"pid": os.getpid(), "started": core.iso(), "auto": bool(auto)})
         _in_monitor = True
+        # Journaled here, by the one that got the lock. Two starts at the same moment (a command and a hook)
+        # used to leave two lines, although only one monitor ran.
+        registry.journal(root, "monitor-started", pid=os.getpid(), auto=bool(auto))
     stop = {"flag": False}
 
     def on_signal(*_):
@@ -418,7 +424,9 @@ def monitor_loop(root, once=False, ticks=None, auto=False) -> int:
     try:
         while not stop["flag"]:
             try:
-                if once or core.now_ts() - last_sync >= SYNC_SECONDS:
+                starting = any(s.get("launcher") in launchers.NAMES
+                               for s in registry.sessions(root, states=("starting",)))
+                if once or core.now_ts() - last_sync >= (SYNC_STARTING_SECONDS if starting else SYNC_SECONDS):
                     hr.sync(root)
                     last_sync = core.now_ts()
                 sweep_acks(root)

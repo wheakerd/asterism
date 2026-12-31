@@ -26,7 +26,7 @@ Retired and retiring sessions get no new mail. Neither does a session that is `c
 
 | State of the session | What happens |
 | --- | --- |
-| busy | the mail is assigned, and the Stop hook hands it over when the turn ends |
+| busy | the mail is assigned, and the session gets it between two tool calls (the PostToolBatch hook) or when its turn ends (the Stop hook). Its mail waiter leaves a running turn alone: what it handed over mid-turn would be held back until the turn has ended |
 | idle, with a mail waiter | the waiter claims the mail and wakes the session |
 | idle, without a mail waiter | in a tab the `orca-tab` launcher created: `orca orchestration send`; a background session is stopped and resumed with the mail |
 | closing | the mail waits for the close, then the closed session is resumed with it, or another session takes it |
@@ -47,4 +47,8 @@ The journal is `.asterism/journal.jsonl`; every delivery has an entry. Mail that
 
 Mail that was delivered but never acknowledged is requeued after `ack_timeout_seconds`. After `max_attempts` deliveries the courier gives up and notifies the sending position. Both values are in `.asterism/config.json`.
 
-When a session cannot be started or resumed, the mail waits in the mailbox and `asterism mail send` says why. The courier tries again after a growing wait and keeps trying for as long as mail waits; nobody has to start it again. The assistant is told once. `asterism session retry <position>` only makes the next try happen now. See `asterism-sessions`.
+When a session cannot be started or resumed, the mail waits in the mailbox and `asterism mail send` says why. The courier tries again after a growing wait and keeps trying for as long as mail waits; nobody has to start it again. The assistant is told once. `asterism session retry <position>` only makes the next try happen now. A delivery to a session that never started, or never came back, is not counted against `max_attempts`. See `asterism-sessions`.
+
+## A task that is open and waits for nothing
+
+A position session whose turn ends with a task open, no task out with a subordinate and no background command running would never be woken again. It is told so once and its turn goes on. If it ends the same way again without writing to its superior, hr sends the superior a notice: the task, the tool calls the session was refused, and the last thing it said. `asterism mail send --to <position> --session <session ID> --type notice ...` answers that very session.

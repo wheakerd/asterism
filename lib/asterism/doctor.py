@@ -215,7 +215,7 @@ def _claude() -> dict:
     if path is None:
         return _item("environment", "claude", name, MISSING, "`%s` was not found" % cmd,
                      fix="Install Claude Code %s or later and make sure `claude` is on PATH." % need)
-    rc, out, _ = core.run_cmd([path, "--version"], timeout=20)
+    rc, out, _ = core.run_cmd([path, "--version"], timeout=20, env=core.clean_env())
     found = re.match(r"\s*(\d+)\.(\d+)\.(\d+)", out or "") if rc == 0 else None
     if found is None:
         return _item("environment", "claude", name, MISSING,
@@ -616,8 +616,8 @@ def _fallback(root, uses, cfg) -> dict:
     """What starts a position's sessions when its own launcher cannot here (docs/design.md 3.7)."""
     name = "Launcher fallback"
     others = sorted(n for n in (uses or {}) if n != "claude-bg")
-    causes = ("Orca does not know the project as a workspace, or Orca or tmux is missing or not running. An "
-              "untrusted workspace has no fallback: only you can accept the trust prompt.")
+    causes = ("Orca knows no workspace that is the project or contains it, or Orca or tmux is missing or not "
+              "running. An untrusted workspace has no fallback: only you can accept the trust prompt.")
     if cfg.get("launcher_fallback") == "none":
         if not others:
             return _item("project", "launcher-fallback", name, READY,
@@ -651,9 +651,10 @@ def _unattended(root, cfg) -> dict:
                      "refused, not asked (%s): a position session never waits at a permission prompt" % said,
                      required=False,
                      note="A call that would prompt is refused, and the session is told to go on without it or "
-                          "to tell its superior by mail what it needs. Nothing is granted by this. The assistant "
-                          "and every session you open yourself keep their prompts. Whether Claude Code applies "
-                          "it in a background session was not verified with a real session.")
+                          "to tell its superior by mail what it needs; when it does neither, its superior is "
+                          "told for it. Nothing is granted by this. The assistant and every session you open "
+                          "yourself keep their prompts. Measured with real background sessions on Claude Code "
+                          "2.1.352 (docs/design.md 9.4).")
     return _item("project", "unattended-prompts", name, WARNING,
                  "asked (%s): a position session waits at a permission prompt until somebody answers" % said,
                  required=False,
@@ -665,20 +666,22 @@ def _unattended(root, cfg) -> dict:
 
 
 def _orca_workspace(root, uses):
-    """The orca-tab launcher needs the project to be a workspace Orca knows. Only the Orca CLI can tell,
-    and doctor never executes it, so this is a warning that says so, never ready. None when no position
-    opens in an Orca tab."""
+    """The orca-tab launcher opens its tab in a workspace Orca knows: the project itself, or the workspace
+    that contains it. Only the Orca CLI can tell whether there is one, and doctor never executes it, so this
+    is a warning that says so, never ready. None when no position opens in an Orca tab."""
     users = (uses or {}).get("orca-tab")
     if not users:
         return None
     return _item("project", "orca-workspace", "Orca workspace", WARNING,
-                 "not checked: whether Orca knows %s as a workspace" % root, required=False,
-                 note="The orca-tab launcher opens %s with `orca terminal create --worktree path:<project>`, "
-                      "which Orca refuses with `selector_not_found` for a project it does not know as a workspace. "
-                      "Only the Orca CLI can tell, and `doctor` never executes it." % ", ".join(users),
-                 fix="Look for the project in the workspaces Orca lists (`%s worktree ps --json`, run by you), "
-                     "and add it to Orca if it is absent. Or choose another launcher: claude-bg or tmux."
-                     % ORCA_IDE)
+                 "not checked: whether Orca knows a workspace that is %s or contains it" % root, required=False,
+                 note="The orca-tab launcher opens %s in an Orca tab: in the project when Orca knows it as a "
+                      "workspace, otherwise in the workspace that contains it, with the session started in the "
+                      "project folder. Orca answers `selector_not_found` when there is neither, and the session "
+                      "then starts with the fallback launcher. Only the Orca CLI can tell which it is, and "
+                      "`doctor` never executes it; the launcher asks it when it opens a tab." % ", ".join(users),
+                 fix="To see for yourself, run `%s worktree current` in the project folder: it names the "
+                     "workspace that contains it, or says that none does. Then add the project, or a folder "
+                     "above it, to Orca. Or choose another launcher: claude-bg or tmux." % ORCA_IDE)
 
 
 def _uses(root, tbl):

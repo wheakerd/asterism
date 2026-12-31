@@ -48,12 +48,15 @@ def waiting(entry: dict):
     the listing does not say that it waits.
 
     The listing has `state`, `status` and, when `status` is `waiting`, `waitingFor`, which names the open
-    prompt: one of the documented values in WAITING_FOR. A session is `blocked` also when it ended its turn
-    saying it could not go on, with no prompt anywhere (measured on Claude Code 2.1.352), so `blocked`
-    without `waitingFor` is never reported as a prompt: the sentence repeats what the listing says."""
+    prompt: one of the documented values in WAITING_FOR. Only that says that a session waits for a person.
+    The state `blocked` alone does not: a session that has had no turn yet is listed as `blocked` and `idle`,
+    and so is one whose turn a hook kept going and one that ended its turn with a question (measured on
+    Claude Code 2.1.352, docs/design.md 9.4). Until version 0.6.0 `blocked` alone was reported too, and
+    those notices said nothing anybody could act on. What becomes of a session that ended its turn with
+    its task open is the Stop hook's business (hooks._idle_with_task)."""
     state, status, what = entry.get("state"), entry.get("status"), entry.get("waitingFor")
     what = " ".join(what.split())[:200] if isinstance(what, str) else ""
-    if not (what or state == "blocked" or status == "waiting"):
+    if not (what or status == "waiting"):
         return None
     listed = " and ".join("%s `%s`" % (k, v) for k, v in (("state", state), ("status", status))
                           if isinstance(v, str) and v)
@@ -61,8 +64,7 @@ def waiting(entry: dict):
         meaning = WAITING_FOR.get(what)
         return ("`claude agents` lists it as waiting for: %s%s.%s"
                 % (what, " (%s)" % listed if listed else "", " That is: %s." % meaning if meaning else ""))
-    return ("`claude agents` lists it with %s and does not say what it waits for. A session that ended its turn "
-            "saying it could not go on is listed the same way, so it may or may not be at a prompt." % listed)
+    return "`claude agents` lists it with %s and does not say what it waits for." % listed
 
 
 def sync(root) -> list:
@@ -70,7 +72,12 @@ def sync(root) -> list:
     its spawn token gets its real ID; a spawn that never became a session is dropped and its mail requeued;
     a session whose process is gone is marked closed; a session whose scheduled close never ran is closed
     now; a session the listing shows as waiting is reported to its superior position, in the listing's own
-    terms. Files that sessions which are gone left in .asterism/run/ are removed."""
+    terms. Files that sessions which are gone left in .asterism/run/ are removed.
+
+    A session scripts started or resumed is `starting` until its own SessionStart arrives. Two things are
+    looked for meanwhile, because a launcher that reports success has shown nothing (docs/design.md 3.7):
+    a job Claude Code lists as failed, and a session that has a process and never sends its SessionStart,
+    which runs without the plugin's hooks and is stopped."""
     changes = list(assistant.handover_sweep(root))   # a handover whose process is gone is settled first
     live = registry.sessions(root, states=registry.RUNNING)
     if not live:
@@ -78,6 +85,7 @@ def sync(root) -> list:
         return changes
     seen = launchers.agents()
     tbl = table_mod.load(root)
+    every = None                                 # `claude agents --json --all`, read once when it is needed
     for s in live:
         if s.get("state") == "closing":
             # the process that was to close it is gone (it was killed, or the machine went down in between)
@@ -94,8 +102,21 @@ def sync(root) -> list:
                 changes.append({"session": s["id"], "change": "bound to its session ID"})
         sid, entry = s["id"], seen.get(s["id"])
         pid = s.get("pid") or (entry or {}).get("pid")
+        age = core.now_ts() - _ts(s.get("updated"))
+        if s.get("state") == "starting" and s.get("launcher") == "claude-bg" and s.get("position") != core.ASSISTANT:
+            # Only a background session: an interactive one that has not started may be waiting at the trust
+            # prompt in its tab or window, where somebody can answer it.
+            if every is None:
+                every = list(launchers.agents(True).values())
+            # A job that was listed as failed before this try began may still be listed so for a moment.
+            settled = not s.get("failed_before") or age >= launchers.FAILED_SETTLE_SECONDS
+            failed = launchers.failed_job(every, s) if settled else None
+            row = entry or launchers.locate(seen.values(), s.get("resume_copy") or s.get("handle"))
+            unhooked = bool(row) and core.pid_alive(row.get("pid")) and age >= launchers.UNHOOKED_SECONDS
+            if failed or unhooked:
+                changes.append(_did_not_start(root, s, failed, row))
+                continue
         if entry is None and not core.pid_alive(pid):
-            age = core.now_ts() - _ts(s.get("updated"))
             if s.get("state") == "starting" and age < launchers.NEVER_STARTED_SECONDS:
                 continue                        # just spawned, give it a moment
             if s.get("pending"):                # the launcher reported success, yet no session ever started
@@ -110,7 +131,9 @@ def sync(root) -> list:
                 assistant.handover_schedule(root, sid, hid, delay=0)
                 changes.append({"session": sid, "change": "closed; it goes on as a background session"})
                 continue
-            mailbox.release(root, s["position"], sid)      # what it never acknowledged goes back into the queue
+            # What it never acknowledged goes back into the queue. A session that was resumed and never came
+            # back was delivered nothing, so that try is not counted against the mail.
+            mailbox.release(root, s["position"], sid, refund=s.get("state") == "starting")
             launchers.forget_run_files(root, sid)
             registry.journal(root, "sync", session=sid, result="process gone, marked closed")
             changes.append({"session": sid, "change": "closed"})
@@ -142,6 +165,36 @@ def sync(root) -> list:
                 registry.set_fields(root, sid, **fields)
     launchers.sweep_run_files(root)
     return changes
+
+
+def _did_not_start(root, s: dict, failed, row=None) -> dict:
+    """A session scripts started or resumed that did not come to exist as a session of its position: Claude
+    Code lists its job as failed (`failed` is that row), or it has a process and never sent its SessionStart.
+    What runs is stopped, and nothing of it is left running; the mail it was to get goes back into the queue
+    without counting as a delivery. A spawn is dropped. A resume is counted against the session, which is
+    given up on after `spawn_max_attempts` tries (launchers._resume_failed). Neither is a problem in Asterism
+    itself, so nothing is recorded as one."""
+    sid, position, launcher = s["id"], s["position"], s.get("launcher")
+    cause = "job-failed" if failed else "no-hooks"
+    detail = " ".join(str((failed or {}).get("detail") or "").split())[:200]
+    stopped = None
+    if not failed:                               # what runs is the session, or the copy started in its place
+        running = dict(s, handle=(row or {}).get("id") or s.get("handle"), pid=(row or {}).get("pid") or s.get("pid"))
+        stopped, _ = launchers.close(root, running, reap_left=True)
+    registry.journal(root, "did-not-start", session=sid, position=position, launcher=launcher, cause=cause,
+                     detail=detail, stopped=stopped)
+    if not s.get("resuming"):                    # a spawn: it never was a session of its position
+        n = mailbox.release(root, position, sid, tasks=True, refund=True)
+        registry.remove(root, sid)
+        launchers.forget_run_files(root, sid, token=s.get("spawn") or sid)
+        registry.journal(root, "abandon", session=sid, position=position, launcher=launcher, requeued=n)
+        launchers.note_failure(root, position, launcher, cause, detail=detail)
+        return {"session": sid, "change": "did not start (%s); dropped, its mail requeued" % cause}
+    registry.closed(root, sid, "did not come back (%s)" % cause)
+    mailbox.release(root, position, sid, refund=True)
+    launchers.forget_run_files(root, sid)
+    launchers.never_resumed(root, s, cause, detail)
+    return {"session": sid, "change": "did not come back (%s)" % cause}
 
 
 def _ts(iso_text) -> float:

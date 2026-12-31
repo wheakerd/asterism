@@ -345,7 +345,7 @@ def closed(root, sid, reason: str):
             return None
         if s.get("state") != "retired":
             s["state"] = "closed"
-        s.update(activity="idle", pid=None, close_id=None, closing_ts=None, updated=core.iso(),
+        s.update(activity="idle", pid=None, close_id=None, closing_ts=None, stopping=None, updated=core.iso(),
                  closed_reason=s.get("closed_reason") or reason)
         return dict(s)
     return update(root, fn)

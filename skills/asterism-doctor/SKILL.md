@@ -26,7 +26,7 @@ Whether Orca or tmux is required depends on the project: only when a position's 
 Two checks are about what a script cannot do for the user:
 
 - **Workspace trust**, required. `claude --bg` refuses to start a session in a workspace that was never trusted. `doctor` reads the one key in Claude Code's own configuration file that records it, reports nothing else from that file and never writes it. It decides by Claude Code's documented rule. Inside a git repository the record of the repository root counts: a project in a subfolder of a trusted repository is covered, and a record for a folder above the repository is not enough. Outside a repository the project or any folder above it counts. `missing` means no record covers the project: the user has to run `claude` in the project once and accept the trust prompt. A file that cannot be read is a `warning`.
-- **Orca workspace**, listed only when a position opens in an Orca tab. The `orca-tab` launcher needs the project to be a workspace Orca knows. Only the Orca CLI can tell, and `doctor` never runs it, so this is always a `warning` that says it was not checked. It is never `ready`.
+- **Orca workspace**, listed only when a position opens in an Orca tab. The `orca-tab` launcher opens its tab in the Orca workspace that is the project or contains it, and falls back to a background session when there is none. Only the Orca CLI can tell, and `doctor` never runs it, so this is always a `warning` that says it was not checked. It is never `ready`. The user can see for themselves with `orca-ide worktree current` in the project folder.
 
 Two more say how the project is set up to run without anybody stepping in. Neither is ever required:
 
@@ -45,7 +45,7 @@ Report it to the user, or to your superior by mail, with the `fix:` lines as the
 
 - Something missing in the project (`.asterism/`, a configuration file, a mailbox): `asterism init --root <project root>` creates what is absent and overwrites nothing. You may run it.
 - A problem in the position table: see `asterism-positions`.
-- Anything outside the project is the user's decision: installing or updating a program, setting an environment variable such as `ORCA_CLI_COMMAND`, changing the machine, accepting the trust prompt, adding the project to Orca. Say what is missing and stop there. Never accept a trust prompt for the user and never edit Claude Code's configuration file.
+- Anything outside the project is the user's decision: installing or updating a program, setting an environment variable such as `ORCA_CLI_COMMAND`, changing the machine, accepting the trust prompt, adding the project or a folder above it to Orca. Say what is missing and stop there. Never accept a trust prompt for the user and never edit Claude Code's configuration file.
 
 ## What not to do
 

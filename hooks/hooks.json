@@ -50,6 +50,31 @@
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/asterism",
+            "args": ["hook", "pre-tool"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/asterism",
+            "args": ["hook", "tool-batch"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
     "PermissionRequest": [
       {
         "hooks": [
@@ -57,6 +82,18 @@
             "type": "command",
             "command": "${CLAUDE_PLUGIN_ROOT}/bin/asterism",
             "args": ["hook", "permission-request"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/asterism",
+            "args": ["hook", "permission-denied"],
             "timeout": 20
           }
         ]
