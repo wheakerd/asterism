@@ -31,7 +31,7 @@ Asterism 是一个 Claude Code 插件加一个独立可用的命令行工具 `as
 
 | 机制 | 不当主干的理由 |
 | --- | --- |
-| Orca orchestration（`orchestration send`、worker 树） | 信按 Run、Dispatch、终端句柄寻址，没有“岗位”这一层，“发到 `manager` 邮箱、由投递员挑一个空闲会话”的映射无论如何要自己做。worker 可以再起 helper，但嵌套有上限，具体数字在命令行帮助里查不到【未核实】，五级岗位用 worker 树表达不了。Orca 在需求里是可选的打开方式，主干不应该在 Orca 没开时就不能用 |
+| Orca orchestration（`orchestration send`、worker 树） | 信按 Run、Dispatch、终端句柄寻址，没有“岗位”这一层，“发到 `manager` 邮箱、由投递员挑一个空闲会话”的映射无论如何要自己做。Orca 1.4.326 自带的指南没有写 worker 再起 worker 的层数上限，这里的论证也不需要它：worker 树绑定在一个 Run 上，并且要求 Orca 开着。Orca 在需求里是可选的打开方式，主干不应该在 Orca 没开时就不能用 |
 | Orca 的 `orchestration worker-start` | 会把会话纳入 Orca 的 Run 和 Dispatch 体系，会话要按 Orca 的规矩回报，和岗位邮箱是两套 |
 | Claude Code 跨会话消息（`SendMessage`、`ListAgents`） | 是模型调用的工具，不是脚本接口；没有持久邮箱，收件会话不在就发不出去；长时间互相应答会被节流，之后要人工敲一句话才恢复【文档】。对无人值守的流程是硬伤 |
 | 直接写别的会话的收件 socket | 文档只描述了脚本往自己会话的 socket 发，消息行的格式没有公开【未核实】 |
@@ -327,7 +327,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 | 项 | 选择 | 理由 |
 | --- | --- | --- |
-| 语言 | Python 3，只用标准库，按 3.9 的语法写 | Fedora 和 RHEL 系默认都有 `python3`；JSON、文件锁、子进程、单元测试都在标准库里。bash 写带状态的逻辑容易出错，Go 和 Rust 要编译 |
+| 语言 | Python 3.9 或更高，只用标准库 | Fedora 和 RHEL 系默认都有 `python3`；JSON、文件锁、子进程、单元测试都在标准库里。bash 写带状态的逻辑容易出错，Go 和 Rust 要编译 |
 | 岗位表格式 | Markdown 表格 | 既是给人和智能体读的文档，又能按行解析。YAML 在标准库里没有解析器，`tomllib` 要 Python 3.11 以上 |
 | 入口 | `bin/asterism`（bash 包装） | 插件的 `bin/` 目录在插件启用时进入 Bash 工具的 `PATH`【文档】，会话里可以直接敲 `asterism`。claude.ai 不接受带 `bin/` 的插件，目前不打算发布到那里 |
 | 状态存放 | 目标项目根目录下的 `.asterism/` | 岗位表是项目级的，状态跟着项目走。目录里自带 `.gitignore`，忽略运行时状态，两个配置文件可以提交 |
@@ -352,11 +352,11 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | 8 | `SessionStart`（source 为 `compact`）能否重新注入岗位上下文？ | 机制成立【实测】：`/compact` 之后 `PreCompact` hook 运行了，完整的岗位说明作为附加上下文送达。防止任务跑偏的效果没有评估。 |
 | 9 | exec 形式的 hook 在真实会话里表现如何？ | 符合预期【实测】：七条 hook 命令全部以 `claude` 为直接父进程运行，中间没有 shell。 |
 | 10 | `/bg` 之后会话 ID 会不会变？ | 没有测试：需要用户亲手键入 `/bg`。 |
-| 11 | Python 3.9 到 3.11 和 3.14 | 没有运行；全部测试在 3.12、3.13、3.15 上跑过，其余只做了语法检查。 |
-| 12 | Orca worker 嵌套的上限 | 没有测试。它只影响 1.2 里的论证。 |
+| 11 | 在每个受支持的 Python 版本上都能运行吗？ | 能【实测，2026-12-31，GitHub Actions，ubuntu-24.04】：全部测试在 3.9、3.10、3.11、3.12、3.13、3.14、3.15 上通过，并且每个 pull request 都会在 CI 里跑一遍（`.github/workflows/tests.yml`）。测试用的是替身，所以这说明的是 Python 代码本身，不是真实会话。 |
+| 12 | Orca worker 嵌套的上限 | 不再需要：Orca 1.4.326 自带的指南没有写上限，1.2 的论证也不再依赖它。 |
 | 13 | 真实的 `gh issue create --repo ... --title ... --body-file -` 会怎样 | 没有运行：那会在公开仓库里真的提一个 Issue。 |
 | 14 | GitHub 怎么显示 `.github/ISSUE_TEMPLATE/problem-report.yml` | 符合设计【实测，2026-12-30】：选择页列出 "Problem report"；表单显示提醒、必填的报告栏和确认框，以及可选的描述。 |
-| 15 | `claude --version` 会不会发起网络请求？ | 没有跟踪；本机没有 `strace`。 |
+| 15 | `claude --version` 会不会发起网络请求？ | 不会【实测，2026-12-30】。把它放在单独的网络命名空间里运行，其中所有 IPv4、IPv6 地址都指向本机，并在 TCP 443、80、8080、53 和 UDP 53、443 上监听：它打印了版本号，运行期间和结束后十秒内都没有发起任何连接。同样的办法抓到了一条确实会联网的对照命令。 |
 | 16 | 11.2 里的智能体标志是否出现在每一种会话里，进程名是否是 `claude`？ | 后台会话和 Orca 标签页里的交互会话都成立【实测】：Bash 工具和 hook 里都有 `CLAUDECODE`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_PID`、`CLAUDE_CODE_SESSION_ID`；`CLAUDE_JOB_DIR` 只在后台会话里有；`CLAUDE_PLUGIN_ROOT` 和 `CLAUDE_PROJECT_DIR` 只在 hook 里有；进程名是 `claude`。tmux 里的会话和其他版本没有试。 |
 | 17 | 关于已记录问题的提示能否到达用户？ | 能【实测】。岗位说明里的那一行能到达模型；失败命令的标准错误能到达模型；失败 hook 的标准错误显示在用户界面上。 |
 | 18 | `asterism doctor` 读到的东西在拉起的会话里是否成立？ | 部分不成立【实测】。后台会话的环境来自 Claude Code 的后台守护进程，而不是运行 `claude --bg` 的那个 shell。在开发机上，每个后台会话带的都是另一个无关 Orca 终端的 `ORCA_TERMINAL_HANDLE` 和 `ORCA_WORKTREE_ID`（D2、D5）。 |

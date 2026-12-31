@@ -10,6 +10,8 @@
 
 [![Version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fwheakerd%2Fasterism%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=version&style=for-the-badge&color=0f766e)](.claude-plugin/plugin.json) [![Claude Code 2.1.345 or later](https://img.shields.io/badge/Claude%20Code-2.1.345%2B-6d28d9?style=for-the-badge)](#运行要求) [![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-0369a1?style=for-the-badge)](#运行要求) [![Python 3, standard library only](https://img.shields.io/badge/python-3%20%C2%B7%20stdlib%20only-3776ab?style=for-the-badge)](#运行要求) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-b45309?style=for-the-badge)](LICENSE)
 
+[![Tests](https://github.com/wheakerd/asterism/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/wheakerd/asterism/actions/workflows/tests.yml)
+
 面向 Claude Code 的岗位制多会话 AI 工作流。岗位之间靠独立的会话和信件协作，不靠子代理。
 
 [![在 GitHub 上给 Asterism 点 Star](https://img.shields.io/github/stars/wheakerd/asterism?style=for-the-badge&logo=github&label=star&color=f59e0b)](https://github.com/wheakerd/asterism/stargazers)
@@ -23,7 +25,7 @@
 ## 运行要求
 
 - Linux x86_64。在 Fedora 45 上开发，RPM 系发行版均可。
-- `python3`（只用标准库，按 3.9 的语法写；全部测试在 3.12、3.13 和 3.15 上跑过，其余版本没有实际运行过）和 `bash`。
+- `python3`，3.9 或更高（只用标准库；测试在 CI 里对 3.9 到 3.15 的每个版本都跑），以及 `bash`。
 - Claude Code 2.1.345 或更高（hook 输入里的 `context_window` 字段、`asyncRewake`、后台会话）。
 - 可选：Orca（在新标签页打开会话）、tmux，以及 GitHub CLI `gh`（用来发送关于 Asterism 自身问题的报告）。
 
@@ -61,7 +63,7 @@ tests/                    自动化测试和 claude、orca、tmux、gh 的替身
 assets/                   项目图标：asterism-mark.svg，以及插件清单用的 asterism-icon.png
 .claude-plugin/           plugin.json（插件清单）和 marketplace.json（把本仓库作为插件市场）
 .github/                  手动提交问题报告用的 issue 表单（ISSUE_TEMPLATE/）；只用于仓库维护的：
-                          每天记录 Star 历史的工作流和它的脚本，以及分享链接的预览图
+                          测试工作流、每天记录 Star 历史的工作流和它的脚本，以及分享链接的预览图
 docs/design.md            设计说明：取舍、推断顺序、真实会话验证结果（中文版是 docs/design.zh-CN.md）
 ```
 
@@ -230,6 +232,8 @@ asterism monitor stop
 
 ## 测试
 
+每个 pull request 和每次推送到 `main`，都会在 Python 3.9 到 3.15 上跑一遍测试（`.github/workflows/tests.yml`）。本地运行：
+
 ```bash
 scripts/run-tests.sh            # 全部测试
 scripts/run-tests.sh -v         # 逐条显示
@@ -246,7 +250,7 @@ claude plugin validate "$PWD"   # 校验插件清单（只读，不会启动会�
 - 会话不能自己执行 `/bg` 和 `/clear`，这两步需要用户来敲。
 - `asterism issue send` 只对着 `gh` 的替身运行过。开发期间没有提交过真实的 Issue，issue 表单也没有被 GitHub 渲染过。
 - 只支持 Claude Code 作为会话运行时。
-- 从插件市场安装还没有在真实会话里试过。岗位会话总会同时带上 `--plugin-dir`，同一个插件既已安装、又经 `--plugin-dir` 加载时 Claude Code 怎么处理，还没有核实。
+- 从插件市场安装只在隔离的配置里试过，还没有在真实会话里试过。岗位会话总会同时带上 `--plugin-dir`；按 Claude Code 文档的说法，`--plugin-dir` 指定的插件会在该会话里替换同名的已安装插件，所以插件不会被加载两次。这一点还没有在真实会话里观察过。
 - 命令行入口放在 `bin/` 目录。Claude Code 接受带 `bin/` 的插件，claude.ai 不接受。目前不打算发布到 claude.ai，所以没有调整结构；要发布到那里的话，需要把入口移到别的目录并按路径调用。
 
 ## Star 历史
