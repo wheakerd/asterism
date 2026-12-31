@@ -154,21 +154,18 @@ def cmd_monitor(args) -> int:
         hr.sync(root)
         _print({"acks": courier.sweep_acks(root), "route": courier.route_all(root)}, True)
     elif a == "run":
-        courier.monitor_loop(root)
+        courier.monitor_loop(root, auto=args.auto)
     elif a == "start":
-        import subprocess
+        again = courier.monitor_allow(root)        # takes back an earlier `monitor stop`
         if courier.monitor_status(root)["running"]:
-            print("The monitor is already running.")
+            print("The monitor is already running.%s" % (" It is started automatically again." if again else ""))
             return 0
-        env = dict(os.environ, ASTERISM_ROOT=str(root), PYTHONPATH=str(core.PACKAGE_ROOT / "lib"))
-        log = open(core.run_dir(root) / "monitor.log", "a")
-        p = subprocess.Popen([sys.executable, "-m", "asterism", "monitor", "run"], env=env, cwd=str(root),
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-        print("Monitor started, pid %d." % p.pid)
+        print("Monitor started, pid %d." % courier.start_monitor(root))
     elif a == "stop":
-        r = courier.monitor_stop(root)
-        print("The monitor is not running." if r is None else "Monitor stopped." if r
-              else "The monitor did not stop in time.")
+        r = courier.monitor_stop(root, by_user=True)
+        print("%s It is not started automatically in this project again until `asterism monitor start`."
+              % ("The monitor is not running." if r is None else "Monitor stopped." if r
+                 else "The monitor did not stop in time."))
         return 0 if r is not False else 1
     else:
         _print(courier.monitor_status(root), True)
@@ -184,7 +181,8 @@ def cmd_hr(args) -> int:
         rows = registry.sessions(root, position=args.position)
         holds = {k: v for k, v in registry.load(root)["holds"].items() if args.position in (None, k)}
         if args.json:
-            _print({"sessions": rows, "stations": registry.load(root)["stations"], "holds": holds}, True)
+            _print({"sessions": rows, "stations": registry.load(root)["stations"], "holds": holds,
+                    "fallbacks": registry.load(root)["fallbacks"]}, True)
         else:
             print("%-11s %-9s %-8s %-6s %-10s %s" % ("position", "state", "activity", "ctx%", "launcher", "session"))
             for s in rows:
@@ -197,6 +195,9 @@ def cmd_hr(args) -> int:
                 why = launchers.held(root, name)
                 print("on hold: %s" % why if why else "%s: %d failed start(s) in a row; the next delivery tries "
                       "again." % (name, holds[name].get("failures") or 0))
+            for name, f in sorted(registry.load(root)["fallbacks"].items()):
+                print("fallback: sessions of the %s launcher start with %s (%s)."
+                      % (name, f.get("used"), launchers.said(f.get("cause"), name)))
     elif a == "add-position":
         pos = hr.add_position(root, args.name, args.parent, args.duty, cap=args.cap, after=args.after,
                               reuse=args.reuse, launcher=args.launcher, mode=args.mode, model=args.model)
@@ -224,7 +225,7 @@ def cmd_session(args) -> int:
     root = core.require_root()
     a = args.action
     if a == "close":
-        ok, detail = launchers.do_close(root, args.session, delay=args.delay)
+        ok, detail = launchers.do_close(root, args.session, delay=args.delay, expect=args.expect)
         print("Closed." if ok else "No close was run: %s" % detail)
         return 0 if ok else 1
     tbl = table_mod.load(root)
@@ -234,11 +235,15 @@ def cmd_session(args) -> int:
             raise AsterismError("Sessions of position %s are not spawned by scripts." % pos.name)
         prompt = args.prompt or ('This session belongs to the Asterism position "%s". Run `asterism whoami` for '
                                  "the position brief, then wait for mail." % pos.name)
-        res = launchers.spawn(root, pos, prompt, args.launcher)     # by hand: tried whatever failed before
+        # By hand: tried whatever failed before, and a failure is the caller's to read. It is not counted
+        # against the position, so it never puts the position on hold and sends no notice.
+        res = launchers.spawn(root, pos, prompt, args.launcher, count=False)
         if not res["ok"]:
             raise AsterismError("Spawn failed. %s" % launchers.explain(res))
         rec = registry.get(root, res["session"]) or {}
         out = {"session": res["session"], "position": pos.name, "launcher": res["launcher"], "handle": res["handle"]}
+        if res.get("fallback_from"):
+            out["fallback_from"] = res["fallback_from"]     # the position's own launcher could not start it
         if rec.get("pending") and res["launcher"] == "claude-bg":
             # Claude Code assigns the ID of a background session; it is registered when the session starts
             out.update(session=None, spawn=res["session"])
@@ -251,7 +256,9 @@ def cmd_session(args) -> int:
             raise AsterismError("The session is retired and is not brought back.")
         if s.get("pending"):
             raise AsterismError("That spawn has not become a session yet; there is nothing to resume.")
-        res = launchers.resume(root, tbl.get(s["position"]), s, args.prompt or "")
+        if s.get("state") == "closing":
+            raise AsterismError("The session is being closed and still runs; it can be resumed once it is closed.")
+        res = launchers.resume(root, tbl.get(s["position"]), s, args.prompt or "", count=False)
         if not res["ok"]:
             raise AsterismError("Resume failed. %s" % launchers.explain(res))
         print("Resumed %s" % res["session"])
@@ -417,8 +424,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_mail)
 
     s = sub.add_parser("monitor", help="monitor and courier: once runs one pass, run loops in the foreground, "
-                                       "start/stop/status manage the background process")
+                                       "start/stop/status manage the background process. The monitor is started "
+                                       "automatically when there is work for it; after `stop` it stays off "
+                                       "until `start`")
     s.add_argument("action", choices=["once", "run", "start", "stop", "status"])
+    s.add_argument("--auto", action="store_true",
+                   help="with run: end when there has been no work for `monitor_idle_seconds`, and end quietly "
+                        "when a monitor already runs (how the automatic start runs it)")
     s.set_defaults(fn=cmd_monitor)
 
     s = sub.add_parser("hr", help="hr: registry, stationing, retirement, adding positions")
@@ -458,8 +470,11 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("session", metavar="SESSION_ID"); x.add_argument("--prompt", metavar="PROMPT")
     x = ss.add_parser("close", help="close a session's process (the conversation remains)")
     x.add_argument("session", metavar="SESSION_ID"); x.add_argument("--delay", type=float, default=0.0, metavar="SECONDS")
-    x = ss.add_parser("retry", help="after the cause of failed starts is fixed: forget a position's failed "
-                                    "starts and deliver its waiting mail now")
+    x.add_argument("--expect", metavar="CLOSE_ID",
+                   help="the close that was scheduled when the session's task ended: stop the session only if it "
+                        "is still waiting for this very close, and run a delivery pass afterwards")
+    x = ss.add_parser("retry", help="a shortcut: forget a position's failed starts and deliver its waiting "
+                                    "mail now, instead of at the courier's next try")
     x.add_argument("position", metavar="POSITION")
     s.set_defaults(fn=cmd_session)
 

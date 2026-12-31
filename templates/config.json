@@ -2,6 +2,8 @@
   "retire_pct": 80,
   "context_limit_tokens": null,
   "launcher": "auto",
+  "launcher_fallback": "claude-bg",
+  "unattended_prompts": "deny",
   "ack_timeout_seconds": 300,
   "max_attempts": 3,
   "mcp": false

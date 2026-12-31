@@ -11,10 +11,10 @@
 | 标记 | 含义 |
 | --- | --- |
 | 【实测】 | 在开发机上用只读命令或自动化测试亲自看到的结果 |
-| 【文档】 | Claude Code 官方文档 `code.claude.com/docs`（2026-12-29 查阅）或命令的 `--help` 原文 |
+| 【文档】 | Claude Code 官方文档 `code.claude.com/docs`（2026-12-29 查阅；hooks、权限、settings 和 agent view 这几页在 2026-12-30 又查过一遍）或命令的 `--help` 原文 |
 | 【未核实】 | 文档没写清，或者要拉起真实会话才能确认。开发期间没有拉起过真实会话，这些路径只用替身测过 |
 
-“会话真的被拉起、被唤醒、被关闭之后的表现”已于 2026-12-31 用真实会话验证过；结果、发现的缺陷和仍未核实的部分见第 9 节。那些缺陷此后已在代码里修复。修复是用替身测试的，替身的行为与实测到的 Claude Code 一致；还没有用真实会话重新跑过（见 9.1）。
+“会话真的被拉起、被唤醒、被关闭之后的表现”已于 2026-12-31 用真实会话验证过；结果、发现的缺陷和仍未核实的部分见第 9 节。那些缺陷此后已在代码里修复。修复是用替身测试的，替身的行为与实测到的 Claude Code 一致，并在 2026-12-31 用真实会话重新验证过（见 9.1）。那次重新验证里发现的问题（9.2 的 N1 到 N5）此后也已在代码里修复，岗位会话也改成了不需要任何人介入：启动失败会一直重试，换一个启动器顶上，遇到权限提示时拒绝而不是等着，监视器自己启动（见 3.5、3.7、3.8、第 6 节）。这些改动只用替身测试过，还没有一项用真实会话跑过。
 
 ## 1. 总体设计
 
@@ -106,7 +106,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 需求没有定义“空闲”。这里分两层：
 
-- 进程层面：一轮对话结束、在等输入。由 hook 记账（`UserPromptSubmit` 记忙，`Stop` 记闲，`SessionEnd` 记关闭）。进程是否还在，由 `asterism hr sync`（监视器每 30 秒也会做一次）用 `claude agents --json` 和进程号核对。
+- 进程层面：一轮对话结束、在等输入。由 hook 记账（`UserPromptSubmit` 记忙，`Stop` 记闲，`SessionEnd` 记关闭）。脚本带着提示拉起或恢复的会话从一开始就是忙的，`SessionStart` 不去改它（0.4.0 版里它会有一瞬间被登记成空闲，见 N5）。进程是否还在，由 `asterism hr sync`（监视器每 30 秒也会做一次）用 `claude agents --json` 和进程号核对。
 - 任务层面：名下没有“已领取但还没回信”的任务。一个 `lead` 在等 `staff` 回信时，进程是闲的，但手上有活。
 
 ### 3.2 投递员挑会话的顺序
@@ -115,8 +115,8 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 1. 信上指明了会话（回信指向发出原任务的那个会话），而且它没退役：给它。它才有上下文。那个会话现在换了 ID 的话（后台会话拿到了真实 ID、`/clear` 之后的会话、Claude Code 另起的副本，见 4.2），按登记册找到现在占着那个位置的会话。
 2. 本岗位有进程空闲、名下也没有未结任务的会话：给它。
-3. 本岗位有已关闭但没退役的会话，并且岗位的 Reuse 列是 `resume`，或者这封信不是任务信：恢复最近关闭的那个。
-4. 运行中的会话数没到 Max sessions 列的上限：新建一个。
+3. 本岗位有已关闭但没退役的会话，并且岗位的 Reuse 列是 `resume`，或者这封信不是任务信：恢复最近关闭的那个。正在关闭（`closing`，见 3.5）的会话在这里也算：最近的那个正好是它时，信等它关完那一会儿，关完立刻投递。
+4. 有进程的会话（正在启动、运行中或正在关闭）数量没到 Max sessions 列的上限：新建一个。
 5. 到了上限：给名下任务最少的进程空闲会话。
 6. 都没有：留在邮箱里，下次再挑。
 
@@ -126,24 +126,28 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 `hr` 岗位的信不投给会话，由脚本当场处理并回信。每一遍投递先处理由脚本执行的岗位，这样它们的回信能在同一遍里送出去。
 
+**在等的信。** 每一遍投递都会报告没能投出去的信和原因：岗位因为启动失败而暂停、到了会话上限、它的会话正在关闭或者还没停下来，或者（对 `assistant`）这个岗位没有打开的会话。写进日志的只有等待开始时和原因变化时，不是每一遍都写。监视器每两秒跑一遍，0.4.0 版每一遍都写一行，而且给 `assistant` 写的原因是会话上限，其实是根本没有登记 `assistant` 会话（N2）。每封信在等什么，两遍之间记在 `.asterism/run/waits.json` 里。
+
 ### 3.3 把信送进会话
 
-1. 会话一轮结束时还有信：`Stop` hook 返回 `decision: "block"` 加 `reason`，会话带着信的内容继续干活【文档】。
-2. 会话空闲时来信：`asyncRewake: true` 的命令型 hook 在后台运行，以退出码 2 结束时唤醒空闲会话，stderr 的内容交给模型【文档】。每个会话在 `SessionStart` 和 `Stop` 时挂一个等信进程（`asterism hook wait-mail`），它盯着指派给本会话的信，有信就领取、写到 stderr、以 2 退出。对后台会话，唤醒是成立的【实测，第 9 节第 3 条】。`SessionStart` 时等信进程和登记会话的那个 hook 同时运行，所以它最多等 15 秒让登记完成，而不是直接放弃。
+1. 会话一轮结束时还有信：`Stop` hook 返回 `decision: "block"` 加 `reason`，会话带着信的内容继续干活【文档】。hook 是在投递员的锁里找这些信的（见 3.5）。
+2. 会话空闲时来信：`asyncRewake: true` 的命令型 hook 在后台运行，以退出码 2 结束时唤醒空闲会话，stderr 的内容交给模型【文档】。每个会话在 `SessionStart` 和 `Stop` 时挂一个等信进程（`asterism hook wait-mail`），它盯着指派给本会话的信，有信就在投递员的锁里领取、写到 stderr、以 2 退出。对后台会话，唤醒是成立的【实测，第 9 节第 3 条】。`SessionStart` 时等信进程和登记会话的那个 hook 同时运行，所以它最多等 15 秒让登记完成，而不是直接放弃。
 3. 等信进程不在了，或者会话进程已经停了：
-   - 后台会话：停掉再带着信恢复，即 `claude stop <短 ID>`，再 `claude --bg --resume <会话ID> "<信>"`，不带别的参数。不带参数时 Claude Code 在原 ID 下继续这个会话，沿用它首次启动时保存的选项；带任何参数都会另起一个新 ID 的副本【实测，第 9 节第 4 条】。停止失败而进程还在时不恢复，因为恢复一个还在运行的会话同样会另起副本【文档：`claude --help`】。
+   - 后台会话：停掉再带着信恢复，即 `claude stop <短 ID>`，再 `claude --bg --resume <会话ID> "<信>"`，不带别的参数。不带参数时 Claude Code 在原 ID 下继续这个会话，沿用它首次启动时保存的选项；带任何参数都会另起一个新 ID 的副本【实测，第 9 节第 4 条】。停止失败而进程还在时不恢复，因为恢复一个还在运行的会话同样会另起副本【文档：`claude --help`】。停止成功之后，恢复最多等十秒，直到 `claude agents --json` 不再把这个会话列为有进程；还列着的时候不恢复，会话保持运行中。
    - tmux 会话：杀掉窗口，在新窗口里带着原来的参数恢复（交互会话没有保存的选项）。
-   - `orca-tab` 启动器开出的标签页里的会话：`orca orchestration send --to <终端句柄>`，这是 Orca 规定的给别的智能体发消息的方式【实测，第 6 条】。句柄用的是 `orca terminal create` 返回给启动器的那个，从不取环境里的。
+   - `orca-tab` 启动器开出的标签页里的会话：`orca orchestration send --to <终端句柄>`，这是 Orca 规定的给别的智能体发消息的方式【实测，第 6 条】。句柄用的是 `orca terminal create` 返回给启动器的那个，从不取环境里的。之后 Orca 会让会话运行 `orca-ide orchestration check`，为 Orca 标签页里的会话生成的 settings 文件正好放行这一条命令（见第 6 节）。
    - 用户自己打开的会话：脚本从不唤醒它，不管它在不在 Orca 终端里。它的信等它的等信进程，或者等用户下一次说话。`asterism assistant start` 启动成后台会话的 `assistant` 也一样：它是用户正在对话的会话，从不在用户眼前被停掉。（0.3.0 版会往这种会话环境里的 `ORCA_TERMINAL_HANDLE` 发消息。后台会话的这个变量是从别的无关终端继承来的，消息可能发到别人的终端上：见 D3。）
 
-   “停掉再不带参数恢复”这条路整体【未核实】；它的后一半手工实测过。
+   “停掉再不带参数恢复”这条路在重新验证里出现过一次，会话 ID 没变【实测，见 9.1】。等列表那一步是之后加的，【未核实】。
 
 任何一条路都不往终端里敲键。
+
+**绝不恢复还在运行的会话。** 对还在运行的会话执行 `claude --bg --resume` 会另起副本【文档：`claude --help`】。所以每次恢复之前，投递员都先读 `claude agents --json`：只有会话的进程还活着时，它那一行才有 `pid`【文档：agent-view】。被列为有活进程的会话不恢复，它的信先等着，下一遍再试。这不算启动失败，哪里都不计数（见 3.7）。它和 `closing` 状态（见 3.5）一起保证不会另起副本；万一 Claude Code 还是另起了，副本接替原会话的位置（见 4.2）。
 
 ### 3.4 至少一次
 
 - 信被领取后进入 `cur`。会话这一轮结束时自动确认；也可以用 `asterism mail ack` 手动确认。
-- 已送出但超过 `ack_timeout_seconds`（默认 300）没确认、而且领取它的会话已经不在忙的信，会被放回待投递。这一步由监视器做，没开监视器时要手动运行 `asterism monitor once`。
+- 已送出但超过 `ack_timeout_seconds`（默认 300）没确认、而且领取它的会话已经不在忙的信，会被放回待投递。这一步由监视器做，有这样的信时监视器会自动启动（见 3.8）。
 - 一封信投递满 `max_attempts`（默认 3）次仍没确认，就标记为 `stuck`、停止重投，并由 `hr` 给发信岗位发一封通知。
 - 任务信确认后留在 `cur`，直到被回复才进 `done`；回信和通知确认后直接进 `done`。
 
@@ -165,13 +169,25 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 - `resume`：新任务优先恢复本岗位没退役的会话。`manager`、`supervisor`、`lead` 是协调岗位，前后任务有连续性，默认 `resume`。
 - `new`：每个新任务开新会话，旧会话只在收到它自己那个任务的回信或追问时才恢复。`staff` 默认 `new`：`claude --bg` 的会话改文件前会进自己的 git worktree【文档】，续用它去做另一个功能，会接着在上一个功能的 worktree 和分支里改。
 
+**从一轮结束到关闭之间。** 关闭不能在 `Stop` hook 里面做：hook 得先返回，所以由一个分离出去的进程在 `close_delay_seconds`（默认 2 秒）之后停掉会话。这段时间里会话的状态是 `closing`：它的进程还在，所以还不是 `closed`。0.4.0 版当场就把它标成 `closed`，这段时间里到达的信会让投递员去恢复一个还在运行的会话，排定的关闭也不检查会话是不是又被启用了（N1）。现在有三条规则；实现在 `lib/asterism/hooks.py` 的 `stop`，`courier.py` 的 `_pick` 和 `_deliver`，`launchers.py` 的 `do_close`，以及 `registry.py` 的 `mark_closing`、`take_up`、`still_closing`。
+
+- 投递员不给 `closing` 的会话投信，不恢复它，也不唤醒它。本该给它的信先等着。它仍然占着 Max sessions 的名额，因为它的进程还在。Reuse 是 `new` 的岗位来了新任务就直接开新会话，不用等这次关闭。
+- `Stop` hook 在投递员的锁里做决定。信要么在这一刻之前就指派给了这个会话，那么 hook 领取它，会话继续干活；要么在这一刻之后，那时投递员看到的已经是 `closing`。会话的等信进程也在同一把锁里领取，并把会话标成忙，hook 不会关闭一个忙着的会话。
+- 排定的关闭带着它所属那次决定的编号（`close_id`）。它在登记册的锁里确认会话仍然是为这一次决定而 `closing`，否则什么都不停。这段时间里有提示送到会话（`UserPromptSubmit`），会话就重新变成 `live`，那次关闭便不碰它；它的回合再次结束时会排定一次新的关闭，之前那次作废。
+
+关闭之后，不管结果如何，同一个进程会跑一遍投递，所以等着的信立刻就能到某个会话手里：刚关闭又被恢复的那个、另一个，或者新建的一个。会话领取了却没有确认的信，在会话关闭时放回队列，所以不会有信留在一个已经不在的会话名下。分离进程如果没来得及关闭会话就死了，`asterism hr sync` 会在超时 30 秒之后补做这次关闭；监视器会运行它（见 3.8）。还剩一个从外部关不掉的时间窗：检查之后、`claude stop` 完成之前到达的提示，遇到的是一个正在被停掉的会话，这和任何一次停止都一样。
+
+`closed_reason` 是会话被关闭的原因（`task finished`、`closed by script`、`process gone`）。之后 Claude Code 的 `SessionEnd` 报告进程结束时，这个原因保持不变；那份报告另存为 `end_reason`（0.4.0 版会用它覆盖原因，见 N5）。
+
+这些交错情形都有替身测试覆盖：时间窗里到达的信、给正在关闭的会话的回信、被重新启用的会话、决定之前刚被指派的信、在 hook 旁边领取的等信进程、始终没有执行的关闭。用真实会话的话全部【未核实】。
+
 ### 3.6 谁能给谁发信
 
 只有岗位表里的直接上下级之间可以发信。例外：回信、发给 `hr` 或 `hr` 发出的信、显式加 `--force`。
 
 ### 3.7 会话启动不了的时候
 
-拉起和恢复都可能失败。之后怎么办由三个问题决定；实现在 `lib/asterism/launchers.py` 的 `spawn`、`resume`、`classify`、`note_failure` 和 `held`。
+拉起和恢复都可能失败。岗位会话的启动不需要任何人介入：投递员一直重试，有用的时候换一个启动器顶上，恢复不了的会话换成新的。只有用户才能做的事（比如接受信任提示），告诉用户一次。实现在 `lib/asterism/launchers.py` 的 `spawn`、`resume`、`classify`、`note_failure`、`held_why` 和 `fallback_for`。
 
 **这是谁的问题？** 按启动器的输出归类：
 
@@ -180,22 +196,50 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | `workspace-not-trusted` | `claude --bg` 打印 `Workspace not trusted. Run claude in <dir> once and accept the trust prompt, then retry.`，以 1 退出【实测】 | 不算：要用户去接受信任提示 |
 | `orca-workspace-unknown` | `orca terminal create` 返回错误码 `selector_not_found`【实测】 | 不算：项目得是 Orca 已知的工作区 |
 | `command-not-found` | 启动器的命令不存在（退出码 127） | 不算：`asterism doctor` 会说缺什么 |
+| `launcher-not-running` | `orca terminal create` 返回错误码 `runtime_unavailable`，Orca 1.4.326 的 CLI 用它表示“Orca isn't running”【读它的文件得出，没有触发过】；tmux 打印 `no server running` 或 `error connecting to`【没有触发过】 | 不算：要把 Orca 或 tmux 启动起来 |
 | `never-started` | 启动器报告成功，120 秒内却没有会话出现 | 照旧记为 `session-never-started` |
 | `other` | 其他情况 | 照旧记为 `spawn-failed` 或 `resume-failed`，带退出码 |
 
-前三种是环境条件。它们不会在 `.asterism/issues/` 里留下任何记录（0.3.0 版把它们记成了 Asterism 自身的问题，见 D8）。
+前四种是环境条件。它们不会在 `.asterism/issues/` 里留下任何记录（0.3.0 版把它们记成了 Asterism 自身的问题，见 D8）。Claude Code 仍列为有进程的会话根本不会去恢复（见 3.3）；那不算启动失败，也不在这张表里。
 
-**告诉谁？** 运行命令的人当场看到原因和办法：`asterism mail send` 在 `Delivery: spawn failed` 下面打印这两项，`asterism session spawn` 失败时说的是同样的话。无人值守时，`hr` 给 `assistant` 发一封通知，因为它是面对用户的岗位：环境条件立刻通知，因为在有人处理之前重试也没用；其他情况在投递员停止重试时通知。连续失败的一轮只通知一次。
+**换一个启动器顶上。** 其中三种条件是启动器自己的，`claude-bg` 不受影响：`orca-workspace-unknown`、`command-not-found` 和 `launcher-not-running`。为岗位选定的启动器（见 4.1）因为其中一种而失败时，同一次拉起改用 `claude-bg` 再试，会话就作为后台会话启动。
 
-**隔多久再试？** 不是每一遍投递都试（D9）。失败次数按岗位记在登记册里（`holds`）：
+- 只说一次：每个启动器、每种原因在日志里一行 `launcher-fallback`，给 `assistant` 一封通知，之后不管有多少会话和岗位跟着这样启动。通知里写明原因和怎么消除它。
+- 之后每次启动仍然先试选定的启动器，代价是一条立刻失败的命令。它恢复正常时，顶替自动结束（日志里记 `launcher-fallback-ended`）。
+- `.asterism/config.json` 里的 `launcher_fallback` 默认是 `claude-bg`；设成 `none` 就关掉，岗位改为等它自己的启动器。
+- 工作区未信任没有顶替：每个启动器都需要信任，而只有用户能给。顶替的启动器也失败时，计数和报告的是它的那次失败，并在旁边写明前一次的原因。
+- 有人用 `asterism session spawn --launcher` 指定的启动器是他自己的选择，没有顶替。恢复也没有：会话由当初启动它的启动器恢复。
 
-- 失败之后，投递员等 `spawn_retry_seconds`（默认 60 秒）才再为这个岗位启动进程；之后每连续失败一次，等待时间翻倍，最长一小时。
-- 连续失败 `spawn_max_attempts` 次（默认 5 次）之后停止。信留在邮箱里。
-- `asterism session retry <岗位>` 清掉计数并立刻投递；原因排除之后运行的就是这条命令。手工运行的 `asterism session spawn` 和 `resume` 从不受暂停限制。
+**告诉谁？** 运行命令的人当场看到原因和办法：`asterism mail send` 在 `Delivery: spawn failed` 下面打印这两项，`asterism session spawn` 失败时说的是同样的话。无人值守时，`hr` 给 `assistant` 发一封通知，因为它是面对用户的岗位：环境条件立刻通知，因为在有人处理之前重试也没用；其他情况在连续失败 `spawn_max_attempts` 次之后通知。连续失败的一轮只通知一次。
+
+有人手工运行的启动（`asterism session spawn`、`asterism session resume`）哪里都不计数。报错他已经看到了，而他自己选的启动器说明不了岗位自己的启动器，所以既不让岗位暂停，也不发通知。0.4.0 版里一次失败的 `asterism session spawn --launcher orca-tab` 会把整个岗位拦住（N4）。
+
+**隔多久再试？** 不是每一遍投递都试（D9），而且没有尽头。失败次数按岗位记在登记册里（`holds`）：
+
+- 失败之后，投递员等 `spawn_retry_seconds`（默认 60 秒）才再为这个岗位启动进程；之后每连续失败一次，等待时间翻倍，翻到第 `spawn_max_attempts` 次为止（默认 5 次，也就是 16 分钟），最长不超过一小时。
+- 它不会停。只要这个岗位还有信在等，就按这个间隔一直试下去。0.4.0 版在失败 `spawn_max_attempts` 次之后就停了，要等有人运行 `asterism session retry`。
+- `asterism session retry <岗位>` 清掉计数并立刻投递。它只是通往下一次尝试的捷径，适合原因刚刚排除的时候；没有任何事情依赖它。
 - 由脚本启动的会话走到 `SessionStart` 时计数清零。启动器报告成功还不能说明这一点。
 - 岗位暂停期间，没有等信进程的运行中会话也不会为了唤醒而被停掉：恢复这一步本来就不会去试。
+- 所有会话都空闲时，重试需要有一个进程来跑。那就是监视器，有信在等时它会自己启动（见 3.8）。
 
-**留下什么？** 什么都不留。失败的拉起，以及会话始终没有出现的拉起，都从登记册里删掉；事件留在日志里。一次没有变成会话的拉起没有对话可恢复，留着它的登记只会让投递员对一个不存在的 ID 去试 `--resume`。为它领取的信回到队列里。恢复失败的会话仍是 `closed`。
+**恢复不了的会话。** 恢复失败的原因在会话自己、不在环境时（比如 Claude Code 已经没有那段对话了），失败也记在这个会话上。连续恢复失败 `spawn_max_attempts` 次之后，这个会话被退役，它名下的信放回队列（包括它领了还没回复的任务），岗位的计数清零，于是下一遍投递就新建一个会话。0.4.0 版的通知是请人手工把它退役。因为环境而失败的恢复不会被放弃：新建一个会话也会同样失败。
+
+**留下什么？** 什么都不留。失败的拉起，以及会话始终没有出现的拉起，都从登记册里删掉，为它们写的 settings 文件（`.asterism/run/settings-<令牌>.json`）也一并删掉（0.4.0 版会留下这个文件，见 N3）。事件留在日志里。一次没有变成会话的拉起没有对话可恢复，留着它的登记只会让投递员对一个不存在的 ID 去试 `--resume`。为它领取的信回到队列里。恢复失败的会话仍是 `closed`。
+
+已经不在的会话也一样。会话关闭时，它的等信进程的标记文件被删掉（等信进程是和会话一起被杀掉的，自己删不了，见 N5），状态栏辅助记下的占用记录也删掉。它的 settings 文件在会话还能恢复时保留，因为那时 Claude Code 会再读它；会话退役后删掉。`asterism hr sync` 还会清扫 `.asterism/run/` 里其他不属于任何会话的东西：早先版本留下的，或者被杀掉的会话留下的。
+
+### 3.8 监视器不用人启动
+
+有些事只靠时间推进：启动失败之后的下一次尝试、丢掉始终没有启动的拉起、把没确认的信放回队列、补做始终没有执行的关闭、告诉上级某个会话不动了。会话的回合结束时，它的 hook 会顺手做这些。所有会话都空闲或关闭时就没有东西在跑，0.4.0 版及以前得有人运行 `asterism monitor start` 或 `asterism monitor once`。实现在 `lib/asterism/courier.py` 的 `ensure_monitor`、`has_work` 和 `monitor_loop`。
+
+- **有事可做时启动。** 每一遍投递之后，也就是每次 `SessionStart`、每个回合结束、每次 `asterism mail send` 之后，Asterism 都会检查是不是有这样的事而又没有监视器在跑；是的话就把监视器作为分离进程启动（`asterism monitor run --auto`）。
+- **什么算有事可做：** 脚本启动的、正在启动、运行中或正在关闭的会话；在邮箱里等着的信，前提是这个岗位的会话由脚本启动，或者这个岗位有一个带进程的会话；已经送出但还没确认的信。给 `assistant` 的信而 `assistant` 没有打开的会话，不算：只有用户打开会话才能推进它，而那个会话的 `SessionStart` 会把信送到。
+- **每个项目一个。** 监视器活着的时候一直握着 `.asterism/run/monitor.json` 的文件锁。同一时刻启动的第二个拿不到锁，悄悄退出。判断监视器是否在跑看的是这把锁，不是记录下来的进程号，所以崩溃之后被别的程序拿走的进程号不会被当成它。
+- **没事了就走。** 自动启动的监视器在连续 `monitor_idle_seconds`（默认 60 秒）没事可做之后退出。用户自己启动的（`asterism monitor start`、`asterism monitor run`、systemd 单元）一直留到被停掉。
+- **尊重用户的停止。** `asterism monitor stop` 停掉监视器并留下标记 `.asterism/run/monitor.stopped`。标记还在时，这个项目里没有任何东西会启动监视器；`asterism monitor start` 把它去掉。`.asterism/config.json` 里的 `monitor_autostart: false` 永久关掉自动启动，比如给监视器交由 systemd 托管的项目用。
+
+监视器按它启动时所处的环境解析 `auto` 启动器，也就是启动它的那个会话或命令的环境（见 4.1）。由某个 hook 启动的监视器，在那个 hook 所属的会话结束之后是否还活着【未核实】；分离出去的关闭进程是活着的【实测，第 9 节第 5 条】，而监视器是用同样的方式启动的。如果它跟着那个会话一起被停掉，下一遍投递会再启动一个。
 
 ## 4. 会话的拉起与身份
 
@@ -213,6 +257,8 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 `orca-tab` 启动器要求项目是 Orca 已知的工作区：对别的目录，`--worktree path:<项目>` 会以 `selector_not_found` 失败【实测，第 6 条】。见 3.7 和 12.7。
 
+选定的启动器因为 Orca 不认识这个工作区，或者 Orca、tmux 没装或没在运行而启动不了会话时，由 `claude-bg` 顶上（见 3.7）。
+
 没有用 `orca agent launch`：它不能传 `--session-id`、`--plugin-dir` 这些参数。
 
 ### 4.2 会话怎么知道自己是哪个岗位
@@ -227,7 +273,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 3. 用 `--settings <文件>` 的 `env` 块传 `ASTERISM_ROOT`、`ASTERISM_POSITION` 和 `ASTERISM_SPAWN`（令牌）。它能到达 hook 和 Bash 工具【实测，第 2 条】。`claude --bg` 只保证带上 `PATH` 和云厂商相关变量【文档】，随手 export 的环境变量不一定能进后台会话，而 `--settings` 的 `env` 块有文档保证。
 4. 会话名 `<岗位>-<令牌前 8 位>`，给人看；没有打印短 ID 时，也靠它在 `claude agents --json` 里找到那一行。
 
-**settings 文件里能写什么。** Claude Code 把这个文件的路径记在后台会话保存的选项里，每次恢复都再用它（见 3.3），所以里面关于身份的内容必须在会话的整个生命期里都成立。项目根、岗位和拉起令牌都成立。会话 ID 不成立：后台会话的 ID 是 Claude Code 给的，`/clear` 又会换掉它。所以文件里写的是令牌，由登记册把令牌对应到现在运行它的会话（`spawns`）。0.3.0 版在这里写的是预选 ID，变量叫 `ASTERISM_SESSION`。这个文件是 `.asterism/run/settings-<令牌>.json`，每次启动和恢复都重写一遍：身份不变，内容取项目当时的 `.asterism/claude-settings.json`；恢复的后台会话会不会重新读它【未核实】。`--settings` 能否写多次文档没说【未核实】，所以两者合并成一份文件。
+**settings 文件里能写什么。** Claude Code 把这个文件的路径记在后台会话保存的选项里，每次恢复都再用它（见 3.3），所以里面关于身份的内容必须在会话的整个生命期里都成立。项目根、岗位和拉起令牌都成立。会话 ID 不成立：后台会话的 ID 是 Claude Code 给的，`/clear` 又会换掉它。所以文件里写的是令牌，由登记册把令牌对应到现在运行它的会话（`spawns`）。0.3.0 版在这里写的是预选 ID，变量叫 `ASTERISM_SESSION`。这个文件是 `.asterism/run/settings-<令牌>.json`，每次启动和恢复都重写一遍：身份不变，内容取项目当时的 `.asterism/claude-settings.json`，再加上第 6 节为无人看管的会话补的内容；恢复的后台会话会不会重新读它【未核实】。`--settings` 能否写多次文档没说【未核实】，所以两者合并成一份文件。
 
 **信跟着 ID 走。** `registry.adopt` 改记登记的同时，在同一把锁里把这个岗位所有由旧 ID 领取或指派给旧 ID 的信一起挪过去。投递员通过 `registry.claim_mail` 领取，它拿的是同一把锁，替当前有效的那个 ID 领取。不管投递员和 hook 谁先到，信最后都记在真实会话名下，中间没有任何一刻会丢。真实 ID 还不知道的时候，信记在令牌名下，会话自己的命令也找得到：`asterism whoami` 和 `asterism mail` 查不到会话 ID 时退回到令牌。
 
@@ -235,7 +281,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 **带着一个已在使用的令牌、却换了 ID 来的会话**，只要原先占着这个位置的会话没有作为另一个进程在运行，就接替这个位置：`/clear` 之后的会话（同一个进程），或者恢复时 Claude Code 仍然另起的副本。原先的登记记为退役并指向接替者，信跟着挪过去。原先的会话还作为另一个进程活着时，新来的只是继承了环境，比如在会话的 Bash 工具里运行的 `claude -p`；不动它，也不给它岗位。
 
-**始终没有变成会话的拉起。** 过了 120 秒既没有 `SessionStart`，`claude agents --json` 里也没有它的那一行，`asterism hr sync` 就关掉启动器打开的东西，把信放回队列，删掉登记，并记一次启动失败（见 3.7）。
+**始终没有变成会话的拉起。** 过了 120 秒既没有 `SessionStart`，`claude agents --json` 里也没有它的那一行，`asterism hr sync` 就关掉启动器打开的东西，把信放回队列，删掉登记和它的 settings 文件，并记一次启动失败（见 3.7）。
 
 ### 4.3 状态目录靠绝对路径找
 
@@ -249,12 +295,12 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 ### 4.5 hook 命令用 exec 形式
 
-`hooks/hooks.json` 里的 7 条命令都写成 exec 形式：`"command"` 只放可执行文件 `${CLAUDE_PLUGIN_ROOT}/bin/asterism`，参数放在 `"args"` 里。
+`hooks/hooks.json` 里的 8 条命令都写成 exec 形式：`"command"` 只放可执行文件 `${CLAUDE_PLUGIN_ROOT}/bin/asterism`，参数放在 `"args"` 里。
 
 - exec 形式下 Claude Code 直接拉起可执行文件，不经过 shell；`${CLAUDE_PLUGIN_ROOT}` 作为普通字符串代入 `command` 和每个 `args` 元素，每个元素就是一个参数，插件装在带空格的路径下也不会被拆开。文档建议凡是引用路径占位符的 hook 优先用 exec 形式；shell 形式要给每处占位符加双引号【文档：hooks 的 Exec form and shell form】。
-- Claude Code 2.1.352 支持这种写法：它的 `claude plugin validate` 给出的修法里就有 exec 形式，二进制里 hook 配置的字段说明含有 `args`（“Argument list for exec form”），改完后校验器不再对这 7 条 hook 报警告【实测】。
+- Claude Code 2.1.352 支持这种写法：它的 `claude plugin validate` 给出的修法里就有 exec 形式，二进制里 hook 配置的字段说明含有 `args`（“Argument list for exec form”），改完后校验器不再对这些 hook 报警告【实测，针对当时的 7 条；第 8 条 `PermissionRequest` 是后来按同样的形式加的】。
 - exec 形式没有 shell 兜底，`bin/asterism` 必须有可执行位（Git 里记录的是 100755）。
-- 测试里按 exec 形式的语义（不经 shell、逐个参数传入）从一个带空格的插件路径运行了全部 7 条 hook【实测】。真实会话里由 Claude Code 调用这些 hook 的表现【未核实】。
+- 测试里按 exec 形式的语义（不经 shell、逐个参数传入）从一个带空格的插件路径运行了全部 8 条 hook【实测】。真实会话里由 Claude Code 调用这些 hook 的表现【未核实】。
 
 ## 5. assistant：转后台与交接
 
@@ -296,22 +342,58 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 ## 6. 权限配置
 
-无人值守的会话遇到权限确认会停下来等人【文档】，整条链就停了。处理办法：
+无人值守的会话遇到权限确认会停下来等人，整条链就停了：没有人接入的后台会话会一直停在提示上，`claude agents --json` 把它列为 `blocked`、`waiting`，`waitingFor` 是 `"permission prompt"`【文档：agent-view】。岗位会话没有人看着，所以岗位会话从不停在提示上：本该弹提示的调用被拒绝，并告诉会话接下来怎么办。本节的【文档】指 2026-12-30 查阅的文档。
+
+### 6.1 岗位会话的 settings 文件
 
 - 项目级专用配置 `.asterism/claude-settings.json`，所有由 Asterism 拉起的岗位会话用 `--settings` 带上。它可以提交进仓库。
-- 默认内容不改变权限模式，只放行工作流自己的命令（`Bash(asterism *)`），效果就是保留默认的会话权限。当前版本在终端里的内置默认模式是 `auto`【文档：permission-modes，v2.1.283 起】。
-- 用户想统一调整时只改这一个文件，比如加 `permissions.defaultMode` 或 `permissions.denyInsteadOfPrompting`。
+- 默认内容不改变权限模式，只放行工作流自己的命令（`Bash(asterism *)`），效果就是保留默认的会话权限。当前版本在终端里的内置默认模式是 `auto`，`auto` 不可用时会话以手动模式启动【文档：permission-modes，v2.1.283 起】。
+- 用户想统一调整时只改这一个文件，比如加放行规则或 `permissions.defaultMode`。
 - 岗位表的 Permission mode 列可以按岗位覆盖，转成 `--permission-mode`，优先级最高。
 - 不改项目的 `.claude/settings.json`。
-- `claude agents --json` 把某个会话列为在等待时，`asterism hr sync` 给它的上级岗位发一封通知，用的是列表自己的说法。列表里有 `state`、`status`，有时还有 `waitingFor`。`waitingFor` 里有文字就照引。只有 `blocked` 状态或 `waiting` 状况而没有那段文字时，就照这个样子报告：实测中回合结束时说“做不下去”的会话也是 `blocked`，哪里都没有权限提示【实测】，所以单凭 `blocked` 从不说成是权限提示（D10）。那次真实会话运行里没有出现过权限提示，所以出现时列表显示什么【未核实】。
 
 选专用文件而不是 `.claude/settings.json` 的理由【文档：settings、permissions】：
 
 - `.claude/settings.json` 对在这个项目里开的所有会话生效，包括用户自己平时开的，提交之后还包括协作者；专用文件只影响 Asterism 拉起的岗位会话。
-- `auto`、`bypassPermissions` 写在项目的 `.claude/settings.json` 里不生效，`denyInsteadOfPrompting` 也不能由仓库设置；这些都可以通过 `--settings` 设置。`denyInsteadOfPrompting` 让本来要弹确认的调用直接被拒绝、会话继续往下走，正是无人值守会话需要的行为。
+- `auto`、`bypassPermissions` 写在项目的 `.claude/settings.json` 里不生效，`denyInsteadOfPrompting` 也不能由仓库设置；这些都可以通过 `--settings` 设置。
 - 项目已有 `.claude/settings.json` 时要合并，有改坏用户配置的风险。
 
 优先级从高到低：组织托管配置，`--settings`，`.claude/settings.local.json`，`.claude/settings.json`，`~/.claude/settings.json`。`--permission-mode` 参数高于所有 settings。
+
+### 6.2 不留没人能回答的提示
+
+文档提供的手段，以及各自的取舍：
+
+| 手段 | 文档页 | 作用 | 结论 |
+| --- | --- | --- | --- |
+| `permissions.denyInsteadOfPrompting: true` | settings-reference 的 “permissions.denyInsteadOfPrompting”；settings 的 “Settings precedence” | Claude Code 拒绝本来要停在提示上的调用，回合继续。它和会话所处的权限模式一起起作用：放行规则、权限模式或 auto 模式的分类器批准的调用照常执行。从用户 settings 和 `--settings` 设置有效，仓库不能设（v2.1.319 起）。它还会去掉 `AskUserQuestion`、`EnterPlanMode`、`ExitPlanMode`，并取消 MCP server 的输入请求，这些等待是 hook 管不到的。Claude 读到的拒绝文字是固定的 | **采用**，作为兜底：写在为岗位会话生成的 settings 文件里 |
+| 以 `deny` 加 `message` 回答的 `PermissionRequest` hook | hooks 的 “PermissionRequest” | 在 Claude Code 准备请求权限时运行，或者在因为没人可问而要拒绝调用时运行。`hookSpecificOutput.decision.behavior: "deny"` 拒绝调用，`message` 告诉 Claude 原因；不带 `interrupt` 时会话继续。什么都不输出的 hook 不做决定 | **采用**，作为说明：它能说清接下来该怎么办，那个设置做不到 |
+| `dontAsk` 权限模式（`permissions.defaultMode`、`--permission-mode`） | permissions 的 “Permission modes”；permission-modes | 拒绝一切本来要弹提示的调用 | 不作为默认。它本身是一种模式，会替换会话原本的模式：在这里默认的 `auto` 模式下，分类器的批准就没有了，被拒绝的会比现在多得多。它还会覆盖 Permission mode 列。用户仍然可以在那一列里选它 |
+| `bypassPermissions`，或者回答 `allow` 的 `PermissionRequest` hook | permission-modes；hooks | 一切都放行，所以不弹提示 | 不采用：这是在授权。岗位会话能做什么由用户决定 |
+| `--permission-prompts none` | headless | 对单次非交互的 `-p` 运行做同样的拒绝 | 不适用：岗位会话不是 `-p` 运行 |
+| `Notification` hook（`permission_prompt`、`agent_needs_input`） | hooks 的 “Notification” | 提示等了大约六秒后发出通知；`agent_needs_input` 只在终端里开着 agent view 时触发 | 不采用：它报告等待，但不结束等待 |
+| 保留提示并通知上级（`asterism hr sync`） | agent-view 的 “Read session state from a script” | 会话一直等到有人接入并回答 | 只在用户把提示改回来时作为后备保留（见 6.3） |
+
+选了两层，因为各自覆盖对方覆盖不到的地方，而且两层都只拒绝：
+
+1. **设置。** `lib/asterism/launchers.py` 的 `build_settings` 在为会话生成的 settings 文件里加上 `permissions.denyInsteadOfPrompting: true`。有了它就没有东西会等，包括提问工具和 MCP 的输入请求，也包括 hook 失败或超时的时候。
+2. **hook。** `hooks/hooks.json` 里有一个 `PermissionRequest` hook（`asterism hook permission-request`）。对脚本拉起的岗位会话，它回答 `deny` 并带一段说明：这次调用是被拒绝而不是在询问，不要等待也不要重复同一个调用，任务能用别的办法完成就继续做，否则用信把确切需要的东西告诉上级，包括工具、确切的命令或路径，以及原因。`SessionStart` 时注入的岗位简报会提前说明同样的内容。每次拒绝在日志里记一行 `permission-refused`。
+
+它做什么、不做什么：
+
+- **不授予任何东西。** 两层都不放行任何调用。会话的权限模式、放行规则或 auto 模式的分类器批准的调用照旧执行；被拒绝的只是本来要弹提示的那些。
+- **不动用户自己的会话。** 那个设置只在为拉起的会话生成的文件里。hook 在插件里，所以会在每个加载了插件的会话里运行，但它只为脚本拉起的、岗位不是 `assistant` 的会话作答：依据是登记册里的登记，或者只有拉起时的 settings 文件才会设置的拉起令牌。对其他任何会话它什么都不输出，也就是不做决定，Claude Code 照常弹提示。`asterism assistant start` 把 `assistant` 启动成后台会话时，它也仍然保留自己的提示。
+- **可以改回弹提示。** `.asterism/config.json` 里的 `unattended_prompts` 默认是 `deny`；设成 `ask` 时两层都不加。那时 `asterism doctor` 会警告岗位会话会停在提示上。
+- **尊重显式的选择。** `.asterism/claude-settings.json` 里自己写了 `permissions.denyInsteadOfPrompting`（`true` 或 `false`）时，这个值原样传下去，hook 也按它来，不管 config 怎么写。那个文件里的其他内容都原样传下去，包括 `permissions.defaultMode`。Permission mode 列照旧转成 `--permission-mode`：模式决定什么不用问就能执行，拒绝只针对这个模式下仍然要问的那些。
+- **出路是发信。** 被拒绝的会话写信给上级，一路传到面对用户的 `assistant`。之后由用户决定是否在 `.asterism/claude-settings.json` 里放行那条命令。这个决定是用户的，不自动化。
+
+文档列出 `denyInsteadOfPrompting` 生效的场合是 `-p` 运行、交互式终端会话、VS Code 扩展、桌面应用、子智能体和 agent teams。后台会话不在这个列表里，它在后台会话里是否生效【未核实】；hook 不依赖它。`PermissionRequest` hook 的 `deny` 在后台会话里是否如文档所说地生效，同样【未核实】。到目前为止的真实会话运行里没有出现过权限提示，因为所有测试会话都处于 `auto` 模式。
+
+### 6.3 Orca 的检查命令需要什么，`hr sync` 怎么说
+
+Orca 标签页里没有等信进程的会话，用 `orca orchestration send` 唤醒（见 3.3）。之后 Orca 会让会话运行 `orca-ide orchestration check`，而 `Bash(asterism *)` 不放行这条命令【实测，第 9 节第 6 条】；在提示会被拒绝的情况下，被唤醒的会话就完全读不到它的消息了。所以为 `orca-tab` 启动器启动的会话生成的 settings 文件多一条放行规则：`Bash(orca-ide orchestration check *)`。它只放行这一个子命令，不放行 Orca CLI 的其他任何东西，也绝不放行裸命令名 `orca`（见 12.4）。这条规则是否匹配真实会话里 Orca 键入的命令【未核实】。
+
+`claude agents --json` 把某个会话列为在等待时，`asterism hr sync` 给它的上级岗位发一封通知，用的是列表自己的说法。列表里有 `state`、`status`，`status` 是 `waiting` 时还有 `waitingFor`。文档记载的取值是 `permission prompt`、`input needed`、`sandbox request`、`worker request` 和 `dialog open`【文档：agent-view 的 “List sessions as JSON”】；通知照引这个值并用一句话说明它的意思，其他文字则原样引用。只有 `blocked` 状态而没有 `waitingFor` 时，就照这个样子报告：实测中回合结束时说“做不下去”的会话也是 `blocked`，哪里都没有权限提示【实测】，所以单凭 `blocked` 从不说成是权限提示（D10）。提示会被拒绝时，岗位会话本来就不该被列为停在权限提示上；保留这封通知，是为了把提示改回来的项目，为了沙箱请求（`PermissionRequest` hook 不为它运行【文档：hooks】），以及为了说自己做不下去的会话。`waitingFor` 的这些取值没有一个在真实会话里见到过【未核实】。
 
 ## 7. MCP server
 
@@ -332,7 +414,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | 入口 | `bin/asterism`（bash 包装） | 插件的 `bin/` 目录在插件启用时进入 Bash 工具的 `PATH`【文档】，会话里可以直接敲 `asterism`。claude.ai 不接受带 `bin/` 的插件，目前不打算发布到那里 |
 | 状态存放 | 目标项目根目录下的 `.asterism/` | 岗位表是项目级的，状态跟着项目走。目录里自带 `.gitignore`，忽略运行时状态，两个配置文件可以提交 |
 | 并发控制 | 邮箱靠原子改名；登记册靠 `fcntl.flock` 加原子替换 | JSON 文件能让人和智能体直接打开看，更符合登记册的用途 |
-| 监视器 | 轮询循环；托管方式只给 systemd 用户单元模板，不自动安装 | 监视器不是必需的：发信时会就地路由一次，各会话的 hook 也会顺手扫一遍，监视器只是让会话崩溃后的重投更及时 |
+| 监视器 | 独立进程里的轮询循环，有靠时间推进的事时自动启动，没事了就退出（见 3.8）；长期托管只给 systemd 用户单元模板，不自动安装 | 发信时会就地路由一次，各会话的 hook 也会顺手扫一遍，但等待之后的重试、会话崩溃后的重投，在所有会话都空闲时需要有一个进程来做。每个项目一个分离进程，用文件锁保证只有一个 |
 | 安装方式 | `claude --plugin-dir <路径>` 按会话加载 | 不需要安装任何东西。`--plugin-dir` 在 `/bg` 时会带过去【文档】，脚本拉起岗位会话时也传这个参数 |
 | 测试 | 标准库 `unittest`，`claude`、`orca`、`tmux`、`gh` 用假的可执行文件代替 | 不拉起任何真实会话，也不提交任何 Issue |
 
@@ -347,7 +429,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | 3 | 以退出码 2 结束的 `asyncRewake` hook 能否唤醒空闲会话，`timeout: 3600` 是否被接受？ | 对后台会话成立【实测】：信件到达约一秒后被唤醒；等待进程在空闲 645 秒后仍然存活。交互会话里没有试，也没有等满 `wait_max_seconds`。 |
 | 4 | `claude stop` 之后用 `claude --resume <ID> --bg "<提示>"` 是否沿用同一个 ID？ | **按 Asterism 传的参数不成立**【实测】。带着 `--plugin-dir` 和 `--settings` 时，Claude Code 会另起一个新 ID 的副本（`the flags you passed started a copy`）；不带参数时才沿用原会话和它保存的选项。见 D4。 Asterism 0.4.0 恢复后台会话时不带参数：重新验证中四次恢复（其中一次是停掉再恢复的唤醒）都沿用了原 ID，没有产生副本【实测】。 |
 | 5 | `Stop` hook 里启动的分离进程能否活过会话本身并完成关闭？ | 能【实测】，Orca 标签页成立，登记正确的后台会话也成立。 在 0.4.0 上重新验证，不需要人工修正登记：四次关闭全部 `ok`【实测】。 |
-| 6 | 用 `orca terminal create --command` 启动的会话，Orca 是否认作智能体，`orca orchestration send --to <句柄>` 能否唤醒它？ | 能【实测】：Orca 报告 `agentIdentity: claude`，会话执行了 Orca 键入的检查命令并确认了信件。前提是项目必须是 Orca 已知的工作区，否则会得到 `selector_not_found`（D7）。被唤醒的会话要运行 `orca-ide orchestration check`，而 `Bash(asterism *)` 不放行这条命令。 |
+| 6 | 用 `orca terminal create --command` 启动的会话，Orca 是否认作智能体，`orca orchestration send --to <句柄>` 能否唤醒它？ | 能【实测】：Orca 报告 `agentIdentity: claude`，会话执行了 Orca 键入的检查命令并确认了信件。前提是项目必须是 Orca 已知的工作区，否则会得到 `selector_not_found`（D7）。被唤醒的会话要运行 `orca-ide orchestration check`，而 `Bash(asterism *)` 不放行这条命令。（此后为 Orca 标签页里的会话生成的 settings 文件已经放行这一条命令，见 6.3。） |
 | 7 | 后台会话进入自己的 worktree 之后，`ASTERISM_ROOT` 是否仍指向主项目？ | 是【实测】。会话的转录文件随之搬走，所以 `SessionStart` 时登记的转录路径会过期（用量是按 hook 输入里的路径算的，不受影响）。 |
 | 8 | `SessionStart`（source 为 `compact`）能否重新注入岗位上下文？ | 机制成立【实测】：`/compact` 之后 `PreCompact` hook 运行了，完整的岗位说明作为附加上下文送达。防止任务跑偏的效果没有评估。 |
 | 9 | exec 形式的 hook 在真实会话里表现如何？ | 符合预期【实测】：七条 hook 命令全部以 `claude` 为直接父进程运行，中间没有 shell。 |
@@ -381,30 +463,43 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | D6 | 工作区从没被信任过时，`claude --bg` 会直接拒绝（`Workspace not trusted. Run claude in <dir> once and accept the trust prompt, then retry.`），`doctor` 却报告就绪。 | `doctor.py` | 新增必需检查 Workspace trust，读取信任记录（见 12.7） |
 | D7 | `orca-tab` 启动器要求项目是 Orca 已知的工作区（否则 `selector_not_found`），`doctor` 没有指出这一点。 | `launchers.py`（`orca-tab`）、`doctor.py` | `doctor` 把它列为一条警告，写明没有检查；启动器的报错和通知都写出原因和办法（见 3.7、12.7） |
 | D8 | 因为环境原因（工作区未信任、Orca 不认识这个工作区）派生失败时，会被记成 Asterism 自身的问题。 | `launchers.py` | 归为环境条件：不留记录，通过命令输出和发给 `assistant` 的通知告诉用户（见 3.7） |
-| D9 | 每次派生失败都会留下一条 `retired` 登记，信件仍留在 new 里，之后的投递会反复重试（重试是读代码得出的）。 | `courier.py` | 失败的拉起不留登记。重试的间隔一次比一次长，到 `spawn_max_attempts` 次为止；`asterism session retry` 重新开始（见 3.7） |
+| D9 | 每次派生失败都会留下一条 `retired` 登记，信件仍留在 new 里，之后的投递会反复重试（重试是读代码得出的）。 | `courier.py` | 失败的拉起不留登记。重试的间隔一次比一次长，到 `spawn_max_attempts` 次为止；`asterism session retry` 重新开始。（此后投递员不再停止，见 3.7。） |
 | D10 | `hr sync` 把 `claude agents` 的 `blocked` 状态一律当成卡在权限提示上；实测中回合结束时说"做不下去"的会话也是 `blocked`，并没有权限提示（误报是读代码得出的）。 | `hr.py` | 通知只转述列表里写的内容（`state`、`status`、`waitingFor`），不再说是权限提示（见第 6 节） |
 
-重新验证中另外看到的【实测】：`claude --bg` 返回后 `claude agents --json` 确实立刻列出了会话，但先绑定真实 ID 的是会话自己的 `SessionStart` hook；用 `claude-bg` 完整走一遍投递、确认、回复、关闭用了 12 秒；停掉再不带参数恢复的唤醒沿用了原 ID；后台 manager 经 `auto` 委派时拉起的是 `claude-bg`，尽管它的环境里带着另一个终端的 Orca 标志；3.3 的三条送信路径都出现了（`Stop` hook 的 `decision: block`、`asyncRewake` 等信进程、停掉再恢复）。仍未核实的：信任记录只在上层目录时 `claude --bg` 是否接受这个工作区、等待时间翻倍和 `spawn_max_attempts` 次后停止、关闭失败、D10，以及 0.4.0 上的 `orca-tab` 和 `tmux` 启动器。
+重新验证中另外看到的【实测】：`claude --bg` 返回后 `claude agents --json` 确实立刻列出了会话，但先绑定真实 ID 的是会话自己的 `SessionStart` hook；用 `claude-bg` 完整走一遍投递、确认、回复、关闭用了 12 秒；停掉再不带参数恢复的唤醒沿用了原 ID；后台 manager 经 `auto` 委派时拉起的是 `claude-bg`，尽管它的环境里带着另一个终端的 Orca 标志；3.3 的三条送信路径都出现了（`Stop` hook 的 `decision: block`、`asyncRewake` 等信进程、停掉再恢复）。仍未核实的：信任记录只在上层目录时 `claude --bg` 是否接受这个工作区（文档记载的规则见 12.7）、重试之间等待时间的翻倍、关闭失败、D10，以及 0.4.0 上的 `orca-tab` 和 `tmux` 启动器。
 
 另外观察到、且符合设计的一点：回合正常结束时，交付给该会话的信件会自动确认，即使会话被告知不要确认。
 
 ### 9.2 重新验证中的新发现
 
-下面这些是 2026-12-31 重新验证 0.4.0 时发现的，尚未处理。那次运行中没有一条导致任务中断。
+下面这些是 2026-12-31 重新验证 0.4.0 时发现的。那次运行中没有一条导致任务中断。这五条此后都已在代码里修复，修复用替身测试过，还没有一项用真实会话跑过。
 
-| # | 发现 | 位置 |
-| --- | --- | --- |
-| N1 | 潜在竞态，没有触发。回合结束时登记先被标为 `closed`，分离进程两到三秒后才执行 `claude stop`【实测这段间隔】。这段时间里到达的信会让投递员去恢复一个仍在运行的会话，从而让 Claude Code 另起副本；已排定的关闭也不复查会话是否又被启用（后果是读代码得出的）。 | `hooks.py`（先标关闭再排定关闭）；`courier.py`（恢复已关闭的会话）；`launchers.py`（`do_close`） |
-| N2 | 需要等待的信每一遍投递都往日志写一行 `deliver ... wait`，监视器开着时日志会无限增长。assistant 那一行写的原因（会话上限）是错的：实际上是没有登记任何 assistant 会话。 | `courier.py` |
-| N3 | 失败的拉起会在 `.asterism/run/` 里留下它的 `settings-<令牌>.json`，与 3.7 “什么都不留下”的说法不符。 | `launchers.py` |
-| N4 | 手工执行 `asterism session spawn --launcher orca-tab` 失败后，整个岗位被暂停并通知 assistant，尽管这个岗位自己的启动器不会遇到这个原因。 | `launchers.py`（`_failed`） |
-| N5 | 外观瑕疵：`SessionEnd` 运行后 `closed_reason` 从 `task finished` 变成 `other`；被停掉的会话会留下 `wait-<会话>.json`；带首条提示拉起的会话会有不到一秒被登记为 `idle`。 | `hooks.py` |
+| # | 发现 | 位置（0.4.0） | 修复：已在代码里，尚未重新验证 |
+| --- | --- | --- | --- |
+| N1 | 潜在竞态，没有触发。回合结束时登记先被标为 `closed`，分离进程两到三秒后才执行 `claude stop`【实测这段间隔】。这段时间里到达的信会让投递员去恢复一个仍在运行的会话，从而让 Claude Code 另起副本；已排定的关闭也不复查会话是否又被启用（后果是读代码得出的）。 | `hooks.py`（先标关闭再排定关闭）；`courier.py`（恢复已关闭的会话）；`launchers.py`（`do_close`） | 增加 `closing` 状态，投递员既不给它投信也不恢复它；`Stop` hook 在投递员的锁里做决定；排定的关闭在登记册的锁里复查，会话被重新启用时什么都不停；关闭之后紧跟一遍投递；`claude agents --json` 仍把会话列为有进程时不恢复它（见 3.3、3.5） |
+| N2 | 需要等待的信每一遍投递都往日志写一行 `deliver ... wait`，监视器开着时日志会无限增长。assistant 那一行写的原因（会话上限）是错的：实际上是没有登记任何 assistant 会话。 | `courier.py` | 等待只在开始时和原因变化时写入日志。assistant 的等待写的是这个岗位没有打开的会话（见 3.2） |
+| N3 | 失败的拉起会在 `.asterism/run/` 里留下它的 `settings-<令牌>.json`，与 3.7 “什么都不留下”的说法不符。 | `launchers.py` | 这个文件和登记一起删掉，始终没有启动的拉起也一样；`hr sync` 清掉早先版本留下的（见 3.7） |
+| N4 | 手工执行 `asterism session spawn --launcher orca-tab` 失败后，整个岗位被暂停并通知 assistant，尽管这个岗位自己的启动器不会遇到这个原因。 | `launchers.py`（`_failed`） | 手工运行的启动不计数：不暂停，不通知（见 3.7） |
+| N5 | 外观瑕疵：`SessionEnd` 运行后 `closed_reason` 从 `task finished` 变成 `other`；被停掉的会话会留下 `wait-<会话>.json`；带首条提示拉起的会话会有不到一秒被登记为 `idle`。 | `hooks.py` | `closed_reason` 保持不变，`SessionEnd` 的原因另存为 `end_reason`；会话关闭时删掉等信进程的标记，等信进程收到 SIGTERM 时也会自己删；带提示启动的会话，`SessionStart` 不改它的忙闲（见 3.1、3.5、3.7） |
+
+同一次改动里新增的内容，用替身测试过，用真实会话则【未核实】。列在这里，方便下一次真实会话运行逐条验证：
+
+- 永不停止的重试、翻倍到 `spawn_max_attempts` 次为止的等待，以及恢复不了的会话被退役（见 3.7）。
+- 改用 `claude-bg` 顶替，以及两种没有触发过的“启动器自身失败”的识别方式：Orca CLI 的 `runtime_unavailable`，和没有 server 的 tmux（见 3.7）。
+- `claude agents --json` 是否足够快地把刚停掉的会话显示为没有进程，好让紧接着的恢复进行（见 3.3）。
+- 自动启动的监视器：由 hook 启动的监视器在那个会话结束后是否还活着，以及是否恰好只有一个在跑（见 3.8）。
+- 拒绝而不是弹提示：后台会话里的 `permissions.denyInsteadOfPrompting`、`PermissionRequest` hook 的 `deny`，以及 `orca-ide orchestration check` 的放行规则（见第 6 节）。
+- `hr sync` 通知里 `waitingFor` 的文档取值（见 6.3），以及 `doctor` 按仓库根目录判断信任的规则（见 12.7）。
 
 ## 10. 没有实现的部分
 
 - 往终端敲键执行 `/bg` 和 `/clear`：决定不做，见 5.3。
+- 替无人值守的会话批准任何东西：权限提示只会被拒绝，从不以批准作答（见 6.2）。岗位会话能做什么由用户决定，写在 `.asterism/claude-settings.json` 或 Permission mode 列里。
+- 工作区未信任时的顶替，以及代为接受信任提示：只有用户能做（见 3.7、12.7）。
+- 恢复时的顶替：会话由当初启动它的启动器恢复。因为自身原因恢复不了的会话会被退役并换成新的（见 3.7）。
+- 拉起之前先检查 Orca 是否在运行、是否认识这个项目：那等于白白执行一次 Orca CLI；拉起本身就能发现，届时由 `claude-bg` 顶上（见 3.7）。
 - `inotify`：用轮询代替，见 1.2。
-- systemd 单元的安装和启用：只给模板 `systemd/asterism-monitor@.service`。
+- systemd 单元的安装和启用：只给模板 `systemd/asterism-monitor@.service`。监视器的运行并不需要它：有事可做时监视器会自己启动（见 3.8）。
 - Codex 等其他智能体作为岗位会话的运行时：需求没有要求。
 - 发布到 claude.ai：`bin/` 目录在那里不被接受。目前不打算发布到那里。（插件图标已经有了：`assets/asterism-icon.png`，在 `plugin.json` 里引用。）
 - 报告里的自由文本字段：决定不做，见 11.3。
@@ -534,7 +629,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | `courier.sweep_acks`：一封信投递满 `max_attempts` 次后被放弃 | `courier`，`delivery-gave-up` |
 | 监视器循环捕获到 `AsterismError` | `monitor`，`error` |
 
-不记录的：有人敲的命令抛出的 `AsterismError`（信件编号写错是调用者的错，不是 Asterism 的问题）；因为环境而失败的启动，即工作区未信任、项目不是 Orca 已知的工作区、命令不存在（见 3.7）；关闭失败（关闭一个已经退出的会话本来就会失败；没有观察过真实会话【未核实】）；管道断开。
+不记录的：有人敲的命令抛出的 `AsterismError`（信件编号写错是调用者的错，不是 Asterism 的问题）；因为环境而失败的启动，即工作区未信任、项目不是 Orca 已知的工作区、命令不存在、启动器的程序没在运行（见 3.7）；关闭失败（关闭一个已经退出的会话本来就会失败；没有观察过真实会话【未核实】）；管道断开。
 
 状态存在 `.asterism/issues/reports.json`，写入时加文件锁：
 
@@ -566,7 +661,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 ### 12.1 只读，只看本机
 
 - 它不改动任何东西：不写文件，不安装，不启动服务，不启动会话。测试会比较运行前后的项目目录【实测】。
-- 它不访问网络。只运行一条外部命令 `claude --version`，和起草报告时运行的是同一条（第 9 节第 15 条）。其余的都靠在 `PATH` 里找命令或者读文件得出：`/etc/os-release`、插件自己的文件、项目里的文件、用户管理器套接字的文件类型、Orca CLI 候选文件开头的 16 KiB，以及 Claude Code 自己的配置文件里的一个键（见 12.7）。
+- 它不访问网络。只运行一条外部命令 `claude --version`，和起草报告时运行的是同一条（第 9 节第 15 条）。其余的都靠在 `PATH` 里找命令或者读文件得出：`/etc/os-release`、插件自己的文件、项目里的文件、用户管理器套接字的文件类型、Orca CLI 候选文件开头的 16 KiB、从项目目录往上各级目录里的 `.git`，以及 Claude Code 自己的配置文件里的一个键（见 12.7）。
 - 不执行其他任何工具，连 `--version` 也不执行。只有写明了最低版本的地方才需要版本号，而那只有 Claude Code 一处。
 
 考察过的现成手段：
@@ -577,6 +672,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | `gh auth status` | 不采用 | 它会访问 GitHub。`gh` 只有 `asterism issue send` 用得到，而那条命令在真正需要的时候已经会报告没有登录（退出码 4，见 11.2）。没有任何开关能打开这类检查 |
 | `systemctl --user is-system-running` | 不采用 | 这是向用户管理器发请求。读一下 `$XDG_RUNTIME_DIR/systemd/private`（它的套接字）的文件类型就能回答同一个问题 |
 | `git check-ignore` | 不采用 | 它需要 git 和一个仓库。这里直接把 `.asterism/.gitignore` 的各行和 `init` 写的那些行对比 |
+| `git rev-parse --show-toplevel` | 不采用 | 它需要 git，而 git 是可选的。仓库根目录靠读取找到：往上最近的那个含有 `.git` 的目录。`.git` 是文件时，它的 `gitdir:` 一行能区分链接的 worktree（根目录取主检出的根）和子模块（它自己就是一个仓库） |
 | `rpm`、`dnf` | 不采用 | 发行版属于哪一系，从 `/etc/os-release` 的 `ID` 和 `ID_LIKE` 读 |
 | `shutil.which`、`platform`、`sys.version_info`、`os.access`、`os.stat` | 采用 | 其余的问题标准库都能回答，不用运行任何东西 |
 | 读 Claude Code 配置文件里的 `projects[<路径>].hasTrustDialogAccepted` | 采用 | Claude Code 就是在这里记录信任提示被接受过（见 12.7）。没有哪条命令能不启动会话就报告它 |
@@ -618,11 +714,13 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | Position table（岗位表） | 是 | 存在，能解析，`asterism table check` 背后的那些检查查不出问题 |
 | State directory（状态目录） | 是 | `.asterism/` 存在并且可写 |
 | `config.json` | 是 | 存在，是一个 JSON 对象，每个已知的键取值有效。未知的键是警告 |
-| `claude-settings.json` | 是 | 存在，是一个 JSON 对象，`env`、`permissions`、`permissions.allow` 的形状正确。没有 `Bash(asterism ...)` 规则时是警告 |
+| `claude-settings.json` | 是 | 存在，是一个 JSON 对象，`env`、`permissions`、`permissions.allow` 以及（写了的话）`permissions.denyInsteadOfPrompting` 的形状正确。没有 `Bash(asterism ...)` 规则时是警告 |
 | Mailboxes（邮箱） | 是 | 岗位表里的每个岗位都有 `tmp`、`new`、`cur`、`done` |
 | Runtime state ignored（运行时状态已忽略） | 是 | `.asterism/.gitignore` 里有 `init` 写的那些行。不要求 `issues/`，因为那个目录自己忽略自己（见 11.4） |
 | Launchers in use（用到的启动器） | 否 | 总是就绪；它列出哪个启动器打开哪些岗位 |
-| Workspace trust（工作区信任） | 是 | Claude Code 的配置文件里有项目根目录的信任记录。只有上层某个目录有记录时是警告，文件读不了时也是警告；完全没有记录时是 `missing`。见 12.7 |
+| Launcher fallback（启动器顶替） | 否 | 总是就绪，只有一种情况是警告：`launcher_fallback` 是 `none`，而有岗位用的不是 `claude-bg`。它列出哪个启动器会为哪些岗位改用 `claude-bg`（见 3.7） |
+| Unattended prompts（无人值守时的提示） | 否 | 岗位会话拒绝本该弹出的权限提示（见 6.2）。提示被改回来时是警告，即 `unattended_prompts: ask`，或者 `claude-settings.json` 里的 `permissions.denyInsteadOfPrompting: false`：那时岗位会话会停在提示上 |
+| Workspace trust（工作区信任） | 是 | Claude Code 的配置文件里有按文档规则能覆盖项目的信任记录：项目所在 git 仓库的根目录有记录，或者（不在仓库里时）项目或它上层的某个目录有记录。文件读不了时是警告；没有能覆盖的记录时是 `missing`。见 12.7 |
 | Orca workspace（Orca 工作区） | 否 | 从不就绪。只有岗位会开 Orca 标签页时才列出，而且总是一条写明“没有检查”的警告。见 12.7 |
 | Git repository（git 仓库） | 否 | 项目在某个 git 仓库里。不在时是警告：后台会话在那种情况下怎么做【未核实】 |
 
@@ -632,6 +730,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 - `core.read_json` 遇到解析不了的文件会返回默认值，所以写坏的 `config.json` 会悄悄变成默认配置，无效的 `launcher` 会悄悄变成 `auto`。`doctor` 自己解析这两个配置文件，并且如实报告这种情况。
 - 是否用得到某个启动器，按投递员的办法判断：岗位表的 Launcher 列优先，其次是配置里的 `launcher`，`auto` 再看环境（见 4.1）。`doctor` 只能按它自己所在的环境解析 `auto`，并说明是哪一种环境。在 Orca 里运行报告的是 `orca-tab`；在普通 shell 里运行，或者在后台会话里运行（不管它继承了什么 Orca 标志），报告的是 `claude-bg`。
 - 在 Orca 终端里运行，本身并不让 Orca CLI 变成必需。用户打开的会话从不通过 Orca 唤醒（见 3.3）；0.3.0 版及以前会，那时这项检查在 Orca 终端里是必需的。
+- 岗位的启动器用得到 Orca CLI 或 tmux 时，它们仍然是必需的，尽管失败时 `claude-bg` 会顶上（见 3.7）。就绪的意思是项目选定的启动器能工作，而不是有别的东西能替它们兜着。会由什么顶上，由 Launcher fallback 这一项说明。
 
 ### 12.4 Orca CLI 从不被执行
 
@@ -651,6 +750,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 - Claude Code 是否已登录，除了工作区是否被信任之外 `claude --bg` 在这台机器上是否可用；
 - Orca 应用是否在运行，Orca 是否把项目认作工作区（见 12.7），`gh` 是否已登录；
+- 岗位会话是否真的会拒绝本该弹出的权限提示。这项检查报告的是项目怎么配置的；Claude Code 在后台会话里怎么对待这个配置【未核实】（见 6.2）；
 - Asterism 拉起的会话所处的环境。`PATH`、`ORCA_CLI_COMMAND` 和 Orca 的那些标志读的是 `doctor` 所在 shell 的值；后台会话看到的是别的值【实测，第 9 节第 18 条】。
 
 ### 12.6 入口
@@ -673,19 +773,25 @@ Claude Code 2.1.352 怎么记录信任，是只靠读取弄清楚的。没有接
 | 记录是 `~/.claude.json` 里的 `projects["<绝对路径>"].hasTrustDialogAccepted`，布尔值 | 【实测】开发机上这个文件的 `projects` 下有 21 条，每条都有这个键。`claude` 二进制里的提示文字提到了这个键（`... set projects[...].hasTrustDialogAccepted: true in ...`），文件里没有别的键提到信任 |
 | 键是解析过符号链接的绝对路径 | 【实测】凡是目录还在的键，都等于它自己的真实路径 |
 | 用户正在用的项目是 `true`；用 `claude purge` 删掉的项目没有这一条 | 【实测】维护工作区是 `true`。2026-12-31 那次运行的测试项目被信任、使用、然后清除，现在没有这一条；`purge` 的 `--help` 写明它会删掉项目“在 ~/.claude.json 里的那一条” |
-| 主目录的信任从不保存 | 【实测】它那一条是 `false`；二进制里的提示写着“home-directory trust is never saved” |
-| 上层目录被信任过，就覆盖它里面的目录；在 git 仓库里接受提示，就信任整个仓库 | 读二进制里的提示文字得出（“no trust dialog will appear there because a folder above it is already trusted”、“Saying yes trusts that whole repository”）。与文件相符：还存在的 12 条已信任记录里，没有一条位于某个仓库根目录之下。`claude --bg` 是否接受这样的工作区没有试过【未核实】 |
+| 在 git 仓库里，信任记在仓库根目录上，覆盖整个仓库，嵌套在里面的 git 仓库（比如子模块）除外。在 worktree 里取主检出的根目录 | 【文档：permissions 的 “Project allow rules and workspace trust”】。与文件相符：还存在的 12 条已信任记录里，没有一条位于某个仓库根目录之下 |
+| 不在仓库里时，信任记在启动 Claude Code 的那个目录上，覆盖它的子目录，嵌套在里面的 git 仓库（比如一个克隆）除外 | 【文档：同一节】 |
+| 主目录的信任只在当次会话里有效，从不保存 | 【文档：同一节】加【实测】：它那一条是 `false`，二进制里的提示写着“home-directory trust is never saved” |
+| 启动或重启后台会话之前，Claude Code 会检查会话所在目录的工作区信任；无法弹出对话框时，`claude --bg` 以 `Workspace not trusted` 退出 | 【文档：同一节，以及 agent-view】加【实测，第 9 节】 |
 | 设了 `CLAUDE_CONFIG_DIR` 时，文件是那个目录里的 `.claude.json` | 【未核实】开发机上没有设这个变量 |
 
-据此，这项检查对项目根目录（解析过符号链接的路径和用户给出的路径都看）报告：
+据此，这项检查按“信任记在哪个目录上”来判断。仓库根目录靠读取找到，从不运行 git（见 12.1），路径解析过符号链接：
 
 | 找到的情况 | 状态 |
 | --- | --- |
-| 项目根目录有一条 `true` 的记录 | `ready` |
-| 根目录没有，上层某个目录有 | `warning`：倒数第二条事实未核实，报告里会写明。要确定的话，用户在那里运行一次 `claude` |
-| 根目录就是主目录 | `missing`：换一个项目目录 |
-| 根目录和它上面的任何目录都没有记录 | `missing`：用户在项目里运行一次 `claude` 并接受提示 |
+| 项目在仓库里，仓库根目录有一条 `true` 的记录 | `ready`，项目在子目录里也一样：整个仓库都被覆盖 |
+| 项目在仓库里，仓库根目录没有记录 | `missing`。仓库根目录之上某个目录的记录不算数，有这样的记录时报告里会说明 |
+| 项目在仓库里，仓库根目录没有记录，而根目录之下的项目目录有 | `warning`：规则不是记在那个目录上的，Claude Code 怎么对待这样的记录靠读取无法确定 |
+| 项目不在仓库里，项目或它上层的某个目录有记录 | `ready` |
+| 信任所记的那个目录就是主目录 | `missing`：换一个项目目录 |
+| 没有任何记录能覆盖项目 | `missing`：用户在项目里运行一次 `claude` 并接受提示 |
 | 文件不存在、读不了，或者不是 JSON 对象 | `warning`：无法确定 |
+
+0.4.0 版及以前，只有上层目录有记录的情况一律是 `warning`，因为当时只从二进制里的提示文字知道这条规则。按文档记载的规则，它在仓库之外是 `ready`，在仓库之内不算数。`claude --bg` 在这两种情况下是否如文档所说，没有用真实会话试过【未核实】。
 
 这项检查是必需的，因为每个项目都需要它：不接受提示，`assistant` 自己的会话也启动不了。`doctor` 以只读方式打开文件，沿着项目路径只看这一个键，打印的只有文件的路径和找到记录的那个目录的路径。文件里的其他内容既不打印也不保留；那里面有账号数据。它从不写这个文件，也从不接受提示：修复永远是用户自己的事。
 

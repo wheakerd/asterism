@@ -20,12 +20,15 @@ asterism hr sync                         # check it against `claude agents --jso
 | --- | --- | --- |
 | starting | spawned or resumed, not fully started yet | yes |
 | live | the process is running | yes |
+| closing | its task is over and its close is scheduled; the process still runs for two or three seconds | no; mail for it waits and is delivered right after the close |
 | closed | the process is gone, the conversation remains and can be resumed | yes, when the position's Reuse is `resume` |
 | retired | retired | no |
 
 A session flagged `retiring` is still finishing its current tasks but takes no new ones. A session "in service" is one that is neither retired nor retiring.
 
-A background session is listed under its spawn token, marked "no session ID yet", until Claude Code's own ID for it is known; the entry is then renamed, and its mail goes with it. A spawn that fails or never becomes a session leaves no entry. `asterism hr list` also prints the positions whose sessions failed to start ("on hold"); see `asterism-sessions`.
+A background session is listed under its spawn token, marked "no session ID yet", until Claude Code's own ID for it is known; the entry is then renamed, and its mail goes with it. A spawn that fails or never becomes a session leaves no entry and no file. `asterism hr list` also prints the positions whose sessions failed to start ("on hold", with the time of the next try) and the launchers that `claude-bg` stands in for ("fallback"); see `asterism-sessions`.
+
+`closed_reason` is the reason a session was closed for (`task finished`, `closed by script`, `process gone`); what Claude Code reported when the process ended is `end_reason`.
 
 ## The journal
 

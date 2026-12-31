@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 TABLE_NAME = "POSITIONS.md"
 STATE_DIR = ".asterism"
 ASSISTANT = "assistant"
@@ -31,9 +31,15 @@ DEFAULT_CONFIG = {
     "monitor_interval_seconds": 2.0,
     "close_delay_seconds": 2.0,     # delay between the Stop hook returning and the session being closed
     "spawn_retry_seconds": 60,      # wait after a failed spawn or resume of a position; doubles with every failure in a row
-    "spawn_max_attempts": 5,        # failures in a row after which the courier stops starting sessions for the position
+    "spawn_max_attempts": 5,        # failures in a row after which the wait stops growing and the assistant is told
+    "launcher_fallback": "claude-bg",   # claude-bg | none: what starts a session when the chosen launcher cannot
+    "unattended_prompts": "deny",   # deny | ask: what a position session does where a permission prompt would appear
+    "monitor_autostart": True,      # start the monitor when there is time-based work and none is running
+    "monitor_idle_seconds": 60,     # a monitor that was started automatically exits after this long without work
     "mcp": False,                   # whether spawned position sessions also get the MCP server
 }
+LAUNCHER_FALLBACKS = ("claude-bg", "none")
+UNATTENDED_PROMPTS = ("deny", "ask")
 
 
 # .asterism/.gitignore as `asterism init` writes it; `asterism doctor` checks a project against it
@@ -140,6 +146,29 @@ def locked(path):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def try_lock(path):
+    """Take an exclusive lock on the .lock file next to path without waiting. Returns the open file, which
+    holds the lock until it is closed or the process ends, or None when another process holds it."""
+    lock = Path(str(path) + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def unlink(path) -> bool:
+    """Remove a file. Returns whether it was there."""
+    try:
+        os.unlink(str(path))
+        return True
+    except OSError:
+        return False
+
+
 def tool(name: str) -> str:
     """Path of an external command. Tests point these at stubs through environment variables."""
     env = {"claude": "ASTERISM_CLAUDE_BIN", "orca": "ASTERISM_ORCA_BIN", "tmux": "ASTERISM_TMUX_BIN",
@@ -164,7 +193,7 @@ def in_orca(env=None) -> bool:
 
 
 def claude_config_path(env=None) -> Path:
-    """The file in which Claude Code records which workspaces were trusted (docs/design.md 12.4). Only
+    """The file in which Claude Code records which workspaces were trusted (docs/design.md 12.7). Only
     `asterism doctor` reads it, and nothing ever writes it. ASTERISM_CLAUDE_CONFIG is for the tests."""
     env = os.environ if env is None else env
     if env.get("ASTERISM_CLAUDE_CONFIG"):

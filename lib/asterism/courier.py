@@ -3,11 +3,11 @@
 The courier (route_all) scans the new box of every position mailbox, picks a session for each piece of
 mail and delivers it.
 The monitor (monitor_loop) loops over three jobs: sync the registry, run the courier, and requeue mail that
-was delivered but never acknowledged.
+was delivered but never acknowledged. It is the process that does time-based work while every session is
+idle, and it is started automatically when there is such work (ensure_monitor, docs/design.md 3.8).
 
-A position whose sessions fail to start is not tried on every pass: launchers.held says when the next try
-is due, and after `spawn_max_attempts` failures in a row the courier stops until `asterism session retry`
-(docs/design.md 3.7).
+A position whose sessions fail to start is not tried on every pass: launchers.held_why says when the next
+try is due. The courier never stops trying while mail waits (docs/design.md 3.7).
 
 How a session is picked (docs/design.md 3.2):
   1. a reply goes back to the original session (affinity), or to the session that holds its place now;
@@ -17,15 +17,21 @@ How a session is picked (docs/design.md 3.2):
   4. a new session, while the position is below its session limit
   5. the idle session with the fewest open tasks
   6. otherwise the mail waits in the mailbox
-Retired and retiring sessions get no new mail.
+Retired and retiring sessions get no new mail. Neither does a session that is `closing`: its close is
+scheduled, and mail for it waits the moment the close takes and is delivered right after (3.5).
 """
 from __future__ import annotations
 
 import os
 import signal
+import subprocess
+import sys
 import time
 
 from . import core, issue, launchers, mailbox, registry, table as table_mod
+
+SYNC_SECONDS = 30                 # how often the monitor runs `hr sync`
+_in_monitor = False               # set in the monitor's own process: it does not start another one
 
 
 def waiter_alive(root, sid: str) -> bool:
@@ -33,17 +39,43 @@ def waiter_alive(root, sid: str) -> bool:
     return core.pid_alive(data.get("pid"))
 
 
+class _Waits:
+    """What each piece of waiting mail waits for, kept in .asterism/run/waits.json between passes. A wait
+    goes into the journal when it starts and when its reason changes, not at every pass: the monitor runs a
+    pass every two seconds. Only touched under the route lock."""
+
+    def __init__(self, root):
+        self.path = core.run_dir(root) / "waits.json"
+        old = core.read_json(self.path, {})
+        self.old = old if isinstance(old, dict) else {}
+        self.new = {}
+
+    def changed(self, mail_id: str, key: str) -> bool:
+        self.new[mail_id] = key
+        return self.old.get(mail_id) != key
+
+    def save(self) -> None:
+        if self.new == self.old:
+            return
+        if self.new:
+            core.write_json(self.path, self.new)
+        else:
+            core.unlink(self.path)
+
+
 def _pick(root, pos, mail, sess):
-    """Returns ("session", session) | ("spawn", None) | ("wait", None)."""
+    """Returns (kind, session, why): ("session", session, None), ("spawn", None, None) or
+    ("wait", None, (key, text)). A session that is `closing` can be the pick: the mail then waits for its
+    close, which _deliver says."""
     by_id = {s["id"]: s for s in sess}
     # the session the sender named, or whichever session holds its place now: its real ID after a background
     # spawn, its successor after /clear or after a copy Claude Code made
     aff = registry.current(root, mail["affinity"]) if mail.get("affinity") else None
     aff = by_id.get(aff["id"]) if aff else None
     if aff and aff.get("state") != "retired" and aff.get("position") == pos.name:
-        return "session", aff
+        return "session", aff, None
     cands = [s for s in sess if registry.eligible(s)]
-    live = [s for s in sess if s.get("state") in ("starting", "live")]
+    running = [s for s in sess if s.get("state") in registry.RUNNING]
 
     def load_of(s):
         return len(mailbox.open_tasks(root, pos.name, s["id"]))
@@ -52,18 +84,22 @@ def _pick(root, pos, mail, sess):
     free = [s for s in idle if load_of(s) == 0]
     if pos.name == core.ASSISTANT or pos.launcher == "current":
         users = sorted([s for s in cands if s.get("state") == "live"], key=lambda s: s.get("updated", ""))
-        return ("session", users[-1]) if users else ("wait", None)
+        if users:
+            return "session", users[-1], None
+        return "wait", None, ("no-session", "no session of position %s is open. Its sessions are opened by the "
+                              "user and never by scripts; the mail is delivered when one starts." % pos.name)
     if free:
-        return "session", free[0]
-    closed = sorted([s for s in cands if s.get("state") == "closed" and s.get("launcher") in launchers.NAMES],
-                    key=lambda s: s.get("updated", ""))
-    if closed and (pos.reuse == "resume" or mail.get("type") != "task"):
-        return "session", closed[-1]
-    if pos.cap is None or len(live) < pos.cap:
-        return "spawn", None
+        return "session", free[0], None
+    if pos.reuse == "resume" or mail.get("type") != "task":
+        back = sorted([s for s in cands if s.get("state") in ("closing", "closed")
+                       and s.get("launcher") in launchers.NAMES], key=lambda s: s.get("updated", ""))
+        if back:
+            return "session", back[-1], None
+    if pos.cap is None or len(running) < pos.cap:
+        return "spawn", None, None
     if idle:
-        return "session", min(idle, key=load_of)
-    return "wait", None
+        return "session", min(idle, key=load_of), None
+    return "wait", None, ("limit", "no session available and the position is at its session limit")
 
 
 def _first_prompt(pos, mail) -> str:
@@ -72,14 +108,24 @@ def _first_prompt(pos, mail) -> str:
             % (pos.name, pos.parent or "-", mailbox.render(mail)))
 
 
-def _deliver(root, pos, mail, kind, target, cfg, actions, self_sid=None):
+def _deliver(root, pos, mail, kind, target, cfg, actions, waits, self_sid=None, why=None):
     def note(action, **kw):
         rec = {"mail": mail["id"], "position": pos.name, "action": action}
         rec.update(kw)
         actions.append(rec)
         registry.journal(root, "deliver", **rec)
 
+    def parked(key, action, **kw):
+        """The mail stays where it is. Every pass reports it; the journal gets it once per reason."""
+        rec = {"mail": mail["id"], "position": pos.name, "action": action}
+        rec.update(kw)
+        actions.append(rec)
+        if waits.changed(mail["id"], key):
+            registry.journal(root, "deliver", why=key, **rec)
+
     def failed(action, res, **kw):
+        if res.get("first"):                     # the chosen launcher failed, and then its stand-in did
+            kw["first"] = {"launcher": res["first"]["launcher"], "cause": res["first"]["cause"]}
         note(action, launcher=res["launcher"], cause=res["cause"], detail=res["detail"][:200],
              advice=res["advice"], **kw)
 
@@ -88,24 +134,33 @@ def _deliver(root, pos, mail, kind, target, cfg, actions, self_sid=None):
         return (registry.claim_mail(root, mail, key) or {}).get("claimed_by") or key
 
     if kind == "wait":
-        note("wait", reason="no session available and the position is at its session limit")
+        parked(why[0], "wait", reason=why[1])
         return
     s = target
+    if s and s.get("state") == "closing":
+        parked("closing:%s" % s["id"], "wait", session=s["id"],
+               reason="session %s is being closed; the mail is delivered right after the close." % s["id"])
+        return
     if kind == "spawn" or s.get("state") == "closed":
-        why = launchers.held(root, pos.name)     # failed starts are not repeated on every pass
-        if why:
-            note("wait", reason=why, **({"session": s["id"]} if s else {}))
+        held = launchers.held_why(root, pos.name)    # failed starts are not repeated on every pass
+        if held:
+            parked(held[0], "wait", reason=held[1], **({"session": s["id"]} if s else {}))
             return
     if kind == "spawn":
         res = launchers.spawn(root, pos, _first_prompt(pos, mail), cfg=cfg)
         if not res["ok"]:
             failed("spawn failed", res)
             return
-        note("spawned", session=claim(res["session"]), launcher=res["launcher"], handle=res["handle"])
+        note("spawned", session=claim(res["session"]), launcher=res["launcher"], handle=res["handle"],
+             **({"fallback_from": res["fallback_from"]} if res.get("fallback_from") else {}))
         return
     sid = s["id"]
     if s.get("state") == "closed":
         res = launchers.resume(root, pos, s, mailbox.render(mail))
+        if res.get("cause") == launchers.STILL_RUNNING:
+            parked("running:%s" % sid, "wait", session=sid,
+                   reason="session %s has not stopped yet; it is resumed with the mail as soon as it has." % sid)
+            return
         if not res["ok"]:
             failed("resume failed", res, session=sid)
             return
@@ -122,7 +177,7 @@ def _deliver(root, pos, mail, kind, target, cfg, actions, self_sid=None):
             registry.set_fields(root, sid, activity="busy")
             note("woken", session=sid)
         else:
-            note("assigned, waiting for the session to claim it", session=sid)
+            parked("parked:%s" % sid, "assigned, waiting for the session to claim it", session=sid)
     else:
         note("assigned", session=sid)
 
@@ -135,6 +190,8 @@ def route_all(root, self_sid=None) -> list:
     with core.locked(core.state(root) / "route"):
         tbl = table_mod.load(root)
         cfg = core.load_config(root)
+        waits = _Waits(root)
+
         def by_script(name):
             pos = tbl.positions.get(name)
             return bool(pos and (pos.is_system or pos.launcher == "script"))
@@ -142,27 +199,31 @@ def route_all(root, self_sid=None) -> list:
         # routed in this same pass whatever the alphabetical order of the position names is
         # the assistant goes last: a failed start earlier in the pass sends it a notice
         names = sorted(mailbox.positions_with_mail(root), key=lambda n: (not by_script(n), n == core.ASSISTANT))
-        for name in names:
-            pos = tbl.positions.get(name)
-            if pos is None:
-                continue
-            for mail in mailbox.listing(root, name, "new"):
-                if pos.is_system or pos.launcher == "script":
-                    actions.append(hr.process(root, mail))
+        try:
+            for name in names:
+                pos = tbl.positions.get(name)
+                if pos is None:
                     continue
-                sess = registry.sessions(root, position=name)
-                assigned = mail["to"].get("session")
-                if assigned:
-                    cur = next((s for s in sess if s["id"] == assigned), None)
-                    if cur and cur.get("state") in ("starting", "live", "closed"):
-                        if assigned == self_sid or cur.get("state") != "closed" and (
-                                cur.get("activity") == "busy" or waiter_alive(root, assigned)):
-                            continue               # it claims the mail itself when its turn ends or while waiting
-                        _deliver(root, pos, mail, "session", cur, cfg, actions)
+                for mail in mailbox.listing(root, name, "new"):
+                    if pos.is_system or pos.launcher == "script":
+                        actions.append(hr.process(root, mail))
                         continue
-                    mail = mailbox.assign(root, mail, None)
-                kind, target = _pick(root, pos, mail, sess)
-                _deliver(root, pos, mail, kind, target, cfg, actions, self_sid)
+                    sess = registry.sessions(root, position=name)
+                    assigned = mail["to"].get("session")
+                    if assigned:
+                        cur = next((s for s in sess if s["id"] == assigned), None)
+                        if cur and cur.get("state") in ("starting", "live", "closing", "closed"):
+                            if assigned == self_sid or cur.get("state") in ("starting", "live") and (
+                                    cur.get("activity") == "busy" or waiter_alive(root, assigned)):
+                                continue           # it claims the mail itself when its turn ends or while waiting
+                            _deliver(root, pos, mail, "session", cur, cfg, actions, waits)
+                            continue
+                        mail = mailbox.assign(root, mail, None)
+                    kind, target, why = _pick(root, pos, mail, sess)
+                    _deliver(root, pos, mail, kind, target, cfg, actions, waits, self_sid, why)
+        finally:
+            waits.save()
+    ensure_monitor(root)
     return actions
 
 
@@ -203,24 +264,125 @@ def sweep_acks(root) -> list:
     return out
 
 
+# ---- the monitor ----------------------------------------------------------
+
 def _pidfile(root):
     return core.run_dir(root) / "monitor.json"
 
 
+def _stopped_marker(root):
+    return core.run_dir(root) / "monitor.stopped"
+
+
 def monitor_status(root) -> dict:
+    """Whether the monitor runs. The monitor holds a lock on its pid file for as long as it lives, so a pid
+    that another process got after a crash is never taken for it."""
     data = core.read_json(_pidfile(root)) or {}
-    return {"running": core.pid_alive(data.get("pid")), "pid": data.get("pid"), "started": data.get("started")}
+    probe = core.try_lock(_pidfile(root))
+    if probe is not None:
+        probe.close()
+    running = probe is None and core.pid_alive(data.get("pid"))
+    off = autostart_off(root)
+    return {"running": running, "pid": data.get("pid") if running else None,
+            "started": data.get("started") if running else None, "auto": bool(data.get("auto")) if running else None,
+            "autostart": "off: %s" % off if off else "on", "work": has_work(root)}
 
 
-def monitor_loop(root, once=False, ticks=None) -> int:
-    """The monitor's main loop. once=True runs a single pass."""
+def autostart_off(root):
+    """Why the monitor is not started automatically in this project, or None when it is."""
+    if os.environ.get("ASTERISM_NO_MONITOR") == "1":
+        return "ASTERISM_NO_MONITOR is set"
+    if not core.load_config(root).get("monitor_autostart", True):
+        return "`monitor_autostart` is false in .asterism/config.json"
+    if _stopped_marker(root).exists():
+        return "`asterism monitor stop` was run; `asterism monitor start` turns it on again"
+    return None
+
+
+def has_work(root) -> bool:
+    """Whether there is work that only time moves on, which is what the monitor is for:
+
+      - a session scripts started that is starting, running or closing: `hr sync` watches it (a process that
+        is gone, a spawn that never started, a session listed as waiting, a close that is overdue);
+      - mail waiting in the mailbox of a position that scripts start sessions for (a retry after a failed
+        start, a session limit), or of any position that has a session in the registry's running states;
+      - mail that was delivered and not acknowledged yet (the acknowledgement timeout).
+
+    Mail for the assistant with no assistant session open is not such work: only the user opening a session
+    moves it on, and that session's SessionStart delivers it."""
+    try:
+        tbl = table_mod.load(root)
+    except core.AsterismError:
+        return False
+    sessions = registry.sessions(root, states=registry.RUNNING)
+    if any(s.get("launcher") in launchers.NAMES for s in sessions):
+        return True
+    occupied = {s.get("position") for s in sessions}
+    for name in mailbox.positions_with_mail(root):
+        pos = tbl.positions.get(name)
+        if pos is None:
+            continue
+        scripted = not (pos.is_system or pos.launcher in ("script", "current") or name == core.ASSISTANT)
+        if (scripted or name in occupied) and any(mailbox.box(root, name, "new").glob("*.json")):
+            return True
+        if any(m.get("state") == "delivered" for m in mailbox.listing(root, name, "cur")):
+            return True
+    return False
+
+
+def start_monitor(root, auto=False):
+    """Start the monitor as a process of its own, detached from this one. Returns its pid."""
+    env = dict(os.environ, ASTERISM_ROOT=str(root), PYTHONPATH=str(core.PACKAGE_ROOT / "lib"))
+    with open(core.run_dir(root) / "monitor.log", "a") as log:
+        p = subprocess.Popen([sys.executable, "-m", "asterism", "monitor", "run"] + (["--auto"] if auto else []),
+                             env=env, cwd=str(root), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                             start_new_session=True)
+    return p.pid
+
+
+def ensure_monitor(root) -> bool:
+    """Start the monitor when there is work for it, none is running, and nothing says it should stay off:
+    the user's `asterism monitor stop`, or `monitor_autostart` in the config. Called when a session starts
+    and after every delivery pass. A monitor started here exits by itself when the work is done. Returns
+    whether one was started."""
+    if _in_monitor or autostart_off(root):
+        return False
+    probe = core.try_lock(_pidfile(root))
+    if probe is None:
+        return False                             # one is running
+    probe.close()
+    if not has_work(root):
+        return False
+    try:
+        pid = start_monitor(root, auto=True)
+    except OSError as e:
+        registry.journal(root, "monitor-error", error="could not start the monitor: %s" % type(e).__name__)
+        return False
+    registry.journal(root, "monitor-started", pid=pid, auto=True)
+    return True
+
+
+def monitor_loop(root, once=False, ticks=None, auto=False) -> int:
+    """The monitor's main loop. once=True runs a single pass. With auto, the way ensure_monitor starts it,
+    the loop ends when there has been no work for `monitor_idle_seconds`, and it ends quietly at once when
+    another monitor already runs. There is one monitor per project: it holds a lock for as long as it lives."""
+    global _in_monitor
     from . import hr
     cfg = core.load_config(root)
+    lock = None
     if not once:
-        st = monitor_status(root)
-        if st["running"] and st["pid"] != os.getpid():
-            raise core.AsterismError("The monitor is already running (pid %s)." % st["pid"])
-        core.write_json(_pidfile(root), {"pid": os.getpid(), "started": core.iso()})
+        for _ in range(20):                      # a status probe holds the lock for an instant
+            lock = core.try_lock(_pidfile(root))
+            if lock is not None:
+                break
+            time.sleep(0.05)
+        if lock is None:
+            if auto:
+                return 0
+            raise core.AsterismError("The monitor is already running (pid %s)."
+                                     % (core.read_json(_pidfile(root)) or {}).get("pid"))
+        core.write_json(_pidfile(root), {"pid": os.getpid(), "started": core.iso(), "auto": bool(auto)})
+        _in_monitor = True
     stop = {"flag": False}
 
     def on_signal(*_):
@@ -230,10 +392,11 @@ def monitor_loop(root, once=False, ticks=None) -> int:
         signal.signal(signal.SIGINT, on_signal)
     n = 0
     last_sync = 0.0
+    idle_since = None
     try:
         while not stop["flag"]:
             try:
-                if once or core.now_ts() - last_sync >= 30:
+                if once or core.now_ts() - last_sync >= SYNC_SECONDS:
                     hr.sync(root)
                     last_sync = core.now_ts()
                 sweep_acks(root)
@@ -244,18 +407,30 @@ def monitor_loop(root, once=False, ticks=None) -> int:
             n += 1
             if once or (ticks and n >= ticks):
                 break
+            if auto:
+                if has_work(root):
+                    idle_since = None
+                elif idle_since is None:
+                    idle_since = time.time()
+                elif time.time() - idle_since >= float(cfg["monitor_idle_seconds"]):
+                    registry.journal(root, "monitor-exit", reason="no work", passes=n)
+                    break
             time.sleep(float(cfg["monitor_interval_seconds"]))
     finally:
         if not once:
-            try:
-                _pidfile(root).unlink()
-            except OSError:
-                pass
+            _in_monitor = False
+            if (core.read_json(_pidfile(root)) or {}).get("pid") == os.getpid():
+                core.unlink(_pidfile(root))
+            lock.close()
     return n
 
 
-def monitor_stop(root, timeout=10.0) -> bool:
-    """Stop the monitor. Returns None if it was not running, True if it stopped, False on timeout."""
+def monitor_stop(root, timeout=10.0, by_user=False):
+    """Stop the monitor. Returns None if it was not running, True if it stopped, False on timeout. With
+    by_user, as `asterism monitor stop` calls it, the monitor is not started automatically again in this
+    project until `asterism monitor start`."""
+    if by_user:
+        core.write_json(_stopped_marker(root), {"at": core.iso()})
     st = monitor_status(root)
     if not st["running"]:
         return None
@@ -264,3 +439,8 @@ def monitor_stop(root, timeout=10.0) -> bool:
     while time.time() < deadline and core.pid_alive(st["pid"]):
         time.sleep(0.1)
     return not core.pid_alive(st["pid"])
+
+
+def monitor_allow(root) -> bool:
+    """Take back an earlier `asterism monitor stop`. Returns whether there was one."""
+    return core.unlink(_stopped_marker(root))

@@ -50,6 +50,18 @@
         ]
       }
     ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/bin/asterism",
+            "args": ["hook", "permission-request"],
+            "timeout": 20
+          }
+        ]
+      }
+    ],
     "PreCompact": [
       {
         "hooks": [

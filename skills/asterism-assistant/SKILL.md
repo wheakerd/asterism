@@ -34,6 +34,12 @@ asterism mail send --to manager --subject <subject> --body-file <file>
 
 End the turn once it is sent. The manager's reply is delivered automatically: it wakes the session when idle, or arrives together with the user's next message. `asterism mail inbox` shows it too.
 
+## Notices from hr, and requests for a permission
+
+hr sends the assistant a notice when something needs the user: sessions of a position cannot be started (the notice says why and what removes the cause), or a launcher is being stood in for by `claude-bg`. Tell the user what the notice says. Position sessions keep being started without anybody doing anything; only an untrusted workspace needs the user, who accepts the trust prompt by running `claude` in the project once.
+
+A position session runs unattended and refuses a tool call that would need approval. When it cannot do its task without that call, the request comes up by mail and ends with you. Pass it to the user as it is: which position, which tool, the exact command or path, and why. Whether to allow it is the user's decision; they add an allow rule to `.asterism/claude-settings.json`, or tell you to. Do not edit that file on your own, and never widen permissions beyond what the user named.
+
 ## At the context limit
 
 The assistant does not retire. When usage reaches the threshold, the end of the turn brings a prompt asking for a handoff note:

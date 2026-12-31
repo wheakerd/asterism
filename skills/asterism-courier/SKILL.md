@@ -5,7 +5,7 @@ description: The courier - how mail reaches a session of the receiving position,
 
 # The courier
 
-The courier is a script, not a session. It runs every time mail is sent or replied to and every time a session's turn ends. The monitor also runs it on a timer.
+The courier is a script, not a session. It runs every time mail is sent or replied to and every time a session's turn ends. The monitor also runs it on a timer, and the monitor starts by itself while mail waits (see `asterism-monitor`).
 
 ```bash
 asterism monitor once     # one manual pass: sync the registry, requeue timed-out mail, deliver
@@ -20,7 +20,7 @@ asterism monitor once     # one manual pass: sync the registry, requeue timed-ou
 5. The idle session with the fewest open tasks.
 6. Otherwise the mail stays in the mailbox until a session is free.
 
-Retired and retiring sessions get no new mail. When a position has no session in service, a new task creates one.
+Retired and retiring sessions get no new mail. Neither does a session that is `closing`: its task is over and its close is scheduled, which takes two or three seconds. Mail for it waits that long and is delivered right after the close, by the same process that closed it. When a position has no session in service, a new task creates one.
 
 ## How mail gets into a session
 
@@ -29,7 +29,8 @@ Retired and retiring sessions get no new mail. When a position has no session in
 | busy | the mail is assigned, and the Stop hook hands it over when the turn ends |
 | idle, with a mail waiter | the waiter claims the mail and wakes the session |
 | idle, without a mail waiter | in a tab the `orca-tab` launcher created: `orca orchestration send`; a background session is stopped and resumed with the mail |
-| closed, not retired | `claude --resume` with the mail (a background session: `claude --bg --resume <session ID>` and no other flag) |
+| closing | the mail waits for the close, then the closed session is resumed with it, or another session takes it |
+| closed, not retired | `claude --resume` with the mail (a background session: `claude --bg --resume <session ID>` and no other flag). Never while Claude Code still lists the session with a process: the mail waits and the next pass tries again |
 | no session available | a new one is spawned |
 
 The assistant is a session the user opened, so scripts never stop, restart or wake it, in an Orca terminal or anywhere else. Mail for the assistant wakes it when it is idle and its waiter is still there; otherwise the mail is delivered the next time the user speaks.
@@ -40,10 +41,10 @@ The assistant is a session the user opened, so scripts never stop, restart or wa
 asterism mail show <mail id>     # the box is in square brackets: new = unclaimed, cur = claimed, done = finished
 ```
 
-The journal is `.asterism/journal.jsonl`; every delivery has an entry.
+The journal is `.asterism/journal.jsonl`; every delivery has an entry. Mail that waits has one entry when the wait starts and one more whenever its reason changes, with the reason in words: the position is on hold after a failed start, it is at its session limit, its session is being closed or has not stopped yet, or no session of the position is open (the assistant).
 
 ## Failed delivery
 
 Mail that was delivered but never acknowledged is requeued after `ack_timeout_seconds`. After `max_attempts` deliveries the courier gives up and notifies the sending position. Both values are in `.asterism/config.json`.
 
-When a session cannot be started or resumed, the mail waits in the mailbox and `asterism mail send` says why. The courier tries again after a growing wait, stops after `spawn_max_attempts` failures in a row, and tells the assistant; `asterism session retry <position>` starts it again once the cause is fixed. See `asterism-sessions`.
+When a session cannot be started or resumed, the mail waits in the mailbox and `asterism mail send` says why. The courier tries again after a growing wait and keeps trying for as long as mail waits; nobody has to start it again. The assistant is told once. `asterism session retry <position>` only makes the next try happen now. See `asterism-sessions`.

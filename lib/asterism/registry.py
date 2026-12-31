@@ -4,6 +4,8 @@ busy, and its context usage. Maintained by hr, which is automation.
 Session state:
   starting  spawned or resumed, its SessionStart has not arrived yet
   live      the process is running
+  closing   its task is over and a close is scheduled; the process still runs. The courier gives it no
+            mail and never resumes it; the close checks that it is still closing before it stops anything
   closed    the process is gone, the conversation remains and can be brought back with --resume
   retired   retired: takes no new tasks and is never brought back
 
@@ -11,16 +13,19 @@ A session that scripts spawn has a spawn token. For an interactive launcher the 
 which `claude --session-id` accepts. `claude --bg` picks the session ID itself, so a background session is
 registered under its token first (`pending`) and re-keyed to its real ID by adopt() as soon as that is
 known. "spawns" maps every token to the session that runs it now; "holds" counts the failed starts of a
-position. See docs/design.md 4.2 and 3.7.
+position; "fallbacks" names the launchers that cannot start a session here at the moment, and what starts
+their sessions instead. See docs/design.md 3.5, 3.7 and 4.2.
 """
 from __future__ import annotations
 
 import json
 import os
+import uuid
 
 from . import core, mailbox
 
-VALID_STATES = ("starting", "live", "closed", "retired")
+VALID_STATES = ("starting", "live", "closing", "closed", "retired")
+RUNNING = ("starting", "live", "closing")        # the states in which a session has, or is getting, a process
 
 
 def _path(root):
@@ -34,6 +39,7 @@ def load(root) -> dict:
     data.setdefault("stations", {})
     data.setdefault("spawns", {})
     data.setdefault("holds", {})
+    data.setdefault("fallbacks", {})
     return data
 
 
@@ -184,7 +190,7 @@ def adopt(root, token, sid, pid=None, reason="replaced", **fields):
             rec, how = cur, "bound"
         else:
             other = cur.get("pid") not in (None, pid) and core.pid_alive(cur.get("pid"))
-            if cur.get("state") == "live" and other:
+            if cur.get("state") in ("live", "closing") and other:
                 return None, None
             rec = {"id": sid, "position": cur["position"], "state": "starting", "activity": "idle",
                    "created": core.iso(), "launcher": cur.get("launcher"), "handle": cur.get("handle"),
@@ -219,6 +225,62 @@ def claim_mail(root, mail: dict, key):
         return mailbox.claim(root, mail, cur["id"] if cur else key)
 
 
+def mark_closing(root, sid, reason: str):
+    """The session's task is over: from now on the courier gives it no mail and does not resume it, and the
+    close that is scheduled next stops it unless it is taken up again first. Returns the record, with the
+    `close_id` the scheduled close has to show, or None when the session is not running."""
+    def fn(data):
+        s = data["sessions"].get(sid)
+        if s is None or s.get("state") not in ("starting", "live", "closing"):
+            return None
+        s.update(state="closing", activity="idle", closed_reason=reason, close_id=uuid.uuid4().hex,
+                 closing_ts=core.now_ts(), updated=core.iso())
+        return dict(s)
+    return update(root, fn)
+
+
+def take_up(root, sid, **fields):
+    """A session that was about to be closed has work again (a prompt reached it): it is live, and the
+    scheduled close finds that out and leaves it alone. Returns the record when it was closing, else None."""
+    def fn(data):
+        s = data["sessions"].get(sid)
+        if s is None or s.get("state") != "closing":
+            return None
+        s.update(state="live", closed_reason=None, close_id=None, closing_ts=None, updated=core.iso())
+        s.update(fields)
+        return dict(s)
+    rec = update(root, fn)
+    if rec:
+        journal(root, "taken-up", session=sid, position=rec.get("position"))
+    return rec
+
+
+def still_closing(root, sid, close_id):
+    """The record of the session if it is still waiting for the close that carries this `close_id`, read
+    under the registry lock; None when it was taken up again, closed by something else, or replaced."""
+    def fn(data):
+        s = data["sessions"].get(sid)
+        if s is None or s.get("state") != "closing" or s.get("close_id") != close_id:
+            return None
+        return dict(s)
+    return update(root, fn)
+
+
+def closed(root, sid, reason: str):
+    """The session's process was stopped, or is gone. A retired session stays retired, and the reason a
+    session was closed for is kept when one is on record already. Returns the record."""
+    def fn(data):
+        s = data["sessions"].get(sid)
+        if s is None:
+            return None
+        if s.get("state") != "retired":
+            s["state"] = "closed"
+        s.update(activity="idle", pid=None, close_id=None, closing_ts=None, updated=core.iso(),
+                 closed_reason=s.get("closed_reason") or reason)
+        return dict(s)
+    return update(root, fn)
+
+
 def hold(root, position):
     """The record of a position's failed starts, or None."""
     return load(root)["holds"].get(position)
@@ -249,6 +311,43 @@ def hold_clear(root, position):
     if position not in load(root)["holds"]:
         return None
     return update(root, lambda data: data["holds"].pop(position, None))
+
+
+def fallback(root, launcher):
+    """What starts the sessions of a launcher that cannot start them at the moment, or None."""
+    return load(root)["fallbacks"].get(launcher)
+
+
+def fallback_set(root, launcher: str, used: str, cause: str, position: str):
+    """Record that `used` starts the sessions `launcher` cannot start (`cause`). Returns (record, whether
+    this is news): news is the first time, or another cause or stand-in than the one on record."""
+    def fn(data):
+        old = data["fallbacks"].get(launcher) or {}
+        new = (old.get("used"), old.get("cause")) != (used, cause)
+        if new:
+            data["fallbacks"][launcher] = {"used": used, "cause": cause, "since": core.iso(), "notified": False,
+                                           "positions": []}
+        rec = data["fallbacks"][launcher]
+        if position not in rec.setdefault("positions", []):
+            rec["positions"].append(position)
+        return dict(rec), new
+    return update(root, fn)
+
+
+def fallback_update(root, launcher, **fields):
+    def fn(data):
+        f = data["fallbacks"].get(launcher)
+        if f is not None:
+            f.update(fields)
+        return dict(f) if f is not None else None
+    return update(root, fn)
+
+
+def fallback_clear(root, launcher):
+    """The launcher starts sessions again. Returns the record that was there, or None."""
+    if launcher not in load(root)["fallbacks"]:
+        return None
+    return update(root, lambda data: data["fallbacks"].pop(launcher, None))
 
 
 def retire(root, sid, reason: str):
@@ -292,4 +391,4 @@ def unstation(root, position, session=None):
 
 def eligible(session: dict) -> bool:
     """In service: not retired and not marked for retirement."""
-    return session.get("state") in ("starting", "live", "closed") and not session.get("retiring")
+    return session.get("state") in ("starting", "live", "closing", "closed") and not session.get("retiring")

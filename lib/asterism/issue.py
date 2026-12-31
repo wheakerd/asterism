@@ -43,7 +43,8 @@ MAX_BODY = 16000        # hard cap on the body of a report, in characters
 # The names below are literal on purpose: a report may only name a component or a kind that is listed here.
 # The tests check that they match the hook handlers, the launchers and the subcommands that really exist.
 
-HOOK_EVENTS = ("session-start", "prompt-submit", "stop", "wait-mail", "pre-compact", "session-end")
+HOOK_EVENTS = ("session-start", "prompt-submit", "stop", "wait-mail", "pre-compact", "session-end",
+               "permission-request")
 LAUNCHERS = ("claude-bg", "orca-tab", "tmux", "current")
 CLI_COMMANDS = ("init", "doctor", "table", "whoami", "mail", "monitor", "hr", "session", "assistant", "issue",
                 "statusline", "mcp")

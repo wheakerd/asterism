@@ -15,8 +15,16 @@ What Claude Code 2.1.352 was measured to do, and what this module does about it 
     or by its own SessionStart hook, whichever comes first.
   - `claude --bg --resume <id>` with any flag starts a copy under a new ID. A background session is resumed
     without flags, which continues it with the options it saved at its first start.
+  - `claude --bg --resume <id>` of a session that is still running starts a copy as well. A session is
+    resumed only when `claude agents --json` no longer lists it with a live process, and a session whose
+    close is scheduled is `closing`, which nothing resumes (docs/design.md 3.5).
   - A background session's processes take their environment from Claude Code's background daemon. Nothing
     here trusts an Orca marker found in such an environment.
+
+Nobody has to step in for a position session to start (docs/design.md 3.7): a failed start is tried again
+for as long as mail waits, a launcher that cannot start sessions here is stood in for by `claude-bg`, and a
+session that cannot be resumed is retired so that a new one takes its mail. The settings file built for a
+spawned session makes it refuse what would be a permission prompt instead of waiting at it (section 6).
 """
 from __future__ import annotations
 
@@ -29,23 +37,44 @@ import sys
 import time
 import uuid
 
-from . import core, issue, mailbox, registry, table as table_mod
+from . import core, issue, lifecycle, mailbox, registry, table as table_mod
 
 NAMES = ("claude-bg", "orca-tab", "tmux")
 RETRY_CAP_SECONDS = 3600          # the wait between two tries never grows beyond this
 NEVER_STARTED_SECONDS = 120       # how long a spawned session may take to show up
+CLOSE_GRACE_SECONDS = 30          # how long a scheduled close may be overdue before `hr sync` does it
+STOP_WAIT_SECONDS = 10            # how long a session that was just stopped may take to leave the listing
 
-# Why a start failed. The first three are conditions of the environment: somebody has to act, and they are
+# Why a start failed. The first four are conditions of the environment: somebody has to act, and they are
 # not problems in Asterism itself, so no report is recorded for them (docs/design.md 3.7).
-ENVIRONMENT = ("workspace-not-trusted", "orca-workspace-unknown", "command-not-found")
+ENVIRONMENT = ("workspace-not-trusted", "orca-workspace-unknown", "command-not-found", "launcher-not-running")
+# The conditions another launcher does not share. An untrusted workspace is not one: only the user can
+# accept the trust prompt, and every launcher needs it.
+FALLBACK_CAUSES = ("orca-workspace-unknown", "command-not-found", "launcher-not-running")
 CAUSES = ENVIRONMENT + ("never-started", "other")
+STILL_RUNNING = "still-running"   # not a failed start: the session to resume has not stopped yet
 _SAID = {
     "workspace-not-trusted": "Claude Code refuses to start a background session in a workspace that was never trusted",
     "orca-workspace-unknown": "Orca does not know the project as a workspace",
     "command-not-found": "the launcher's command was not found",
+    "launcher-not-running": "the launcher's program is not running",
     "never-started": "the launcher reported success, and no session showed up",
+    STILL_RUNNING: "the session's process is still running, and resuming a running session makes Claude Code "
+                   "start a copy",
     "other": "the launcher's command failed",
 }
+_NOT_RUNNING = {"orca-tab": "Orca is not running", "tmux": "the tmux server is not running"}
+
+# The command Orca asks a session to run when it was woken with `orca orchestration send` (measured on Orca
+# 1.4.326, docs/design.md 9 item 6). It prints the message; nothing else of the Orca CLI is allowed, and the
+# bare name `orca`, which is GNOME's screen reader outside an Orca terminal, never is.
+ORCA_CHECK_RULE = "Bash(orca-ide orchestration check *)"
+
+
+def said(cause, launcher=None) -> str:
+    if cause == "launcher-not-running" and launcher in _NOT_RUNNING:
+        return _NOT_RUNNING[launcher]
+    return _SAID.get(cause, _SAID["other"])
 
 
 def choose(root, pos, cfg=None, env=None) -> str:
@@ -59,23 +88,68 @@ def choose(root, pos, cfg=None, env=None) -> str:
     return "orca-tab" if core.in_orca(env) else "claude-bg"
 
 
+def fallback_for(cfg, launcher: str, cause=None):
+    """The launcher that starts a session when `launcher` cannot for a reason of the environment the other
+    one does not share, or None: `launcher_fallback` in the config, `claude-bg` by default, `none` to wait
+    for the chosen launcher instead. Without a cause: what it would be for any of those reasons."""
+    name = (cfg or {}).get("launcher_fallback", core.DEFAULT_CONFIG["launcher_fallback"])
+    if name not in NAMES or name == launcher or launcher not in NAMES:
+        return None
+    return name if cause is None or cause in FALLBACK_CAUSES else None
+
+
+def unattended(root, cfg=None) -> dict:
+    """What a position session does where a permission prompt would appear: {"mode", "source"}.
+
+      deny  the call is refused and the session is told to go on without it or to tell its superior
+      ask   Claude Code prompts, and the session waits until somebody answers
+
+    An explicit `permissions.denyInsteadOfPrompting` in the project's claude-settings.json decides. Without
+    one, `unattended_prompts` in config.json does, and that is `deny` by default."""
+    base = core.read_json(core.state(root) / "claude-settings.json", {}) or {}
+    perms = base.get("permissions") if isinstance(base, dict) else None
+    explicit = perms.get("denyInsteadOfPrompting") if isinstance(perms, dict) else None
+    if isinstance(explicit, bool):
+        return {"mode": "deny" if explicit else "ask", "source": "claude-settings.json"}
+    mode = (cfg or core.load_config(root)).get("unattended_prompts")
+    return {"mode": mode if mode in core.UNATTENDED_PROMPTS else core.DEFAULT_CONFIG["unattended_prompts"],
+            "source": "config.json"}
+
+
 def settings_path(root, token: str):
     return core.run_dir(root) / ("settings-%s.json" % token)
 
 
-def build_settings(root, position: str, token: str):
+def build_settings(root, position: str, token: str, launcher=None):
     """Merge the project's claude-settings.json and the session's identity into one file for --settings.
 
     Claude Code keeps this path among a background session's saved options and uses it again on every
     resume, so the identity in it has to stay true for the session's whole life. The project root, the
     position and the spawn token do. The session ID does not (a background session gets its own, and /clear
     changes it), so it is not in here; the registry maps the token to the session that runs it now.
-    The file is rewritten at every start and resume: the identity stays, the project's settings are fresh."""
+    The file is rewritten at every start and resume: the identity stays, the project's settings are fresh.
+
+    Two things are added for a session nobody watches (docs/design.md 6). Neither grants anything beyond
+    what is named here, and neither is written over a choice the project's file makes itself:
+
+      - `permissions.denyInsteadOfPrompting`, unless the project's file sets it or `unattended_prompts` is
+        `ask`: Claude Code refuses a call that would wait at a permission prompt. The assistant keeps its
+        prompts: it is the session the user talks to.
+      - for a session in an Orca tab, an allow rule for `orca-ide orchestration check`, the command Orca asks
+        a session to run when it was woken with `orca orchestration send`."""
     base = core.read_json(core.state(root) / "claude-settings.json", {}) or {}
     env = dict(base.get("env") or {})
     env.update({"ASTERISM_ROOT": str(root), "ASTERISM_POSITION": position, "ASTERISM_SPAWN": token})
     merged = dict(base)
     merged["env"] = env
+    perms = dict(base["permissions"]) if isinstance(base.get("permissions"), dict) else {}
+    if launcher == "orca-tab":
+        allow = list(perms["allow"]) if isinstance(perms.get("allow"), list) else []
+        perms["allow"] = allow + [r for r in (ORCA_CHECK_RULE,) if r not in allow]
+    if position != core.ASSISTANT and "denyInsteadOfPrompting" not in perms and unattended(root)["mode"] == "deny":
+        perms["denyInsteadOfPrompting"] = True
+    if perms:
+        merged["permissions"] = perms
     path = settings_path(root, token)
     core.write_json(path, merged)
     return path
@@ -85,14 +159,14 @@ def session_name(position: str, token: str) -> str:
     return "%s-%s" % (position, token[:8])
 
 
-def claude_argv(root, pos, token: str, prompt: str, background: bool, resume=None, cfg=None):
+def claude_argv(root, pos, token: str, prompt: str, background: bool, resume=None, cfg=None, launcher=None):
     """The claude command line. token is the spawn token; resume is the ID of the session to continue.
 
     An interactive session takes the token as its session ID (`--session-id`), which Claude Code accepts
     there. A background session gets no `--session-id`, because `--bg` ignores it, and no flag at all on
     resume, because any flag makes Claude Code start a copy under a new ID."""
     cfg = cfg or core.load_config(root)
-    settings = build_settings(root, pos.name, token)
+    settings = build_settings(root, pos.name, token, launcher or ("claude-bg" if background else None))
     argv = [core.tool("claude")] + (["--bg"] if background else [])
     if resume:
         argv += ["--resume", resume]
@@ -140,12 +214,12 @@ def _run(root, pos, token: str, prompt: str, launcher: str, resume=None) -> dict
                 "detail": "This launcher cannot be started by a script: %s" % launcher}
     if launcher == "claude-bg":
         rc, out, err = core.run_cmd(claude_argv(root, pos, token, prompt, True, resume), cwd=root, timeout=120)
-        said = out + err
-        short = re.search(r"backgrounded\s*\S?\s*([0-9a-f]{6,})", said)
-        copy = re.search(r"started a copy as\s+([0-9a-f]{6,})", said)
-        return {"ok": rc == 0, "handle": short.group(1) if short else None, "detail": said.strip(), "rc": rc,
+        text = out + err
+        short = re.search(r"backgrounded\s*\S?\s*([0-9a-f]{6,})", text)
+        copy = re.search(r"started a copy as\s+([0-9a-f]{6,})", text)
+        return {"ok": rc == 0, "handle": short.group(1) if short else None, "detail": text.strip(), "rc": rc,
                 "copy": copy.group(1) if copy and rc == 0 else None}
-    base = claude_argv(root, pos, token, prompt, False, resume)
+    base = claude_argv(root, pos, token, prompt, False, resume, launcher=launcher)
     if launcher == "orca-tab":
         argv = [core.tool("orca"), "terminal", "create", "--worktree", "path:%s" % root,
                 "--title", session_name(pos.name, token), "--command", shlex.join(base), "--json"]
@@ -171,77 +245,110 @@ def _run(root, pos, token: str, prompt: str, launcher: str, resume=None) -> dict
 # ---- failed starts: whose problem it is, who is told, and how often it is tried again ----
 
 def classify(launcher: str, rc, detail: str) -> str:
-    """Why a launcher's command failed, as one of CAUSES."""
+    """Why a launcher's command failed, as one of CAUSES.
+
+    `Workspace not trusted` and `selector_not_found` were measured. `runtime_unavailable` is the error code
+    with which the CLI of Orca 1.4.326 says "Orca isn't running" (read in its files, not triggered), and
+    `no server running` / `error connecting to` is what tmux prints without a server (not triggered)."""
+    detail = detail or ""
     if rc == 127:
         return "command-not-found"
-    if launcher == "claude-bg" and "Workspace not trusted" in (detail or ""):
+    if launcher == "claude-bg" and "Workspace not trusted" in detail:
         return "workspace-not-trusted"
-    if launcher == "orca-tab" and "selector_not_found" in (detail or ""):
-        return "orca-workspace-unknown"
+    if launcher == "orca-tab":
+        if "selector_not_found" in detail:
+            return "orca-workspace-unknown"
+        if "runtime_unavailable" in detail:
+            return "launcher-not-running"
+    if launcher == "tmux" and ("no server running" in detail or "error connecting to" in detail):
+        return "launcher-not-running"
     return "other"
 
 
-def advice(root, position: str, launcher: str, cause: str) -> str:
-    """What whoever has to act can do about a failed start."""
-    retry = "Then run `asterism session retry %s`." % position
+def remedy(root, launcher: str, cause: str) -> str:
+    """What removes the cause of a failed start. Somebody has to do it; nothing does it for them."""
     root = shlex.quote(str(root))
+    other = ("choose another launcher for the position (claude-bg or tmux, in the Launcher column of the position "
+             "table or as `launcher` in .asterism/config.json)")
     if cause == "workspace-not-trusted":
-        return ("Run `claude` in %s once, accept the trust prompt and exit. %s `asterism doctor` checks this "
-                "beforehand." % (root, retry))
+        return ("Run `claude` in %s once, accept the trust prompt and exit. `asterism doctor` checks this "
+                "beforehand." % root)
     if cause == "orca-workspace-unknown":
         return ("The orca-tab launcher opens the tab with `--worktree path:%s`, and Orca accepts that only for a "
-                "project it knows as a workspace. Add the project to Orca as a workspace, or choose another "
-                "launcher for the position (claude-bg or tmux, in the Launcher column of the position table or "
-                "as `launcher` in .asterism/config.json). %s" % (root, retry))
+                "project it knows as a workspace. Add the project to Orca as a workspace, or %s." % (root, other))
     if cause == "command-not-found":
-        return "`asterism doctor` says which command is missing and how to get it. %s" % retry
+        return "`asterism doctor` says which command is missing and how to get it."
+    if cause == "launcher-not-running":
+        return "Start %s, or %s." % ("Orca" if launcher == "orca-tab" else "a tmux server (any tmux session)", other)
     if cause == "never-started":
         return ("Look at what the launcher opened (`claude agents`, the Orca tab, the tmux window). An "
-                "interactive session in a workspace that was never trusted waits at the trust prompt. %s" % retry)
-    return ("It was recorded as a problem in Asterism itself (`asterism issue list`). When the cause is fixed, "
-            "run `asterism session retry %s`." % position)
+                "interactive session in a workspace that was never trusted waits at the trust prompt.")
+    if cause == STILL_RUNNING:
+        return "It is resumed as soon as it has stopped."
+    return "It was recorded as a problem in Asterism itself (`asterism issue list`)."
 
 
-def held(root, position: str):
-    """Why the courier may not start a session of this position right now, or None when it may."""
+def advice(root, position: str, launcher: str, cause: str) -> str:
+    """What whoever has to act can do about a failed start. The courier tries again by itself; `asterism
+    session retry` only makes the next try happen at once."""
+    if cause == STILL_RUNNING:
+        return remedy(root, launcher, cause)
+    return ("%s The courier tries again by itself; `asterism session retry %s` makes it try at once."
+            % (remedy(root, launcher, cause), position))
+
+
+def held_why(root, position: str):
+    """Why the courier may not start a session of this position right now, as (key, text), or None when it
+    may. The key names the reason and stays the same while only the remaining time changes."""
     h = registry.hold(root, position)
     if not h:
         return None
-    said = _SAID.get(h.get("cause"), _SAID["other"])
-    if h.get("stopped"):
-        return ("%d starts of a %s session failed in a row (%s), so the courier has stopped trying. When the "
-                "cause is fixed, run `asterism session retry %s`." % (h.get("failures") or 0, position, said, position))
     left = float(h.get("next_ts") or 0) - core.now_ts()
-    if left > 0:
-        return ("the last start of a %s session failed (%s); the courier tries again in %d seconds, or at once "
-                "after `asterism session retry %s`." % (position, said, int(left) + 1, position))
-    return None
+    if left <= 0:
+        return None
+    key = "hold:%s:%s" % (h.get("cause"), h.get("failures"))
+    return key, ("the last start of a %s session failed (%s); the courier tries again in %d seconds, or at once "
+                 "after `asterism session retry %s`."
+                 % (position, said(h.get("cause"), h.get("launcher")), int(left) + 1, position))
 
 
-def note_failure(root, position: str, launcher: str, cause: str, resume=False, exit_code=None, detail="") -> dict:
+def held(root, position: str):
+    """The text of held_why, or None."""
+    why = held_why(root, position)
+    return why[1] if why else None
+
+
+def retry_wait(cfg, failures: int) -> float:
+    """How long the courier waits after this many failed starts in a row: `spawn_retry_seconds`, twice as
+    long after every further failure up to the `spawn_max_attempts`-th, and never more than an hour. After
+    that it stays there: the courier keeps trying for as long as mail waits."""
+    steps = min(max(1, int(failures)), max(1, int(cfg["spawn_max_attempts"])))
+    return min(float(cfg["spawn_retry_seconds"]) * 2 ** (steps - 1), RETRY_CAP_SECONDS)
+
+
+def note_failure(root, position: str, launcher: str, cause: str, resume=False, exit_code=None, detail="",
+                 extra="", tell=False) -> dict:
     """Count a failed start of a position, set the wait before the next try, and tell the assistant when
-    somebody has to act: at once for a condition of the environment, otherwise when the courier stops trying.
-    Returns the hold."""
+    somebody ought to look: at once for a condition of the environment, otherwise after `spawn_max_attempts`
+    failures in a row, or when the caller says so (tell). One notice per run of failures. The courier never
+    stops trying. Returns the hold."""
     cfg = core.load_config(root)
+    limit = max(1, int(cfg["spawn_max_attempts"]))
     n = int((registry.hold(root, position) or {}).get("failures") or 0) + 1
-    stopped = n >= max(1, int(cfg["spawn_max_attempts"]))
-    wait = min(float(cfg["spawn_retry_seconds"]) * 2 ** (n - 1), RETRY_CAP_SECONDS)
+    wait = retry_wait(cfg, n)
     hold = registry.hold_failed(root, position, cause=cause, launcher=launcher, resume=bool(resume),
-                                exit_code=exit_code, stopped=stopped,
-                                next_ts=None if stopped else core.now_ts() + wait)
+                                exit_code=exit_code, wait=wait, next_ts=core.now_ts() + wait)
     registry.journal(root, "start-failed", position=position, launcher=launcher, resume=bool(resume), cause=cause,
-                     exit_code=exit_code, failures=hold["failures"], stopped=stopped, detail=(detail or "")[:200])
-    if not hold.get("notified") and (cause in ENVIRONMENT or stopped) and position != core.ASSISTANT:
-        left = max(0, int(cfg["spawn_max_attempts"]) - hold["failures"])
-        body = ("A session of position %s could not be %s with the %s launcher: %s.\n\n%s\n\n%s Mail for the "
-                "position waits in its mailbox meanwhile."
-                % (position, "resumed" if resume else "started", launcher, _SAID.get(cause, _SAID["other"]),
-                   advice(root, position, launcher, cause),
-                   "The courier has stopped trying." if stopped else
-                   "The courier tries %d more time(s), with a growing wait in between, and then stops." % left))
-        if resume:
-            body += (" If one session keeps failing to resume, retire it with `asterism hr retire <session ID>`; "
-                     "the next task then gets a new session.")
+                     exit_code=exit_code, failures=hold["failures"], wait=int(wait), detail=(detail or "")[:200])
+    if not hold.get("notified") and (tell or cause in ENVIRONMENT or n >= limit) and position != core.ASSISTANT:
+        body = ("A session of position %s could not be %s with the %s launcher: %s.\n\n%s\n\nMail for the "
+                "position waits in its mailbox meanwhile. The courier keeps trying for as long as mail waits, "
+                "every %d seconds at most; nobody has to start it again. This notice is sent once for this run "
+                "of failures (%d so far)."
+                % (position, "resumed" if resume else "started", launcher, said(cause, launcher),
+                   advice(root, position, launcher, cause), int(retry_wait(cfg, limit)), hold["failures"]))
+        if extra:
+            body += "\n\n" + extra
         try:
             mailbox.send(root, core.HR, None, core.ASSISTANT, "Sessions of %s cannot be started" % position, body,
                          type="notice")
@@ -251,22 +358,28 @@ def note_failure(root, position: str, launcher: str, cause: str, resume=False, e
     return hold
 
 
-def _failed(root, pos, launcher: str, resume: bool, run: dict) -> dict:
+def _failure(root, pos, launcher: str, resume: bool, run: dict) -> dict:
+    """What spawn and resume return for a launcher's command that failed. Only a failure the environment
+    does not explain is recorded as a problem in Asterism itself. Nothing is counted here."""
     cause = classify(launcher, run["rc"], run["detail"])
-    if run["rc"] is not None:
-        if cause == "other":                     # an environment condition is not a problem in Asterism itself
-            issue.record(root, "launcher:%s" % launcher, "resume-failed" if resume else "spawn-failed",
-                         exit_code=run["rc"])
-        note_failure(root, pos.name, launcher, cause, resume=resume, exit_code=run["rc"], detail=run["detail"])
+    if run["rc"] is not None and cause == "other":
+        issue.record(root, "launcher:%s" % launcher, "resume-failed" if resume else "spawn-failed",
+                     exit_code=run["rc"])
     return {"ok": False, "session": None, "launcher": launcher, "handle": None, "detail": run["detail"],
-            "cause": cause, "advice": advice(root, pos.name, launcher, cause) if run["rc"] is not None else None}
+            "cause": cause, "rc": run["rc"],
+            "advice": advice(root, pos.name, launcher, cause) if run["rc"] is not None else None}
 
 
 def explain(res: dict) -> str:
     """A failed start as one text for a person: what the launcher said, and what to do."""
-    said = _SAID.get(res.get("cause"), _SAID["other"])
-    return "%s. %s%s" % (said[0].upper() + said[1:], res.get("advice") or "",
-                         "\nThe launcher said: %s" % res["detail"][:400] if res.get("detail") else "")
+    text = said(res.get("cause"), res.get("launcher"))
+    out = "%s. %s%s" % (text[0].upper() + text[1:], res.get("advice") or "",
+                        "\nThe launcher said: %s" % res["detail"][:400] if res.get("detail") else "")
+    first = res.get("first")
+    if first:
+        out += ("\nBefore that the %s launcher, the one chosen for the position, could not start it either: %s."
+                % (first.get("launcher"), said(first.get("cause"), first.get("launcher"))))
+    return out
 
 
 # ---- spawn and resume -----------------------------------------------------
@@ -294,26 +407,33 @@ def locate(rows, short=None, name=None):
     return named[0] if len(named) == 1 else None
 
 
-def spawn(root, pos, prompt: str, launcher=None, activity="busy", cfg=None) -> dict:
-    """Spawn a new session of a position. Returns {"ok", "session", "launcher", "handle", "detail", "cause",
-    "advice"}. "session" is the session's key in the registry: its real ID when that is known already,
-    otherwise its spawn token, which adopt() replaces later; registry.claim_mail takes either.
+def running(sid: str, settle=0.0) -> bool:
+    """Whether Claude Code lists the session with a process that is alive: `pid` is in a row of `claude
+    agents --json` only while the process is [docs: agent-view]. With settle, a session that was stopped a
+    moment ago is given that many seconds to leave."""
+    deadline = time.time() + float(settle or 0)
+    while True:
+        row = agents().get(sid)
+        if not (row and core.pid_alive(row.get("pid"))):
+            return False
+        if time.time() >= deadline:
+            return True
+        time.sleep(0.5)
 
-    A spawn that fails leaves no registry entry. A failure is counted against the position (note_failure);
-    only one that is not explained by the environment is recorded as a problem in Asterism itself. The count
-    is not reset here: a launcher that reports success has not shown that a session starts. The SessionStart
-    of a session scripts started resets it, and so does `asterism session retry`."""
-    cfg = cfg or core.load_config(root)
-    launcher = launcher or choose(root, pos, cfg)
+
+def _spawn_with(root, pos, prompt: str, launcher: str, activity: str) -> dict:
+    """One try with one launcher. A try that fails leaves nothing behind: no registry entry and no settings
+    file."""
     if launcher not in NAMES:
-        return _failed(root, pos, launcher, False, _run(root, pos, "", prompt, launcher))
+        return _failure(root, pos, launcher, False, _run(root, pos, "", prompt, launcher))
     token = str(uuid.uuid4())
     registry.register(root, token, pos.name, state="starting", activity=activity, launcher=launcher,
                       pending=True, spawn=token, settings=str(settings_path(root, token)))
     run = _run(root, pos, token, prompt, launcher)
     if not run["ok"]:
         registry.remove(root, token)
-        return _failed(root, pos, launcher, False, run)
+        core.unlink(settings_path(root, token))
+        return _failure(root, pos, launcher, False, run)
     if run["handle"]:
         registry.set_fields(root, token, handle=run["handle"])
     if launcher == "claude-bg":                  # its real ID, if Claude Code lists the session already
@@ -323,25 +443,127 @@ def spawn(root, pos, prompt: str, launcher=None, activity="busy", cfg=None) -> d
                            handle=row.get("id") or run["handle"])
     cur = registry.current(root, token) or {}
     return {"ok": True, "session": cur.get("id") or token, "launcher": launcher,
-            "handle": cur.get("handle") or run["handle"], "detail": run["detail"], "cause": None, "advice": None}
+            "handle": cur.get("handle") or run["handle"], "detail": run["detail"], "cause": None, "advice": None,
+            "rc": run["rc"]}
 
 
-def resume(root, pos, session: dict, prompt: str) -> dict:
+def _note_fallback(root, position: str, launcher: str, used: str, cause: str) -> None:
+    """Sessions of `launcher` are started with `used` from now on: said once in the journal and once in a
+    notice to the assistant, however many sessions and positions it concerns."""
+    rec, news = registry.fallback_set(root, launcher, used, cause, position)
+    if news:
+        registry.journal(root, "launcher-fallback", launcher=launcher, used=used, cause=cause, position=position)
+    if rec.get("notified"):
+        return
+    body = ("The %s launcher cannot start sessions here: %s. Until it can, the sessions it would open are "
+            "started with the %s launcher instead (first for position %s). %s\n\n%s\n\nNothing has to be "
+            "done for the work to go on. The %s launcher is tried again at every start, and this ends by itself "
+            "when it works. To wait for it instead of standing in, set `launcher_fallback` to `none` in "
+            ".asterism/config.json."
+            % (launcher, said(cause, launcher), used, position,
+               "Background sessions are listed by `claude agents`; `claude attach <short ID>` opens one."
+               if used == "claude-bg" else "", remedy(root, launcher, cause), launcher))
+    try:
+        mailbox.send(root, core.HR, None, core.ASSISTANT,
+                     "Sessions start with %s instead of %s" % (used, launcher), body, type="notice")
+        registry.fallback_update(root, launcher, notified=True)
+    except core.AsterismError:
+        pass
+
+
+def spawn(root, pos, prompt: str, launcher=None, activity="busy", cfg=None, count=None) -> dict:
+    """Spawn a new session of a position. Returns {"ok", "session", "launcher", "handle", "detail", "cause",
+    "advice"}. "session" is the session's key in the registry: its real ID when that is known already,
+    otherwise its spawn token, which adopt() replaces later; registry.claim_mail takes either.
+
+    Without a launcher the position's own is chosen. When that one cannot start a session for a reason of
+    the environment that another launcher does not share (Orca does not know the workspace, Orca or tmux is
+    missing or not running), the session is started with the fallback launcher instead, `claude-bg` unless
+    the config says otherwise, and "fallback_from" names the launcher that could not. A launcher that was
+    named is the caller's choice and has no fallback.
+
+    A spawn that fails leaves no registry entry and no file. With count, the failure is counted against the
+    position (note_failure): that is the courier's bookkeeping, so it is the default only when the launcher
+    was chosen here, and a start somebody runs by hand passes count=False and never puts a position on hold.
+    The count is not reset here: a launcher that reports success has not shown that a session starts. The
+    SessionStart of a session scripts started resets it, and so does `asterism session retry`."""
+    cfg = cfg or core.load_config(root)
+    chosen = launcher is None
+    count = chosen if count is None else count
+    launcher = launcher or choose(root, pos, cfg)
+    res = _spawn_with(root, pos, prompt, launcher, activity)
+    if chosen and res["ok"]:
+        if registry.fallback_clear(root, launcher):
+            registry.journal(root, "launcher-fallback-ended", launcher=launcher, position=pos.name)
+    elif chosen and res.get("rc") is not None:
+        other = fallback_for(cfg, launcher, res["cause"])
+        if other:
+            second = _spawn_with(root, pos, prompt, other, activity)
+            if second["ok"]:
+                _note_fallback(root, pos.name, launcher, other, res["cause"])
+                return dict(second, fallback_from=launcher, fallback_cause=res["cause"])
+            res = dict(second, first=res)
+    if not res["ok"] and count and res.get("rc") is not None:
+        note_failure(root, pos.name, res["launcher"], res["cause"], exit_code=res["rc"], detail=res["detail"],
+                     extra=("The %s launcher was tried because %s, the one chosen for the position, could not "
+                            "start the session either: %s."
+                            % (res["launcher"], res["first"]["launcher"],
+                               said(res["first"]["cause"], res["first"]["launcher"])) if res.get("first") else ""))
+    return res
+
+
+def _resume_failed(root, pos, session: dict, launcher: str, cause: str, exit_code=None, detail="") -> None:
+    """Count a failed resume against the position and against the session. A session that keeps failing to
+    resume for a reason of its own (not the environment's) is given up on after `spawn_max_attempts` tries:
+    it is retired, the mail it held goes back into the queue, and the position's next start is a new
+    session. Nobody has to retire it by hand."""
+    sid = session["id"]
+    n = int((registry.get(root, sid) or {}).get("resume_failures") or 0) + 1
+    registry.set_fields(root, sid, resume_failures=n)
+    limit = max(1, int(core.load_config(root)["spawn_max_attempts"]))
+    give_up = n >= limit and cause not in ENVIRONMENT
+    note_failure(root, pos.name, launcher, cause, resume=True, exit_code=exit_code, detail=detail, tell=give_up,
+                 extra=("Session %s failed to resume %d times in a row and was retired. The mail it held went "
+                        "back into the queue, and the next start is a new session." % (sid, n)) if give_up else "")
+    if give_up:
+        registry.retire(root, sid, "could not be resumed (%s)" % cause)
+        back = mailbox.release(root, pos.name, sid, tasks=True)
+        registry.hold_clear(root, pos.name)      # the failures were this session's: a new one is tried at once
+        registry.journal(root, "resume-gave-up", session=sid, position=pos.name, cause=cause, failures=n,
+                         requeued=back)
+        forget_run_files(root, sid)
+
+
+def resume(root, pos, session: dict, prompt: str, count=True, settle=0.0) -> dict:
     """Resume a session whose process is gone. Returns what spawn returns.
 
+    A session that Claude Code still lists with a live process is not resumed: resuming it would start a
+    copy. The result then has the cause `still-running`, which is not a failed start; the caller leaves the
+    mail waiting and the next delivery pass tries again. settle gives a session that was stopped just now
+    that many seconds to leave the listing.
+
     The session is `starting` while this runs. Should Claude Code continue it as a copy under a new ID all
-    the same, the copy takes the session's place (registry.adopt) instead of being a stranger."""
+    the same, the copy takes the session's place (registry.adopt) instead of being a stranger. With count,
+    a failure is counted against the position and the session; a resume run by hand passes count=False."""
     sid, launcher = session["id"], session.get("launcher")
     if launcher not in NAMES:
-        return _failed(root, pos, launcher, True, _run(root, pos, "", prompt, launcher))
+        return _failure(root, pos, launcher, True, _run(root, pos, "", prompt, launcher))
+    if running(sid, settle):
+        return {"ok": False, "session": None, "launcher": launcher, "handle": None, "detail": "", "rc": None,
+                "cause": STILL_RUNNING, "advice": advice(root, pos.name, launcher, STILL_RUNNING)}
     token = session.get("spawn") or sid
     before = session.get("state") if session.get("state") in ("live", "closed", "retired") else "closed"
     if before != "retired":
-        registry.set_fields(root, sid, state="starting", activity="busy")
+        registry.set_fields(root, sid, state="starting", activity="busy", closed_reason=None)
     run = _run(root, pos, token, prompt, launcher, resume=sid)
     if not run["ok"]:
-        registry.set_fields(root, sid, state=before, activity="idle")
-        return _failed(root, pos, launcher, True, run)
+        registry.set_fields(root, sid, state=before, activity="idle", closed_reason=session.get("closed_reason"))
+        res = _failure(root, pos, launcher, True, run)
+        if count and run["rc"] is not None:
+            _resume_failed(root, pos, session, launcher, res["cause"], exit_code=run["rc"], detail=run["detail"])
+        return res
+    if session.get("resume_failures"):
+        registry.set_fields(root, sid, resume_failures=0)
     if run["copy"]:
         registry.journal(root, "resume-copied", session=sid, position=pos.name, copy=run["copy"])
         row = locate(agents().values(), run["copy"])
@@ -352,27 +574,89 @@ def resume(root, pos, session: dict, prompt: str) -> dict:
         registry.set_fields(root, sid, handle=run["handle"])
     cur = registry.current(root, sid) or {}
     return {"ok": True, "session": cur.get("id") or sid, "launcher": launcher,
-            "handle": cur.get("handle") or run["handle"], "detail": run["detail"], "cause": None, "advice": None}
+            "handle": cur.get("handle") or run["handle"], "detail": run["detail"], "cause": None, "advice": None,
+            "rc": run["rc"]}
 
 
 def abandon(root, session: dict) -> int:
     """A spawn whose session never showed up: close what the launcher opened, put its mail back in the queue,
-    forget the entry (it was never a session, so there is nothing to resume) and count the failure. Returns
-    how many pieces of mail went back."""
+    forget the entry and its files (it was never a session, so there is nothing to resume) and count the
+    failure. Returns how many pieces of mail went back."""
     sid, position, launcher = session["id"], session["position"], session.get("launcher")
     close(root, session)
-    n = 0
-    for m in mailbox.listing(root, position, "cur"):
-        if m.get("claimed_by") == sid:
-            mailbox.requeue(root, m)
-            n += 1
-    for m in mailbox.listing(root, position, "new"):
-        if (m.get("to") or {}).get("session") == sid:
-            mailbox.assign(root, m, None)
+    n = mailbox.release(root, position, sid, tasks=True)
     registry.remove(root, sid)
+    forget_run_files(root, sid, token=session.get("spawn") or sid)
     registry.journal(root, "abandon", session=sid, position=position, launcher=launcher, requeued=n)
     issue.record(root, "launcher:%s" % launcher, "session-never-started")
     note_failure(root, position, launcher, "never-started")
+    return n
+
+
+def never_resumed(root, session: dict) -> None:
+    """A resume the launcher reported as started, and the session never came back (`hr sync` found out)."""
+    pos = table_mod.load(root).positions.get(session["position"])
+    issue.record(root, "launcher:%s" % session.get("launcher"), "session-never-started")
+    if pos is not None:
+        _resume_failed(root, pos, session, session.get("launcher"), "never-started")
+
+
+# ---- what a session leaves in .asterism/run/ ------------------------------
+
+def _settings_needed(data: dict, token: str) -> bool:
+    """Whether a session that runs, or that can still be resumed, was started with this token's settings
+    file. Claude Code reads the file again when it resumes a background session."""
+    for s in data["sessions"].values():
+        if token in (s.get("spawn"), s.get("id")) and (s.get("state") != "retired" or core.pid_alive(s.get("pid"))):
+            return True
+    return False
+
+
+def _forget_waiter(root, sid: str) -> None:
+    marker = core.run_dir(root) / ("wait-%s.json" % sid)
+    if not core.pid_alive((core.read_json(marker) or {}).get("pid")):
+        core.unlink(marker)
+        core.unlink(str(marker) + ".lock")
+
+
+def forget_run_files(root, sid: str, token=None) -> None:
+    """Remove what a session that is gone left in .asterism/run/: the marker of its mail waiter, which is
+    killed with the session and cannot clean up after itself, the usage record of the status line helper,
+    and its settings file once no session that can come back was started with it."""
+    _forget_waiter(root, sid)
+    core.unlink(core.run_dir(root) / ("ctx-%s.json" % sid))
+    rec = registry.get(root, sid) or {}
+    token = token or rec.get("spawn")
+    if token and not _settings_needed(registry.load(root), token):
+        core.unlink(settings_path(root, token))
+
+
+def sweep_run_files(root) -> int:
+    """The same for everything in .asterism/run/, whoever left it there: a failed spawn of an earlier
+    version, a session that was killed, a registry that was reset. `hr sync` runs it. Returns how many
+    files went."""
+    data, run, n = registry.load(root), core.run_dir(root), 0
+    by_id = data["sessions"]
+
+    def gone(sid):
+        return (by_id.get(sid) or {}).get("state") not in registry.RUNNING
+
+    for f in run.glob("settings-*.json"):
+        if not _settings_needed(data, f.name[len("settings-"):-len(".json")]):
+            n += core.unlink(f)
+    for f in run.glob("wait-*.json"):
+        if not core.pid_alive((core.read_json(f) or {}).get("pid")):
+            n += core.unlink(f)
+    for f in run.glob("wait-*.json.lock"):
+        if gone(f.name[len("wait-"):-len(".json.lock")]) and not os.path.exists(str(f)[:-len(".lock")]):
+            n += core.unlink(f)
+    for f in run.glob("ctx-*.json"):
+        try:
+            old = core.now_ts() - f.stat().st_mtime > lifecycle.STATUSLINE_FRESH_SECONDS
+        except OSError:
+            continue
+        if old and gone(f.name[len("ctx-"):-len(".json")]):
+            n += core.unlink(f)
     return n
 
 
@@ -409,7 +693,8 @@ def wake(root, pos, session: dict, text: str):
     launcher; a handle from the environment is never used, and a session the user opened is never woken by
     a script. Background and tmux sessions are stopped and then resumed with the text as the prompt, except
     the assistant: it is the session the user talks to, also when `asterism assistant start` made it a
-    background session, and it is never stopped under them.
+    background session, and it is never stopped under them. The resume waits until Claude Code no longer
+    lists the stopped session with a process; while it does, nothing is resumed.
     """
     launcher, handle = session.get("launcher"), session.get("handle") or ""
     if pos.name == core.ASSISTANT:
@@ -428,46 +713,89 @@ def wake(root, pos, session: dict, text: str):
         stopped, _ = close(root, session)
         if not stopped and core.pid_alive(session.get("pid")):
             return False, None                   # still running: a resume now would make Claude Code start a copy
-        res = resume(root, pos, session, text)
+        res = resume(root, pos, session, text, settle=STOP_WAIT_SECONDS)
+        if res.get("cause") == STILL_RUNNING:
+            return False, None                   # it did not stop: it stays live, and the next pass tries again
         if not res["ok"]:
-            registry.set_fields(root, session["id"], state="closed", activity="idle",
-                                closed_reason="stopped to be woken, and the resume failed")
+            registry.closed(root, session["id"], "stopped to be woken, and the resume failed")
         return res["ok"], None                   # resume() has recorded the handle where it belongs
     return False, None
 
 
-def schedule_close(root, sid: str, delay=None) -> None:
+def schedule_close(root, sid: str, close_id=None, delay=None) -> None:
     """Close the session after the hook has returned: a small process detached from this process group
-    does it."""
+    does it. close_id is what registry.mark_closing returned: the close stops the session only if it is
+    still waiting for this very close by then."""
     if delay is None:
         delay = core.load_config(root).get("close_delay_seconds", 2.0)
     if os.environ.get("ASTERISM_SYNC_CLOSE") == "1":   # for tests: run synchronously
-        do_close(root, sid)
+        do_close(root, sid, expect=close_id)
         return
     env = dict(os.environ)
     env["ASTERISM_ROOT"] = str(root)
     env["PYTHONPATH"] = str(core.PACKAGE_ROOT / "lib")
-    subprocess.Popen([sys.executable, "-m", "asterism", "session", "close", sid, "--delay", str(delay)],
-                     env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+    argv = [sys.executable, "-m", "asterism", "session", "close", sid, "--delay", str(delay)]
+    subprocess.Popen(argv + (["--expect", close_id] if close_id else []), env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def do_close(root, sid: str, delay=0.0):
+def do_close(root, sid: str, delay=0.0, expect=None, deliver=None):
+    """Close a session. Returns (whether the close ran, detail).
+
+    With expect, this is the close that was scheduled when the session's task ended. It rechecks under the
+    registry lock that the session is still `closing` for this very close and stops nothing otherwise: a
+    session that was taken up again in the meantime (a prompt reached it) stays as it is. Whatever came of
+    it, a delivery pass follows, so that mail which arrived while the session was closing reaches a session
+    at once: this one resumed, another one, or a new one.
+
+    Mail the session had claimed and never acknowledged goes back into the queue, so nothing stays delivered
+    to a session that was closed."""
     if delay:
         time.sleep(float(delay))
-    session = registry.get(root, sid)
+    deliver = expect is not None if deliver is None else deliver
+    session = registry.still_closing(root, sid, expect) if expect is not None else registry.get(root, sid)
     if not session:
-        return False, "No such session in the registry: %s" % sid
+        now = registry.get(root, sid)
+        if expect is None or now is None:
+            return False, "No such session in the registry: %s" % sid
+        detail = "not closed: the session is %s, no longer waiting for this close" % now.get("state")
+        registry.journal(root, "close-skipped", session=sid, position=now.get("position"), state=now.get("state"))
+        if deliver:
+            _deliver_after_close(root)
+        return False, detail
     ok, detail = close(root, session)
     state = session.get("state")
     if ok or not core.pid_alive(session.get("pid")):
-        if state not in ("retired", "closed"):
-            registry.set_fields(root, sid, state="closed", activity="idle", closed_reason="closed by script")
-    elif state == "closed":
+        registry.closed(root, sid, "closed by script")
+        mailbox.release(root, session["position"], sid)
+        forget_run_files(root, sid)
+    elif state in ("closed", "closing"):
         # The close did not happen and the process is still there. The registry must not call it closed.
-        registry.set_fields(root, sid, state="live", activity="idle", closed_reason=None)
+        registry.set_fields(root, sid, state="live", activity="idle", closed_reason=None, close_id=None,
+                            closing_ts=None)
     registry.journal(root, "close", session=sid, position=session.get("position"), ok=ok, detail=detail[:200])
+    if deliver:
+        _deliver_after_close(root)
     return ok, detail
+
+
+def _deliver_after_close(root) -> None:
+    from . import courier                        # courier imports this module
+    try:
+        courier.route_all(root)
+    except core.AsterismError as e:
+        registry.journal(root, "deliver-error", error=str(e)[:200])
+
+
+def close_overdue(root, session: dict) -> bool:
+    """A session that has been `closing` for longer than its close can take: the process that was to close it
+    is gone. Do the close now. Returns whether this session was overdue."""
+    cfg = core.load_config(root)
+    age = core.now_ts() - float(session.get("closing_ts") or 0)
+    if age < float(cfg.get("close_delay_seconds") or 0) + CLOSE_GRACE_SECONDS:
+        return False
+    do_close(root, session["id"], expect=session.get("close_id"), deliver=False)
+    return True
 
 
 def position_of(root, session: dict):
