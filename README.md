@@ -10,6 +10,8 @@
 
 [![Version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fwheakerd%2Fasterism%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=version&style=for-the-badge&color=0f766e)](.claude-plugin/plugin.json) [![Claude Code 2.1.345 or later](https://img.shields.io/badge/Claude%20Code-2.1.345%2B-6d28d9?style=for-the-badge)](#requirements) [![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-0369a1?style=for-the-badge)](#requirements) [![Python 3, standard library only](https://img.shields.io/badge/python-3%20%C2%B7%20stdlib%20only-3776ab?style=for-the-badge)](#requirements) [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-b45309?style=for-the-badge)](LICENSE)
 
+[![Tests](https://github.com/wheakerd/asterism/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/wheakerd/asterism/actions/workflows/tests.yml)
+
 A position-based multi-session AI workflow for Claude Code. Positions work together through separate sessions and mail, not through subagents.
 
 [![Star Asterism on GitHub](https://img.shields.io/github/stars/wheakerd/asterism?style=for-the-badge&logo=github&label=star&color=f59e0b)](https://github.com/wheakerd/asterism/stargazers)
@@ -23,7 +25,7 @@ The reasoning behind the design is in [docs/design.md](docs/design.md).
 ## Requirements
 
 - Linux x86_64. Developed on Fedora 45; any RPM-based distribution should do.
-- `python3` (standard library only, written to the 3.9 grammar; the full test suite has run on 3.12, 3.13 and 3.15, and no other version has actually been run) and `bash`.
+- `python3`, 3.9 or later (standard library only; the test suite runs in CI on every version from 3.9 to 3.15), and `bash`.
 - Claude Code 2.1.345 or later (the `context_window` field in hook input, `asyncRewake`, background sessions).
 - Optional: Orca (to open sessions in new tabs), tmux, and the GitHub CLI `gh` (to send a report about a problem in Asterism itself).
 
@@ -61,7 +63,8 @@ tests/                    automated tests and the stubs for claude, orca, tmux a
 assets/                   project icon: asterism-mark.svg, and asterism-icon.png for the plugin manifest
 .claude-plugin/           plugin.json (the plugin manifest) and marketplace.json (this repository as a marketplace)
 .github/                  the issue form for filing a problem report by hand (ISSUE_TEMPLATE/); for repository upkeep only,
-                          the daily Record star history workflow and its script, and the social preview image
+                          the test workflow, the daily Record star history workflow and its script, and the social
+                          preview image
 docs/design.md            design notes: trade-offs, inference orders, real-session results
                           (Chinese version: docs/design.zh-CN.md)
 ```
@@ -231,6 +234,8 @@ To run it at login, use `systemd/asterism-monitor@.service`; the install steps a
 
 ## Tests
 
+Every pull request and every push to `main` runs the suite on Python 3.9 to 3.15 (`.github/workflows/tests.yml`). Locally:
+
 ```bash
 scripts/run-tests.sh            # all tests
 scripts/run-tests.sh -v         # one line per test
@@ -247,7 +252,7 @@ In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs
 - A session cannot run `/bg` or `/clear` itself; the user has to type them.
 - `asterism issue send` has only run against a stub of `gh`. No real issue was filed during development, and the issue form was never rendered by GitHub.
 - Claude Code is the only supported session runtime.
-- Installing from the marketplace has not been tried in a real session. Position sessions always get `--plugin-dir` as well, and how Claude Code treats the same plugin from an installation and from `--plugin-dir` at once has not been verified.
+- Installing from the marketplace was tried in an isolated configuration, not in a real session. Position sessions always get `--plugin-dir` as well; Claude Code's documentation says that a `--plugin-dir` plugin replaces an installed plugin of the same name for that session, so the plugin is not loaded twice. That has not been observed in a real session.
 - The command-line entry point lives in `bin/`. Claude Code accepts plugins with a `bin/` directory and claude.ai does not. There is no plan to publish on claude.ai, so the layout was left as it is; publishing there would mean moving the entry point elsewhere and calling it by path.
 
 ## Star history
