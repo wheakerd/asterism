@@ -46,8 +46,16 @@ def _identify(root, data):
         fields = {"kind": "background", "orca_handle": None, "orca_tty": None}
         if rec.get("position") == core.ASSISTANT:
             fields.update(launcher="claude-bg", handle=job)
-        rec = registry.set_fields(root, sid, **fields) or rec
-        registry.journal(root, "became-background", session=sid, position=rec.get("position"), handle=job)
+
+        def turn(s):                              # once: two hooks of one start see it side by side
+            if s.get("launcher") != "current" or s.get("kind") != "interactive":
+                return False
+            s.update(fields)
+            return True
+        news = registry.change(root, sid, turn)
+        rec = registry.get(root, sid) or rec
+        if news:
+            registry.journal(root, "became-background", session=sid, position=rec.get("position"), handle=job)
     return sid, (rec or {}).get("position") or os.environ.get("ASTERISM_POSITION"), rec
 
 
@@ -143,6 +151,9 @@ def brief(root, position: str, sid: str, source: str) -> str:
         note = assistant.handoff_read(root, position)
         if note and source in ("clear", "compact", "startup", "resume", "fork"):
             lines += ["Handoff note left by the previous stretch of this conversation:", note]
+        left = assistant.still_running(root)
+        if left:
+            lines.append(assistant.LEFT_RUNNING % "\n".join(assistant.process_line(x) for x in left))
         problems = issue.pending(root)
         if problems:
             lines.append("Asterism recorded %d problem(s) in itself that nobody has looked at (`asterism issue "
@@ -189,7 +200,8 @@ def session_start(root, data) -> int:
     source = data.get("source") or "startup"
     pid = int(os.environ.get("CLAUDE_PID") or os.getppid())
     job = _job_id()
-    fields = {"state": "live", "pid": pid, "cwd": data.get("cwd"),
+    fields = {"state": "live", "pid": pid, "pid_start": (core.PROCS.stat(pid) or {}).get("start"),
+              "cwd": data.get("cwd"),
               "transcript": data.get("transcript_path"), "kind": "background" if job else "interactive",
               "pending": False, "closed_reason": None, "close_id": None, "closing_ts": None, "waking": None,
               # the session's own job directory, as its own environment names it: what is left of the session
@@ -244,7 +256,7 @@ def session_start(root, data) -> int:
             position = position or core.ASSISTANT
             fields.update(launcher="current", handle=None)
             moved = registry.get(root, _moved_from() or "") if job and position == core.ASSISTANT else None
-            if moved and moved.get("position") == core.ASSISTANT and moved.get("state") != "retired":
+            if moved and assistant.moved_place(root, moved):
                 # The user typed `/bg`: Claude Code ended that session and goes on in this one, a background
                 # session under a new ID (measured, docs/design.md 9.3). It takes the place and the mail.
                 fields.update(launcher="claude-bg", handle=job)
@@ -261,7 +273,17 @@ def session_start(root, data) -> int:
         fields.pop("state")                       # a retired session that someone reopens stays retired
     rec = registry.register(root, sid, position, **fields)
     if moved_from:
-        rec = registry.supersede(root, moved_from, sid, "moved to the background with /bg") or rec
+        # Under the courier's lock, which a continuation of that session takes when it begins: whichever of
+        # the two reports first, this session ends up with the position and the mail, and what the
+        # continuation started is not left running (assistant.moved_here, docs/design.md 5.5).
+        with core.locked(core.state(root) / "route"):
+            took, strays = assistant.moved_here(root, moved_from, sid)
+        if took:
+            rec = took
+            if strays:
+                assistant.strays_schedule(root)
+        else:                                     # the place went elsewhere in this very moment
+            rec = registry.set_fields(root, sid, launcher="current", handle=None) or rec
     if rec.get("launcher") in launchers.NAMES:
         registry.hold_clear(root, position)       # a session that scripts started has shown up: starts work again
         spawn = rec.get("spawn")
@@ -299,6 +321,15 @@ def _assistant_prompt(root, sid, rec, data):
         hands it to the successor as a prompt, or the successor is told about it by mail.
       - The session no longer holds the position: the user is told where the assistant is."""
     h = rec.get("handover") or {}
+    token = os.environ.get("ASTERISM_SPAWN")
+    if token and _job_id() and h.get("stage") == "switching" and h.get("successor") == token:
+        # The session the position is moving to is this very session: Claude Code continued it in place, as
+        # a background session, and this is the first prompt it was started with, not something typed into
+        # a session that is giving the position away. Its SessionStart takes the spawn's entry in; should
+        # that not have happened, it happens here. In version 0.7.0 this prompt was kept and refused, and
+        # the session did not go on with its work (docs/design.md 9.5).
+        rec = registry.absorb(root, token, sid, handle=_job_id()) or registry.get(root, sid) or rec
+        h = rec.get("handover") or {}
     if h.get("stage") == "scheduled":
         if assistant.handover_cancel(root, sid, "a prompt reached the session"):
             return False
@@ -352,14 +383,22 @@ def stop(root, data) -> int:
     if not rec:
         return 0
     cfg = core.load_config(root)
-    tokens, limit, pct = lifecycle.usage(root, cfg, sid, data)
+    # The transcript is written a moment after the turn's last message, so the hook waits for it: without
+    # that, what it records is one request behind (docs/design.md 2.1, 9.5).
+    tokens, limit, pct, whole = lifecycle.reading(root, cfg, sid, data, settle=lifecycle.SETTLE_SECONDS)
     fields = {"activity": "idle"}
     if rec.get("state") == "closed":
         fields.update(state="live", closed_reason=None)     # its own hook runs, so it is running
     if pct is not None:
         fields.update(ctx_pct=pct, ctx_tokens=tokens)
     if tokens is not None and not rec.get("ctx_first"):
-        fields["ctx_first"] = tokens             # the context after its first turn: what the brief alone takes
+        # The context after its first turn: what the brief alone takes. From a reading that has the turn's
+        # last request; when the transcript did not get there in time, from the end of the next turn, by
+        # which even a reading that is one request behind includes the whole first turn.
+        if whole or rec.get("ctx_seen"):
+            fields["ctx_first"] = tokens
+        else:
+            fields["ctx_seen"] = True
     over = pct is not None and pct >= float(cfg["retire_pct"])
     is_assistant = position == core.ASSISTANT
     if not is_assistant and (over or rec.get("compacted")) and not rec.get("retiring"):
@@ -580,7 +619,7 @@ def wait_mail(root, data) -> int:
         cur = core.read_json(marker) or {}
         if core.pid_alive(cur.get("pid")) and cur.get("pid") != os.getpid():
             return 0                              # this session already has a mail waiter
-        core.write_json(marker, {"pid": os.getpid(), "started": core.iso()})
+        core.write_json(marker, {"pid": os.getpid(), "started": core.iso(), "of": me})
     deadline = time.time() + float(cfg["wait_max_seconds"])
     previous, waiting_since, probed = None, None, 0.0
     try:
@@ -591,6 +630,11 @@ def wait_mail(root, data) -> int:
         pass                                      # not the main thread (the tests)
     try:
         while time.time() < deadline:
+            if not core.pid_alive(me):
+                # The session's process is gone and this waiter was not stopped with it: it was killed.
+                # A waiter can wake nobody then, and one that stays makes the session look reachable: in
+                # version 0.7.0 mail was assigned to a dead session for it (docs/design.md 9.5).
+                return 0
             rec = registry.get(root, sid)
             if not rec or rec.get("state") in ("closing", "closed", "retired"):
                 return 0
@@ -677,7 +721,7 @@ def session_end(root, data) -> int:
         # 1.5 seconds), so a detached process does it once this process has gone.
         hid = assistant.continue_if_pending(root, rec, "its process ended (%s)" % reason)
         if hid:
-            assistant.handover_schedule(root, sid, hid, delay=1.0)
+            assistant.handover_schedule(root, sid, hid, delay=assistant.continue_delay())
     return 0
 
 

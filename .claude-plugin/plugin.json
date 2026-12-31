@@ -1,6 +1,6 @@
 {
   "name": "asterism",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Position-based multi-session AI workflow: position table, mailboxes, courier, registry and automatic session retirement.",
   "author": {
     "name": "wheakerd",

@@ -38,12 +38,25 @@ REASONS = {
     "convert": "became a background session at the user's request",
     "continue": "continued as a background session after its process ended",
 }
+BG_REASON = "moved to the background with /bg"
+VOID = object()                   # what _await_start returns when the position went elsewhere meanwhile
+CONTINUE_DELAY_SECONDS = 1.0      # how long after an assistant's process ended its continuation starts
+BG_LOOKBACK_SECONDS = 300         # how old the job of a `/bg` may be to count for a session that ended just now
+BG_WINDOW_SECONDS = 120           # how long after a continuation started a `/bg` of its origin still takes its place
+STRAY_SECONDS = 90                # how long a continuation that was not needed is looked for before it is forgotten
 GROWTH = 1.25                     # a session hands over only when its context has grown this much since its first turn
 OVERDUE_SECONDS = 60              # how long a handover may be overdue before `hr sync` settles it
 CARRY_WAIT_SECONDS = 10           # how long a prompt typed during a handover waits for `asterism assistant start`
 STARTING_SECONDS = 20             # how long a session that is being resumed is waited for before it is attached to
 MOVE_WAIT_SECONDS = 600           # how long the view opened for an assistant that moves to the background waits
                                   # for the move: the turn in which it was asked for has to end first
+# The openings of the first prompts Asterism itself gives a session (_first_prompt): never a prompt of the user
+OWN_PROMPTS = ("This session takes over the Asterism assistant position",
+               "From now on this is the background session of the Asterism assistant position",
+               "The process of this session ended while work was still pending")
+LEFT_RUNNING = ("Processes that earlier sessions of the assistant started and that are still running. No session "
+                "owns them any more, and scripts end none of them, because they may be the user's. End one only "
+                "on the user's word, with `kill <pid>`:\n%s")
 
 
 def status(env=None) -> dict:
@@ -142,6 +155,8 @@ def carried_to_mail(root, sid: str, heir: str, wait=None) -> int:
         time.sleep(0.25)
     n = 0
     for text in take_carried(root, sid):
+        if text.startswith(OWN_PROMPTS):
+            continue                             # a first prompt of Asterism's own (kept by version 0.7.0)
         try:
             where_typed = ("this session while it was about to hand the position over, which it then did not do"
                            if heir == sid else
@@ -212,8 +227,12 @@ def due(cfg: dict, session: dict, tokens, pct) -> bool:
     threshold below what the brief alone takes) would hand over to a session in the same state."""
     if pct is None or pct < float(cfg["retire_pct"]):
         return False
+    if tokens is None:
+        return True                              # only the status line helper's percentage is known
     first = session.get("ctx_first")
-    return not first or tokens is None or tokens >= float(first) * GROWTH
+    if not first:
+        return False                             # what its first turn took is not known yet: the next turn's end says
+    return tokens >= float(first) * GROWTH
 
 
 def held_back(cfg: dict, session: dict) -> bool:
@@ -289,6 +308,162 @@ def _first_prompt(kind: str, old: str) -> str:
             "user opens this session again with `asterism assistant start`.")
 
 
+def continue_delay() -> float:
+    """How long after an assistant's process ended its continuation starts. ASTERISM_CONTINUE_DELAY is for
+    tests, which make the continuation and the session `/bg` starts meet in either order."""
+    try:
+        return float(os.environ["ASTERISM_CONTINUE_DELAY"])
+    except (KeyError, ValueError):
+        return CONTINUE_DELAY_SECONDS
+
+
+def moved_to(sid: str, newer_than=None):
+    """The short ID of the background session Claude Code went on in when the user typed `/bg` into session
+    `sid`, or None: the job whose `state.json` names that session as `movedFromSessionId` (measured on
+    2.1.352). The files of a job are not a stable interface [docs: agent-view], so this is a hint: what it
+    spares is a continuation that would be started and stopped again, and the outcome does not depend on
+    it (moved_here). Only jobs whose directory changed after `newer_than` are read."""
+    try:
+        entries = list(os.scandir(str(core.jobs_dir())))
+    except OSError:
+        return None
+    for e in entries:
+        try:
+            if not e.is_dir() or (newer_than and e.stat().st_mtime < newer_than):
+                continue
+        except OSError:
+            continue
+        data = core.read_json(os.path.join(e.path, "state.json"), None)
+        if isinstance(data, dict) and data.get("movedFromSessionId") == sid:
+            return e.name
+    return None
+
+
+def moved_place(root, origin):
+    """The session whose place a background session takes that Claude Code made of `origin` when the user
+    typed `/bg` into it: `origin` itself while it holds a place, and the session that continues it when
+    that continuation was the faster of the two (docs/design.md 5.5). None when `origin` gave its place
+    away in another way, or long ago: then the newcomer is a session of its own."""
+    if not origin or origin.get("position") != core.ASSISTANT:
+        return None
+    if origin.get("state") != "retired":
+        return origin
+    if origin.get("retire_reason") != REASONS["continue"]:
+        return None
+    cur = registry.current(root, origin["id"])
+    if cur and cur["id"] != origin["id"] and cur.get("state") != "retired" and cur.get("takeover") == "continue" \
+            and core.now_ts() - core.ts_of(cur.get("created")) < BG_WINDOW_SECONDS:
+        return cur
+    return None
+
+
+def moved_here(root, origin_id: str, sid: str):
+    """The user typed `/bg` into session `origin_id`: Claude Code ended it and goes on in session `sid`, a
+    background session under a new ID. `sid` takes the place and the mail. Returns (the record of `sid`,
+    the sessions that may have a process to stop), or (None, []) when there is no place to take.
+
+    The session that ended had work pending when a continuation of it is planned too (hooks.session_end),
+    and the two can meet in any order. Whichever it is, `sid` holds the position afterwards, because it is
+    the session Claude Code told the user about, and nothing is left running beside it:
+
+      - the continuation has not begun: it finds its session retired and does nothing (handover_run);
+      - it has begun and nothing has started yet: the entry registered for it goes, its mail comes here, and
+        the process that runs the handover stops what it starts (_await_start, _void);
+      - it runs already, in place or as a copy: it gives the place up, and its process is stopped
+        (settle_strays).
+
+    Called under the courier's lock, which the beginning and the end of a handover take as well."""
+    place = moved_place(root, registry.get(root, origin_id))
+    if not place or place["id"] == sid:
+        return None, []
+    h = place.get("handover") or {}
+    token = h.get("successor") if h.get("stage") == "switching" and h.get("kind") == "continue" else None
+    rec = registry.supersede(root, place["id"], sid, BG_REASON)
+    if rec is None:
+        return None, []
+    strays = []
+    if token:
+        data = registry.load(root)
+        ent = data["sessions"].get(data["spawns"].get(token, token))
+        if ent and ent["id"] not in (place["id"], sid):
+            if ent.get("pending"):               # not a session yet: nothing of it stays
+                mailbox.repoint(root, core.ASSISTANT, ent["id"], sid)
+                registry.remove(root, ent["id"])
+            else:                                # a copy Claude Code started for the continuation
+                registry.supersede(root, ent["id"], sid, BG_REASON)
+                strays.append(ent["id"])
+        strays.append(place["id"])               # whatever `claude --bg --resume` makes of it is not needed
+    elif place.get("launcher") == "claude-bg" and place.get("takeover") == "continue":
+        strays.append(place["id"])               # the continuation runs already
+    for x in strays:
+        registry.set_fields(root, x, stray={"ts": core.now_ts(), "token": token or place.get("spawn"), "heir": sid})
+    if strays:
+        registry.journal(root, "continuation-dropped", session=place["id"], heir=sid, sessions=strays)
+    return rec, strays
+
+
+def strays_schedule(root) -> None:
+    """Stop what a continuation started that turned out not to be needed, in a process detached from the
+    hook that found out."""
+    if os.environ.get("ASTERISM_SYNC_CLOSE") == "1":   # for tests: run synchronously
+        settle_strays(root)
+        return
+    env = dict(core.clean_env(), ASTERISM_ROOT=str(root), PYTHONPATH=str(core.PACKAGE_ROOT / "lib"))
+    subprocess.Popen([sys.executable, "-m", "asterism", "assistant", "strays"], env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def settle_strays(root) -> list:
+    """Stop the background process of every session that was marked as a continuation nobody needs
+    (moved_here): the session `/bg` started holds the position, and this one must not run beside it. Only a
+    process Claude Code lists as a background session under that session's ID is stopped, by its short ID;
+    a terminal the user has open is never touched. The mark stays for STRAY_SECONDS, because the process
+    may only be starting, and `hr sync` looks again meanwhile. Returns what was done."""
+    out, rows = [], None
+    for s in registry.sessions(root, position=core.ASSISTANT):
+        mark = s.get("stray")
+        if not mark:
+            continue
+        if rows is None:
+            rows = launchers.agents()
+        row = rows.get(s["id"]) or {}
+        if row.get("kind") == "background" and row.get("id") and core.pid_alive(row.get("pid")):
+            ok, detail = launchers.close(root, {"id": s["id"], "launcher": "claude-bg", "handle": row["id"]})
+            registry.journal(root, "stray-stopped", session=s["id"], handle=row["id"], heir=mark.get("heir"),
+                             ok=ok, detail=detail[:200])
+            if ok:
+                registry.closed(root, s["id"], "its continuation was not needed")
+                launchers.forget_run_files(root, s["id"])
+            out.append({"session": s["id"], "change": "a continuation that was not needed was stopped"})
+        if core.now_ts() - float(mark.get("ts") or 0) >= STRAY_SECONDS:
+            registry.set_fields(root, s["id"], stray=None)
+    return out
+
+
+def _await_bg(root, sid: str, expect: str, cfg: dict, sleep=time.sleep) -> None:
+    """Before a session that ended is continued: when the user typed `/bg` into it, Claude Code goes on in
+    a background session of its own, and that session takes the position when it reports (moved_here).
+    `/bg` and `/exit` end a session with the same reason, `prompt_input_exit`; what tells them apart is the
+    job Claude Code made for `/bg` (moved_to). When there is one, the continuation waits for that session
+    instead of starting a second one beside it, for as long as a session may take to start. Should it never
+    report, the continuation goes ahead."""
+    h = (registry.get(root, sid) or {}).get("handover") or {}
+    if h.get("id") != expect or h.get("kind") != "continue" or h.get("stage") != "scheduled":
+        return
+    short = moved_to(sid, float(h.get("ts") or 0) - BG_LOOKBACK_SECONDS)
+    if not short:
+        return
+    registry.journal(root, "handover-deferred", session=sid, job=short,
+                     why="the user typed /bg: Claude Code goes on in background session %s, which takes the "
+                         "position when it reports" % short)
+    deadline = time.time() + float(cfg["handover_wait_seconds"])
+    while time.time() < deadline:
+        rec = registry.get(root, sid) or {}
+        if rec.get("state") == "retired" or (rec.get("handover") or {}).get("id") != expect:
+            return
+        sleep(0.25)
+
+
 def handover_run(root, sid: str, expect: str, delay=0.0) -> bool:
     """Move the assistant position from session `sid` to a background session. Returns whether it moved.
 
@@ -308,11 +483,15 @@ def handover_run(root, sid: str, expect: str, delay=0.0) -> bool:
     predecessor keeps the position and its mail.
 
     From the moment the handover begins, a prompt typed into the predecessor is not lost: its
-    UserPromptSubmit hook passes the text on to the successor as mail and says so (hooks.prompt_submit)."""
+    UserPromptSubmit hook keeps the text, and it reaches the successor (hooks.prompt_submit).
+
+    A session Claude Code started itself for the user's `/bg` comes before a continuation: the continuation
+    waits for it (_await_bg), and gives way when that session reports while it is under way (_void)."""
     if delay:
         time.sleep(float(delay))
     cfg = core.load_config(root)
     pos = table_mod.load(root).get(core.ASSISTANT)
+    _await_bg(root, sid, expect, cfg)
     token = str(uuid.uuid4())
     with core.locked(core.state(root) / "route"):
         def begin(s):
@@ -340,28 +519,50 @@ def handover_run(root, sid: str, expect: str, delay=0.0) -> bool:
                           takes_over=sid, takeover=kind)
         mailbox.repoint(root, core.ASSISTANT, sid, token)
     if kind == "continue" and launchers.running(sid, settle=launchers.STOP_WAIT_SECONDS):
+        if _voided(root, sid, token):
+            return _void(root, sid, token, None)
         return _undo(root, sid, token, launchers.STILL_RUNNING, None)
+    if _voided(root, sid, token):
+        return _void(root, sid, token, None)
     run = launchers.run_bg(root, pos, token, _first_prompt(kind, sid), resume=None if kind == "limit" else sid,
                            carry={"convert": "fork", "continue": "flags"}.get(kind))
     if not run["ok"]:
+        if _voided(root, sid, token):
+            return _void(root, sid, token, run)
         return _undo(root, sid, token, launchers.classify("claude-bg", run["rc"], run["detail"]), run)
     if run["handle"]:
         registry.set_fields(root, token, handle=run["handle"])
     new = _await_start(root, sid, token, run, float(cfg["handover_wait_seconds"]))
+    if new is VOID:
+        return _void(root, sid, token, run)
     if new is None:
         return _undo(root, sid, token, "never-started", run)
-    return _finish(root, old, new, kind, cfg)
+    return _finish(root, old, new, kind, cfg, run)
+
+
+def _voided(root, sid: str, token: str) -> bool:
+    """Whether the position went elsewhere while a handover from `sid` under spawn `token` was under way:
+    `sid` was retired, and not in favor of the session this handover started. That is the session Claude
+    Code went on in after the user's `/bg`, which reported in between (moved_here)."""
+    old = registry.get(root, sid)
+    if old is None:
+        return True
+    if old.get("state") != "retired":
+        return False
+    return (registry.current(root, sid) or {}).get("spawn") != token
 
 
 def _await_start(root, sid, token, run, seconds):
     """Wait for the SessionStart of the session that takes over, which shows that the plugin's hooks run in
-    it. Returns its record, or None when it never came. The record is that of `sid` itself when Claude Code
-    continued the session in place."""
+    it. Returns its record, None when it never came, or VOID when the position went elsewhere meanwhile.
+    The record is that of `sid` itself when Claude Code continued the session in place."""
     deadline = time.time() + seconds
     name = launchers.session_name(core.ASSISTANT, token)
     while True:
+        if _voided(root, sid, token):
+            return VOID
         cur = registry.current(root, token)
-        if cur and not cur.get("pending") and cur.get("state") == "live":
+        if cur and cur.get("spawn") == token and not cur.get("pending") and cur.get("state") == "live":
             return cur
         if cur and cur.get("pending"):           # its real ID, if Claude Code lists the session already
             row = launchers.locate(launchers.agents().values(), run.get("copy") or run.get("handle"), name)
@@ -373,16 +574,24 @@ def _await_start(root, sid, token, run, seconds):
         time.sleep(0.5)
 
 
-def _finish(root, old: dict, new: dict, kind: str, cfg: dict) -> bool:
+def _finish(root, old: dict, new: dict, kind: str, cfg: dict, run=None) -> bool:
     sid = old["id"]
-    view = None
+    view, left = None, []
     if new["id"] == sid:
         # Claude Code continued the session in place: the same session, now a background session. Its
-        # SessionStart took the spawn's entry in (registry.absorb).
-        registry.set_fields(root, sid, handover=None, successor=None, handover_failed=None)
+        # SessionStart took the spawn's entry in and ended the handover there (registry.absorb).
+        def settle(s):
+            if s.get("state") != "retired":
+                s.update(handover=None, successor=None, handover_failed=None)
+        registry.change(root, sid, settle)
     else:
         with core.locked(core.state(root) / "route"):
-            registry.supersede(root, sid, new["id"], REASONS[kind], takes_over=None)
+            if _voided(root, sid, new.get("spawn") or ""):
+                moved = False                    # the session `/bg` started took the place in this very moment
+            else:
+                moved = bool(registry.supersede(root, sid, new["id"], REASONS[kind], takes_over=None))
+        if not moved:
+            return _void(root, sid, new.get("spawn") or "", run or {"ok": True, "handle": new.get("handle")})
         if kind == "limit":
             # the predecessor is a background session; its conversation remains, and it is not brought back
             registry.set_fields(root, sid, closed_reason="handed over")    # before its SessionEnd reports the stop
@@ -392,15 +601,139 @@ def _finish(root, old: dict, new: dict, kind: str, cfg: dict) -> bool:
             registry.closed(root, sid, "handed over")
             launchers.forget_run_files(root, sid)
             registry.journal(root, "close", session=sid, position=core.ASSISTANT, ok=ok, detail=detail[:200])
+            left = _left_by(old) if ok else []
         elif kind == "convert":
             # The view was opened when the session asked to move (request_background), which is when the
             # session could still tell the user what had and had not been opened. It follows the move.
             view = ((registry.get(root, sid) or {}).get("view") or {}).get("how")
+        else:                                    # a copy continues a session whose process is gone
+            left = launchers.left_behind(old)
     registry.journal(root, "handover", kind=kind, session=new["id"], successor_of=sid, handle=new.get("handle"),
                      in_place=new["id"] == sid, **({"view": view} if kind == "convert" else {}))
     if new["id"] != sid:
+        if left:
+            tell_left_behind(root, sid, new["id"], left)
         carried_to_mail(root, sid, new["id"])    # a prompt typed during the switch that nobody carried over
     return True
+
+
+def _left_by(old: dict) -> list:
+    """What a predecessor that was stopped just now left running (launchers.left_behind). Its own process
+    is waited for first, and what Claude Code is still ending itself gets a moment to leave; nothing is
+    waited for when nothing carries the session's mark."""
+    if not launchers.left_behind(old):
+        return []
+    main, deadline = old.get("pid"), time.time() + launchers.STOP_WAIT_SECONDS
+    while main not in launchers._lineage() and core.pid_alive(main) and time.time() < deadline:
+        time.sleep(0.1)
+    time.sleep(launchers.REAP_GRACE_SECONDS)
+    return launchers.left_behind(old)
+
+
+def process_line(x: dict) -> str:
+    return "  - pid %s: `%s`" % (x.get("pid"), x.get("cmd") or x.get("comm") or "?")
+
+
+def tell_left_behind(root, old: str, heir: str, left: list) -> None:
+    """Tell the session that took the assistant position over what its predecessor left running. After a
+    handover to another session ID no session owns the background commands the predecessor started: Claude
+    Code carries them over to a session's own next process only [docs: agent-view]. Nothing is ended by
+    script here, because the assistant is the session the user talks to and what it started may be the
+    user's. So the successor is told, with process ID and command, tells the user, and ends one on the
+    user's word. It is kept on the predecessor's record, from which the position brief names what is still
+    running at every later start of a session (still_running)."""
+    registry.set_fields(root, old, left_behind=left)
+    registry.journal(root, "left-running", session=old, position=core.ASSISTANT, heir=heir,
+                     processes=[{"pid": x["pid"], "comm": x["comm"]} for x in left[:20]])
+    body = ("Session %s of the assistant position, which this session took over from, has ended, and %d "
+            "process(es) it had started are still running:\n\n%s\n\nNo session owns them any more: Claude Code "
+            "carries a session's background commands over to that same session's next process only. Scripts "
+            "end none of them, because they may be the user's. Tell the user in a sentence or two what is "
+            "still running. End one only when the user says so, with `kill <pid>`, after checking that it is "
+            "still the same process (`ps -o pid,lstart,args -p <pid>`). The position brief names what is "
+            "still running at every later start of a session."
+            % (old, len(left), "\n".join(process_line(x) for x in left)))
+    try:
+        mail = mailbox.send(root, core.HR, None, core.ASSISTANT,
+                            "Processes the previous session of the assistant left running", body, type="notice")
+        mailbox.assign(root, mailbox.find(root, mail["id"])[0], heir)
+    except core.AsterismError:
+        pass
+
+
+def still_running(root) -> list:
+    """What earlier sessions of the assistant left running and that still runs: the same processes, not
+    later ones that got their process IDs."""
+    out = []
+    for s in registry.sessions(root, position=core.ASSISTANT):
+        for x in s.get("left_behind") or []:
+            if isinstance(x, dict) and launchers._same(x.get("pid"), x.get("start")):
+                out.append(x)
+    return out
+
+
+def _void(root, sid: str, token: str, run) -> bool:
+    """The position went elsewhere while this handover was under way: the user typed `/bg`, and the session
+    Claude Code went on in reported in between and took the place (moved_here). What this handover started
+    is stopped and nothing of it is left. Nothing failed, so nothing is counted, recorded or told. Always
+    returns False."""
+    with core.locked(core.state(root) / "route"):
+        heir = registry.current(root, sid) or {}
+        ent = registry.get(root, token)
+        if ent and ent.get("pending"):
+            mailbox.repoint(root, core.ASSISTANT, token, heir.get("id") or sid)
+            registry.remove(root, token)
+    handle, stopped = (run or {}).get("copy") or (run or {}).get("handle"), None
+    if run and run.get("ok") and handle:
+        stopped, _ = launchers.close(root, {"id": sid, "launcher": "claude-bg", "handle": handle})
+        for s in registry.sessions(root, position=core.ASSISTANT):
+            if s.get("state") == "retired" and s.get("handle") == handle and s.get("stray"):
+                registry.closed(root, s["id"], "its continuation was not needed")
+    launchers.forget_run_files(root, sid, token=token)
+    registry.journal(root, "handover-void", session=sid, heir=heir.get("id"), handle=handle, stopped=stopped)
+    return False
+
+
+def _failed_notice(root, kind: str, cause: str, run, failures: int, cfg: dict):
+    """(subject, body) of the notice for a handover that did not come about. It says what happened, what
+    holds now, and what there is to do, in the terms of a `claude --bg` session: no tab, no window."""
+    run = run or {}
+    short = run.get("copy") or run.get("handle")
+    what = {"limit": "The assistant could not hand over to a new session at the context limit",
+            "convert": "The assistant could not be turned into a background session",
+            "continue": "The assistant could not go on as a background session after its process ended"}
+    subject = what.get(kind, what["limit"])
+    said = (" ".join(str(run.get("detail") or "").split()))[:300]
+    happened = {
+        "never-started": "`claude --bg` reported that it had started the session%s, and the session's "
+                         "SessionStart did not arrive within %d seconds, so it is not known to run with the "
+                         "plugin's hooks. It was stopped again"
+                         % (" (short ID %s)" % short if short else "", int(float(cfg["handover_wait_seconds"]))),
+        "workspace-not-trusted": "Claude Code refuses to start a background session in a workspace that was "
+                                 "never trusted",
+        "command-not-found": "the `claude` command was not found",
+    }.get(cause, "`claude --bg` failed%s%s" % (" with exit code %s" % run["rc"] if run.get("rc") is not None else "",
+                                              ": %s" % said if said else ""))
+    now = {"limit": "This session keeps the assistant position, with its mail and open tasks, and nothing of the "
+                    "attempt is left. Nothing has to be done: the handover is tried again at the end of a later "
+                    "turn, not before %d seconds have passed, and Claude Code compacts on its own near the limit "
+                    "meanwhile." % int(launchers.retry_wait(cfg, failures)),
+           "convert": "This session keeps the assistant position as it is, and nothing of the attempt is left. "
+                      "`asterism assistant background` tries again.",
+           "continue": "That session stays ended, with its conversation kept, and nothing of the attempt is left. "
+                       "Its mail and open tasks wait for the next session of the assistant: `asterism assistant "
+                       "start` opens one, and `asterism assistant resume-bg <session ID>` tries this "
+                       "continuation again."}
+    look = {"never-started": "Should it happen again: `claude agents --json --all` lists the job%s with its state"
+                             "%s. It was recorded as a problem in Asterism itself (`asterism issue list`); whether "
+                             "to report it is the user's decision."
+                             % (" %s" % short if short else "",
+                                ", and `claude logs %s` shows what it printed" % short if short else ""),
+            "workspace-not-trusted": launchers.remedy(root, "claude-bg", cause),
+            "command-not-found": launchers.remedy(root, "claude-bg", cause),
+            }.get(cause, "It was recorded as a problem in Asterism itself (`asterism issue list`); whether to "
+                         "report it is the user's decision.")
+    return subject, "%s: %s.\n\n%s\n\n%s" % (subject, happened, now.get(kind, now["limit"]), look)
 
 
 def _undo(root, sid: str, token: str, cause: str, run) -> bool:
@@ -408,7 +741,7 @@ def _undo(root, sid: str, token: str, cause: str, run) -> bool:
     and nothing of the attempt is left. Always returns False."""
     with core.locked(core.state(root) / "route"):
         ent = registry.current(root, token)      # under its real ID, if Claude Code listed it meanwhile
-        if ent and ent["id"] == sid:
+        if ent and (ent["id"] == sid or ent.get("spawn") != token):
             ent = None
         key = ent["id"] if ent else token
         if ent and run and run.get("ok"):
@@ -437,23 +770,33 @@ def _undo(root, sid: str, token: str, cause: str, run) -> bool:
         issue.record(root, "assistant", "session-never-started" if cause == "never-started" else "spawn-failed",
                      exit_code=(run or {}).get("rc"))
     if n == 1:
-        what = {"limit": "The assistant could not hand over to a new session at the context limit",
-                "convert": "The assistant could not be turned into a background session",
-                "continue": "The assistant could not go on as a background session after its process ended"}
-        after = {"limit": "The session keeps the position; Claude Code compacts on its own near the limit, and "
-                          "the handover is tried again at a later end of a turn.",
-                 "convert": "The session keeps the position as it is. `asterism assistant background` tries "
-                            "again.",
-                 "continue": "Its mail waits for the next session of the assistant; `asterism assistant "
-                             "start` opens one."}
         try:
-            mailbox.send(root, core.HR, None, core.ASSISTANT, "%s" % what.get(kind, what["limit"]),
-                         "%s: %s.\n\n%s\n\n%s" % (what.get(kind, what["limit"]), launchers.said(cause, "claude-bg"),
-                                                launchers.remedy(root, "claude-bg", cause), after.get(kind, "")),
-                         type="notice")
+            subject, body = _failed_notice(root, kind, cause, run, n, core.load_config(root))
+            mailbox.send(root, core.HR, None, core.ASSISTANT, subject, body, type="notice")
         except core.AsterismError:
             pass
     return False
+
+
+def _sweep_carried(root) -> list:
+    """Prompts that were kept during a handover and that nobody passed on: the process that was to do it is
+    gone. They reach the session that holds the position as mail, as they would have (carried_to_mail).
+    `hr sync` runs this."""
+    out = []
+    for f in core.run_dir(root).glob("carry-*.json"):
+        sid = f.name[len("carry-"):-len(".json")]
+        rec = registry.get(root, sid)
+        try:
+            young = core.now_ts() - f.stat().st_mtime < CARRY_WAIT_SECONDS + OVERDUE_SECONDS
+        except OSError:
+            continue
+        if young or (rec and handing_over(rec)):
+            continue
+        heir = registry.current(root, sid) or holder(root) or {}
+        n = carried_to_mail(root, sid, heir.get("id") or sid, wait=0)
+        core.unlink(f)
+        out.append({"session": sid, "change": "%d prompt(s) kept during a handover were passed on as mail" % n})
+    return out
 
 
 def handover_sweep(root) -> list:
@@ -481,7 +824,7 @@ def handover_sweep(root) -> list:
         else:
             _undo(root, s["id"], h.get("successor") or "", "never-started", {"ok": True, "rc": None, "detail": ""})
             out.append({"session": s["id"], "change": "its handover was undone"})
-    return out
+    return out + settle_strays(root) + _sweep_carried(root)
 
 
 def start_command(root, moving=None) -> list:
@@ -731,6 +1074,8 @@ def start(root, prompt=None, attach=True, runner=None, say=None, terminal=None, 
     if terminal is None:
         terminal = sys.stdin.isatty() and sys.stdout.isatty()
     cfg = core.load_config(root)
+    from . import hr                             # hr imports this module
+    hr.look(root)                                # a process that is gone is not announced as running
     s = holder(root)
     if moving and (s is None or s["id"] == moving or s.get("state") not in registry.RUNNING):
         say("The assistant is moving to the background. This shows it as soon as its turn in the other "

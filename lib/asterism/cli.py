@@ -198,6 +198,7 @@ def cmd_hr(args) -> int:
     root = core.require_root()
     a = args.action
     if a == "list":
+        hr.look(root)                            # an assistant whose process is gone is not listed as running
         rows = registry.sessions(root, position=args.position)
         holds = {k: v for k, v in registry.load(root)["holds"].items() if args.position in (None, k)}
         if args.json:
@@ -303,6 +304,7 @@ def cmd_assistant(args) -> int:
         st = assistant.status_checked()
         root = core.find_root()
         if root is not None:
+            hr.look(root)
             held = assistant.holder(root)
             st["holder"] = ({"session": held["id"], "short_id": held.get("handle"), "state": held.get("state")}
                             if held else None)
@@ -317,6 +319,8 @@ def cmd_assistant(args) -> int:
         return assistant.start(root, prompt=args.prompt, attach=not args.no_attach, moving=args.moving)
     elif a == "handover":
         return 0 if assistant.handover_run(root, args.session, args.expect, delay=args.delay) else 1
+    elif a == "strays":
+        _print(assistant.settle_strays(root), True)
     elif a == "handoff":
         position = getattr(args, "position", None) or core.ASSISTANT
         if args.op == "write":
@@ -525,6 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("session", metavar="SESSION_ID")
     x.add_argument("--expect", required=True, metavar="HANDOVER_ID")
     x.add_argument("--delay", type=float, default=0.0, metavar="SECONDS")
+    as_.add_parser("strays", help="internal: stop a continuation of the assistant that was not needed, because "
+                                  "the session the user's /bg started holds the position")
     x = as_.add_parser("handoff", help="handoff note: write, show or clear it")
     x.add_argument("op", choices=["write", "show", "clear"]); x.add_argument("--position", metavar="POSITION")
     body(x)

@@ -28,7 +28,7 @@ import subprocess
 import sys
 import time
 
-from . import core, issue, launchers, mailbox, registry, table as table_mod
+from . import assistant, core, issue, launchers, mailbox, registry, table as table_mod
 
 SYNC_SECONDS = 30                 # how often the monitor runs `hr sync`
 SYNC_STARTING_SECONDS = 5         # and how often while a session scripts started has not shown up yet: whether
@@ -37,8 +37,19 @@ _in_monitor = False               # set in the monitor's own process: it does no
 
 
 def waiter_alive(root, sid: str) -> bool:
+    """Whether a session has a mail waiter that can wake it: the waiter's process is alive, and so is the
+    session process it belongs to (`of`, which the waiter records). A waiter whose session was killed is
+    orphaned, not stopped; it ends by itself within a poll (hooks.wait_mail), and until then it does not
+    count."""
     data = core.read_json(core.run_dir(root) / ("wait-%s.json" % sid)) or {}
-    return core.pid_alive(data.get("pid"))
+    return core.pid_alive(data.get("pid")) and ("of" not in data or core.pid_alive(data.get("of")))
+
+
+def reachable(s: dict) -> bool:
+    """Whether scripts can get mail to a session at all: it runs, or it is one they can resume. A session
+    the user opened whose process has ended is neither: nothing resumes it (in version 0.7.0 the courier
+    tried, and journaled a failed resume with the launcher `current`, docs/design.md 9.5)."""
+    return s.get("state") != "closed" or s.get("launcher") in launchers.NAMES
 
 
 class _Waits:
@@ -74,7 +85,7 @@ def _pick(root, pos, mail, sess):
     # spawn, its successor after /clear or after a copy Claude Code made
     aff = registry.current(root, mail["affinity"]) if mail.get("affinity") else None
     aff = by_id.get(aff["id"]) if aff else None
-    if aff and aff.get("state") != "retired" and aff.get("position") == pos.name:
+    if aff and aff.get("state") != "retired" and aff.get("position") == pos.name and reachable(aff):
         return "session", aff, None
     cands = [s for s in sess if registry.eligible(s)]
     running = [s for s in sess if s.get("state") in registry.RUNNING]
@@ -96,6 +107,11 @@ def _pick(root, pos, mail, sess):
                      and (state == "live" or s.get("launcher") in launchers.NAMES)]
             if users:
                 return "session", users[-1], None
+        going = [s for s in sess if (s.get("handover") or {}).get("kind") == "continue"]
+        if going:
+            return "wait", None, ("continuing", "session %s of position %s has ended and goes on as a background "
+                                  "session; the mail is delivered when that has started."
+                                  % (going[-1]["id"], pos.name))
         return "wait", None, ("no-session", "no session of position %s is open. Its sessions are opened by the "
                               "user and never by scripts; the mail is delivered when one starts." % pos.name)
     if free:
@@ -197,6 +213,10 @@ def route_all(root, self_sid=None) -> list:
     in hooks); it is never woken."""
     from . import hr
     actions = []
+    try:
+        hr.look(root)                            # before the lock: what it settles may take the lock itself
+    except core.AsterismError:
+        pass
     with core.locked(core.state(root) / "route"):
         tbl = table_mod.load(root)
         cfg = core.load_config(root)
@@ -222,7 +242,7 @@ def route_all(root, self_sid=None) -> list:
                     assigned = mail["to"].get("session")
                     if assigned:
                         cur = next((s for s in sess if s["id"] == assigned), None)
-                        if cur and cur.get("state") in ("starting", "live", "closing", "closed"):
+                        if cur and cur.get("state") in ("starting", "live", "closing", "closed") and reachable(cur):
                             if assigned == self_sid or cur.get("state") in ("starting", "live") and (
                                     cur.get("activity") == "busy" or waiter_alive(root, assigned)):
                                 continue           # it claims the mail itself when its turn ends or while waiting
@@ -315,7 +335,11 @@ def has_work(root) -> bool:
       - a session scripts started that is starting, running or closing: `hr sync` watches it (a process that
         is gone, a spawn that never started, a session listed as waiting, a close that is overdue). The
         assistant's background session counts only while it starts or is being restarted;
-      - a handover of the assistant position that is under way (`hr sync` settles one that got stuck);
+      - an assistant the user opened, while it has work pending: every pass looks whether its process is
+        still there (hr.look), and one that was killed goes on as a background session;
+      - a handover of the assistant position that is under way (`hr sync` settles one that got stuck), and
+        a continuation that was dropped for the session the user's `/bg` started, until it is certainly
+        not running;
       - mail waiting in the mailbox of a position that scripts start sessions for (a retry after a failed
         start, a session limit), or of any position that has a session in the registry's running states,
         or of the assistant when a background session of it can be resumed;
@@ -332,11 +356,15 @@ def has_work(root) -> bool:
 
     def watched(s):
         """A session scripts started is watched while it has a process. The assistant's background session
-        is the user's and can sit idle for hours: it is watched only while something is under way."""
+        is the user's and can sit idle for hours: it is watched only while something is under way. An
+        assistant the user opened is watched while it has work pending, so that a process that was killed
+        is noticed and the work goes on (hr.look); with nothing pending there is nothing to go on with."""
         if s.get("launcher") not in launchers.NAMES:
-            return False
+            return (s.get("position") == core.ASSISTANT and s.get("launcher") == "current"
+                    and s.get("state") == "live" and continues and bool(assistant.pending_work(root, s["id"])))
         return s.get("position") != core.ASSISTANT or s.get("state") != "live" or bool(s.get("waking"))
-    if any(watched(s) for s in sessions) or any(s.get("handover") for s in everyone):
+    continues = core.load_config(root).get("assistant_continue") == "pending"
+    if any(watched(s) for s in sessions) or any(s.get("handover") or s.get("stray") for s in everyone):
         return True
     occupied = {s.get("position") for s in sessions}
     if any(s.get("position") == core.ASSISTANT and s.get("state") == "closed" and registry.eligible(s)

@@ -105,6 +105,7 @@ _NOT_RUNNING = {"orca-tab": "Orca is not running", "tmux": "the tmux server is n
 # bare name `orca`, which is GNOME's screen reader outside an Orca terminal, never is.
 ORCA_CHECK_RULE = "Bash(orca-ide orchestration check *)"
 WOKEN = "stopped to be woken"     # why a session without a mail waiter was stopped: it is resumed with the mail
+GONE = "process gone"             # why a session is closed whose process went away and nothing had stopped it
 
 
 def said(cause, launcher=None) -> str:
@@ -719,6 +720,14 @@ def resume(root, pos, session: dict, prompt: str, count=True, settle=0.0) -> dic
     if running(sid, settle):
         return {"ok": False, "session": None, "launcher": launcher, "handle": None, "detail": "", "rc": None,
                 "cause": STILL_RUNNING, "advice": advice(root, pos.name, launcher, STILL_RUNNING)}
+    if launcher == "claude-bg" and session.get("closed_reason") == GONE:
+        # Its process went away and nothing had stopped it. Claude Code still counts such a session as one
+        # that runs: about eleven seconds after a kill its supervisor started the session again by itself,
+        # and a `claude --bg --resume` inside those seconds was answered with a copy under a new ID, which
+        # ran without the plugin and its settings, while the original came back beside it (measured,
+        # docs/design.md 9.5). `claude stop` is what makes Claude Code count the session as stopped; for one
+        # that has no process it only says so. After it, the resume continues the session under its ID.
+        _stop(session)
     token = session.get("spawn") or sid
     before = session.get("state") if session.get("state") in ("live", "closed", "retired") else "closed"
     was_failed = launcher == "claude-bg" and bool(failed_job(agents(True).values(), dict(session, resume_copy=None)))
@@ -876,6 +885,33 @@ def leftovers(session: dict) -> list:
         return []
     mine = _lineage()
     return sorted(pid for pid in core.PROCS.all() if pid not in mine and _carries(session, pid))
+
+
+def process_alive(session: dict):
+    """Whether the process on record for a session is alive, read from /proc alone: True, False, or None
+    when no process is on record. A process ID that another process got in the meantime does not count: the
+    start time recorded with it (`pid_start`, taken at the session's SessionStart) has to be the same."""
+    pid = session.get("pid")
+    if not pid:
+        return None
+    if session.get("pid_start") is not None:
+        return _same(pid, session["pid_start"])
+    return core.pid_alive(pid)
+
+
+def left_behind(session: dict) -> list:
+    """What a session that is gone left running, for whoever holds its position next: every process that
+    still carries the session's marks (leftovers), as {"pid", "start", "comm", "cmd"}. Nothing is ended
+    here, and nothing is by any caller: this is told to the session that takes over, which tells the user."""
+    out = []
+    for pid in leftovers(session):
+        st = core.PROCS.stat(pid)
+        if st and core.pid_alive(pid):
+            cmd = " ".join(core.PROCS.cmdline(pid).split())
+            if len(cmd) > 160:                   # the shell Claude Code wraps a command in: its end says what runs
+                cmd = cmd[:60] + " [...] " + cmd[-90:]
+            out.append({"pid": pid, "start": st.get("start"), "comm": st.get("comm") or "?", "cmd": cmd})
+    return out
 
 
 def _lineage() -> set:
