@@ -7,7 +7,7 @@ description: The monitor - a background process that checks mailboxes on a timer
 
 The monitor loops over three jobs: sync the registry (a session whose process is gone is marked closed; a spawn that never became a session is dropped and its mail requeued), requeue mail that was not acknowledged in time, and run the courier.
 
-Sending mail and every session's hooks already run the courier. The monitor is the process that does what only time moves on while every session is idle: the next try after a failed start, redelivery after a crashed session, closing a session whose scheduled close never ran, giving up on a session whose job Claude Code lists as failed, stopping a session that runs without the plugin's hooks, and telling a session's superior when `claude agents` lists that session as waiting for a person.
+Sending mail and every session's hooks already run the courier. The monitor is the process that does what only time moves on while every session is idle: the next try after a failed start, redelivery after a crashed session, closing a session whose scheduled close never ran, giving up on a session whose job Claude Code lists as failed, stopping a session that runs without the plugin's hooks, and telling a session's superior when `claude agents` lists that session as waiting for a person. It also runs while an assistant the user opened has work pending, so that a process that was killed is noticed within a pass and the work goes on in the background; it does not run for an assistant that sits idle.
 
 ## It starts by itself
 

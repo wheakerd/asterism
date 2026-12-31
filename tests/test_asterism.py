@@ -47,6 +47,7 @@ class Base(unittest.TestCase):
                    ASTERISM_TMUX_BIN=str(STUBS / "tmux"), ASTERISM_GH_BIN=str(STUBS / "gh"),
                    CLAUDE_PID=str(os.getpid()), STUB_STATE=str(self.state),
                    ASTERISM_CLAUDE_CONFIG=str(self.claude_config),
+                   ASTERISM_CLAUDE_JOBS=str(self.tmp / "jobs"),       # stands in for Claude Code's own ~/.claude/jobs
                    ASTERISM_NO_MONITOR="1")               # no test leaves a monitor behind; MonitorAutostart lifts it
         patcher = mock.patch.dict(os.environ, env, clear=True)
         patcher.start()
@@ -144,14 +145,30 @@ class Base(unittest.TestCase):
         name = launchers.session_name(rec["position"], rec["spawn"])
         return [s["sessionId"] for s in self.stub_sessions() if s["name"] == name and s.get("running")][-1]
 
+    def first_prompt(self, sid):
+        """The prompt the claude stub was given for a session it started or continued, or None."""
+        rows = [s for s in self.stub_sessions() if s["sessionId"] == sid]
+        return rows[-1].get("prompt") if rows else None
+
+    def prompted(self, sid):
+        """What Claude Code does right after a session's SessionStart (measured, docs/design.md 9.5): the
+        prompt the session was started with goes through UserPromptSubmit, like one a user types. No hook
+        of Asterism's may refuse it: version 0.7.0 refused the first prompt of an assistant that was
+        continued in place, and the suite did not see it, because nothing sent that prompt to the hook."""
+        prompt = self.first_prompt(sid)
+        if prompt:
+            out = self.hook("prompt-submit", sid, prompt=prompt)[1]
+            self.assertNotIn('"decision": "block"', out, "the session's own first prompt was refused")
+
     def boot(self, position):
         """Let a freshly spawned position session "start": simulate its SessionStart, under the session ID
-        and in the environment a real one would have."""
+        and in the environment a real one would have, and the first prompt that follows it."""
         s = self.only_session(position, states=("starting",))
         sid = self.real_id(s)
         self.envs[sid] = self.session_env(s)
         rc, out, _ = self.hook("session-start", sid, source="startup")
         self.assertEqual(rc, 0)
+        self.prompted(sid)
         return sid, out
 
     def bg_assistant(self, boot=True):
@@ -2225,6 +2242,7 @@ class AssistantLifecycle(Base):
                    CLAUDE_JOB_DIR="/home/someone/.claude/jobs/%s" % row["id"])
         self.envs[row["sessionId"]] = env
         self.briefs[row["sessionId"]] = self.hook("session-start", row["sessionId"], source=source)[1]
+        self.prompted(row["sessionId"])          # the prompt it was started with, as Claude Code sends it
         return row["sessionId"]
 
     @contextlib.contextmanager
@@ -3112,6 +3130,541 @@ class AssistantLifecycle(Base):
             courier.route_all(self.root)
         self.assertEqual((len(self.calls("orca")), len(sends())), (n, 1))
 
+    # ---- what the real-session verification found on the assistant's own side (docs/design.md 9.5) ----
+    def dead_pid(self):
+        """The ID of a process that has ended."""
+        p = subprocess.Popen(["true"])
+        p.wait(10)
+        return p.pid
+
+    def killed(self, sid):
+        """The process of a session is gone and no hook ran: the registry still calls it live."""
+        rows = self.stub_sessions()
+        for r in rows:
+            if r["sessionId"] == sid:                          # (a background session stays listed, without a process)
+                r.update(running=False, pid=None, status=None, crashed=r.get("kind") == "background")
+        core.write_json(self.state, rows)
+        registry.set_fields(self.root, sid, pid=self.dead_pid(), pid_start=1)
+
+    def bg_job(self, origin):
+        """What `/bg`, typed into session `origin`, leaves before the new session reports: a background session
+        under a new ID, and a job whose state.json names the session it came from. Returns its session ID."""
+        b = str(uuid.uuid4())
+        job = self.tmp / "jobs" / b[:8]
+        job.mkdir(parents=True)
+        core.write_json(job / "state.json", {"sessionId": b, "movedFromSessionId": origin, "interactiveLineage": True})
+        rows = self.stub_sessions()
+        rows.append({"id": b[:8], "sessionId": b, "name": "chat", "kind": "background", "cwd": str(self.root),
+                     "pid": os.getpid(), "state": "done", "status": "idle", "running": True, "options": []})
+        core.write_json(self.state, rows)
+        self.envs[b] = {"CLAUDE_JOB_DIR": str(job)}
+        return b
+
+    def running(self):
+        """The session IDs the claude stub runs right now."""
+        return sorted(s["sessionId"] for s in self.stub_sessions() if s.get("running"))
+
+    def holds(self, sid, task):
+        """Session `sid` and no other holds the assistant position and the open task."""
+        self.assertEqual(assistant.holder(self.root)["id"], sid)
+        self.assertEqual([s["id"] for s in registry.sessions(self.root, position="assistant")
+                          if s["state"] != "retired" and not s.get("pending")], [sid])
+        self.assertEqual(mailbox.find(self.root, task)[0]["claimed_by"], sid)
+
+    def test_a_session_continued_in_place_takes_its_first_prompt_and_the_mail_injected_at_its_start(self):
+        a = self.interactive()
+        task = self.task_for(a)
+        self.hook("stop", a)
+        waiting = self.notice("while nobody looked")           # a plain terminal and no waiter: the next prompt
+        self.assertEqual(courier.route_all(self.root)[-1]["action"], "assigned, waiting for the session to claim it")
+        # The terminal is closed. The claude stub does what Claude Code does for the session it continues: its
+        # SessionStart, and then UserPromptSubmit for the prompt it was started with (STUB_HOOKS).
+        with mock.patch.dict(os.environ, {"STUB_HOOKS": "1"}):
+            self.ends(a)
+        (row,) = [s for s in self.stub_sessions() if s["sessionId"] == a]
+        self.assertTrue(row["prompt"].startswith("The process of this session ended while work was still pending"))
+        self.assertNotIn("blocked", row)                       # version 0.7.0: refused by Asterism's own hook
+        rec = registry.get(self.root, a)
+        self.assertEqual((rec["state"], rec["activity"], rec["launcher"], rec["kind"], rec["handover"], rec["successor"]),
+                         ("live", "busy", "claude-bg", "background", None, None))
+        self.assertEqual((self.journal("prompt-kept"), self.run_files("carry-*")), ([], []))
+        self.assertEqual([(j["how"], j["session"]) for j in self.journal("adopt")][-1], ("in place", a))
+        self.assertEqual(self.journal("handover")[-1]["in_place"], True)
+        # the mail that waited was injected at its start, and the turn its first prompt started handles it
+        self.assertEqual([(j["mail"], j["how"]) for j in self.journal("claim") if j["session"] == a][-1],
+                         (waiting, "start"))
+        self.assertEqual(mailbox.find(self.root, waiting)[0]["state"], "delivered")
+        self.envs[a] = dict(json.loads(Path(rec["settings"]).read_text(encoding="utf-8"))["env"],
+                            CLAUDE_JOB_DIR=rec["job_dir"])
+        self.hook("stop", a)
+        self.assertEqual((mailbox.find(self.root, waiting)[1], mailbox.find(self.root, task)[0]["claimed_by"]),
+                         ("done", a))
+        self.assertEqual(len(registry.sessions(self.root, position="assistant")), 1)
+        # Should its SessionStart not have taken the spawn's entry in, the hook of that first prompt does: the
+        # prompt reaches the session the position is moving to, not one that is giving it away
+        b = self.interactive()
+        self.task_for(b)
+        seen = []
+
+        def first_prompt():
+            token = registry.get(self.root, b)["handover"]["successor"]
+            env = {"ASTERISM_SPAWN": token, "CLAUDE_JOB_DIR": str(self.tmp / "jobs" / b[:8])}
+            seen.append(self.hook("prompt-submit", b, env=env, prompt=self.first_prompt(b))[1])
+        with self.successor(starts=False, during=first_prompt):
+            self.ends(b)
+        rec = registry.get(self.root, b)
+        self.assertEqual((seen, rec["state"], rec["activity"], rec["launcher"], rec["handover"]),
+                         ([""], "live", "busy", "claude-bg", None))
+        self.assertEqual((self.journal("prompt-kept"), self.run_files("carry-*"), self.journal("handover-failed")),
+                         ([], [], []))
+        # A first prompt of Asterism's own that version 0.7.0 kept is never shown to anybody as the user's,
+        # and a kept prompt that nobody passed on reaches the session that holds the position
+        assistant.carry_prompt(self.root, a, assistant._first_prompt("continue", a))
+        assistant.carry_prompt(self.root, a, "remember PINEAPPLE")
+        stale = time.time() - 3600
+        os.utime(str(self.root / ".asterism/run" / ("carry-%s.json" % a)), (stale, stale))
+        self.assertIn({"session": a, "change": "1 prompt(s) kept during a handover were passed on as mail"},
+                      hr.sync(self.root))
+        (kept,) = [m for m in mailbox.listing(self.root, "assistant", "new") if m["from"]["position"] == "user"]
+        self.assertIn("remember PINEAPPLE", kept["body"])
+        self.assertEqual((kept["to"]["session"], self.run_files("carry-*")), (a, []))
+
+    def test_bg_and_the_continuation_meet_in_either_order_and_one_session_holds_the_position(self):
+        # `/bg` ends the session it is typed into with the reason `/exit` gives too, so a session with work
+        # pending plans its continuation; and Claude Code goes on in a background session of its own.
+        # (The session `/bg` starts reporting first is test_bg_typed_by_the_user_... above.)
+        # 1. The continuation is faster and runs already, in place, when that session reports
+        a = self.interactive()
+        task = self.task_for(a)
+        with self.successor(source="resume") as booted:
+            self.ends(a, reason="prompt_input_exit")
+        self.assertEqual((booted, self.running()), ([a], [a]))
+        b = self.bg_job(a)
+        self.hook("session-start", b, source="fork")
+        old, rec = registry.get(self.root, a), registry.get(self.root, b)
+        self.assertEqual((old["state"], old["successor"], old["retire_reason"], old["closed_reason"]),
+                         ("retired", b, "moved to the background with /bg", "its continuation was not needed"))
+        self.assertEqual((rec["launcher"], rec["handle"], rec["successor_of"]), ("claude-bg", b[:8], a))
+        self.holds(b, task)
+        self.assertEqual((self.running(), self.claude("stop")), ([b], [["stop", a[:8]]]))    # nothing beside it
+        self.assertEqual([(j["session"], j["heir"], j["sessions"]) for j in self.journal("continuation-dropped")],
+                         [(a, b, [a])])
+        self.assertEqual([(j["session"], j["handle"], j["ok"]) for j in self.journal("stray-stopped")],
+                         [(a, a[:8], True)])
+        self.assertEqual(registry.current(self.root, a)["id"], b)              # replies to its mail follow
+        # The mark of a continuation that was dropped keeps the monitor looking, and goes after a while
+        self.assertTrue(courier.has_work(self.root))
+        registry.set_fields(self.root, a, stray=dict(old["stray"], ts=0))
+        hr.sync(self.root)
+        self.assertEqual(([s["id"] for s in registry.sessions(self.root) if s.get("stray")], self.running()), ([], [b]))
+        # A session that gave its place away gives nothing to a second `/bg` of it: that one is a session of
+        # its own, which scripts neither stop nor hand over
+        g = self.bg_job(a)
+        self.hook("session-start", g, source="fork")
+        rec = registry.get(self.root, g)
+        self.assertEqual((rec["launcher"], rec.get("successor_of"), assistant.holder(self.root)["id"]),
+                         ("current", None, b))
+
+    def test_the_session_bg_started_reports_while_the_continuation_is_being_started(self):
+        c = self.interactive()
+        task = self.task_for(c)
+        heirs = []
+
+        def reports():
+            heirs.append(self.bg_job(c))
+            self.hook("session-start", heirs[0], source="fork")
+        with self.successor(starts=False, during=reports):
+            self.ends(c, reason="prompt_input_exit")
+        (d,) = heirs
+        self.holds(d, task)
+        self.assertEqual(self.running(), [d])                  # what `claude --bg --resume` had started is stopped
+        self.assertEqual((registry.get(self.root, c)["state"], registry.get(self.root, c)["successor"]), ("retired", d))
+        self.assertEqual([(j["session"], j["heir"], j["handle"]) for j in self.journal("handover-void")],
+                         [(c, d, c[:8])])
+        # nothing failed: nothing is counted, recorded or told, and nothing of the attempt is left
+        self.assertEqual((self.journal("handover-failed"), issue.reports(self.root)), ([], []))
+        self.assertEqual([m for box in ("new", "cur") for m in mailbox.listing(self.root, "assistant", box)
+                          if m["from"]["position"] == "hr"], [])
+        self.assertEqual(([s for s in registry.sessions(self.root) if s.get("pending")], self.run_files("settings-*")),
+                         ([], []))
+
+    def test_the_session_bg_started_takes_the_place_of_a_copy_that_continued_first(self):
+        # Claude Code continued the ended session as a copy, and then the session `/bg` started reports
+        e = self.interactive()
+        task = self.task_for(e)
+        rows = self.stub_sessions()
+        for r in rows:
+            if r["sessionId"] == e:                            # (a session with saved options is copied on resume)
+                r.update(kind="background", id=e[:8])
+        core.write_json(self.state, rows)
+        with self.successor(source="resume") as booted:
+            self.ends(e, reason="prompt_input_exit")
+        (copy,) = booted
+        self.assertNotEqual(copy, e)
+        self.holds(copy, task)
+        f = self.bg_job(e)
+        self.hook("session-start", f, source="fork")
+        self.holds(f, task)
+        self.assertEqual((self.running(), registry.current(self.root, e)["id"]), ([f], f))
+        self.assertEqual([(j["session"], j["ok"]) for j in self.journal("stray-stopped")], [(copy, True)])
+        # a copy that has held the position for a while is not a continuation that is racing a `/bg` any more
+        registry.set_fields(self.root, f, takeover="continue", created=core.iso(time.time() - 3600))
+        registry.set_fields(self.root, copy, retire_reason=assistant.REASONS["continue"])
+        self.assertIsNone(assistant.moved_place(self.root, registry.get(self.root, copy)))
+
+    def test_a_continuation_waits_for_the_session_bg_started_and_goes_ahead_after_exit(self):
+        a = self.interactive()
+        task = self.task_for(a)
+        planned = []
+        with mock.patch.object(assistant, "handover_schedule", lambda root, s, hid, delay=None: planned.append((s, hid))):
+            self.ends(a, reason="prompt_input_exit")
+        b = self.bg_job(a)                                     # `/bg`: the job is there, the session has not reported
+        self.assertEqual(assistant.moved_to(a), b[:8])
+        real, ticks = assistant._await_bg, []
+
+        def sleep(seconds):
+            ticks.append(seconds)
+            if len(ticks) == 2:
+                self.hook("session-start", b, source="fork")
+        with mock.patch.object(assistant, "_await_bg", lambda root, sid, expect, cfg: real(root, sid, expect, cfg, sleep)):
+            self.assertFalse(assistant.handover_run(self.root, *planned[0]))
+        self.assertEqual((len(ticks), self.claude("--bg")), (2, []))             # nothing was started beside it
+        self.assertEqual([j["job"] for j in self.journal("handover-deferred")], [b[:8]])
+        self.assertEqual(self.journal("handover-skipped")[-1]["state"], "retired")
+        self.holds(b, task)
+        # `/exit` gives the same reason and leaves no such job: the continuation goes ahead
+        c = self.interactive()
+        task = self.task_for(c)
+        with self.successor(source="resume") as booted:
+            self.ends(c, reason="prompt_input_exit")
+        self.assertEqual((booted, len(self.journal("handover-deferred"))), ([c], 1))
+        self.assertEqual(mailbox.find(self.root, task)[0]["claimed_by"], c)
+        # a job that is older than the end of the session is not read, and neither is one of another session
+        d = str(uuid.uuid4())
+        e = self.bg_job(d)
+        self.assertEqual((assistant.moved_to(d, time.time() - 60), assistant.moved_to(str(uuid.uuid4()))), (e[:8], None))
+        self.assertIsNone(assistant.moved_to(d, time.time() + 60))
+        # and a session that never reports does not hold the continuation back for ever
+        f = self.interactive()
+        self.task_for(f)
+        self.bg_job(f)
+        core.write_json(self.root / ".asterism/config.json", {"handover_wait_seconds": 0.3})
+        with self.successor(source="resume") as booted:
+            self.ends(f, reason="prompt_input_exit")
+        self.assertEqual((booted, len(self.journal("handover-deferred"))), ([f], 2))
+
+    def test_a_killed_interactive_assistant_is_noticed_without_mail_and_goes_on(self):
+        a = self.interactive()
+        self.hook("stop", a)
+        self.assertFalse(courier.has_work(self.root))          # nothing pending: nothing to go on with, no monitor
+        task = self.task_for(a)
+        self.hook("stop", a)                                   # it has read the task and holds it
+        self.assertTrue(courier.has_work(self.root))           # work pending: every pass looks at its process
+        core.write_json(self.root / ".asterism/config.json", {"assistant_continue": "never"})
+        self.assertFalse(courier.has_work(self.root))
+        core.write_json(self.root / ".asterism/config.json", {})
+        self.assertEqual((hr.look(self.root), self.calls("claude")), ([], []))   # alive: read from /proc alone
+        self.killed(a)                                         # kill -9: no SessionEnd, the registry says live
+        with self.successor(source="resume") as booted:
+            courier.route_all(self.root)                       # one pass of the monitor; no mail was sent
+        self.assertEqual(booted, [a])
+        rec = registry.get(self.root, a)
+        self.assertEqual((rec["state"], rec["launcher"], rec["kind"], rec["closed_reason"]),
+                         ("live", "claude-bg", "background", None))
+        self.assertEqual(self.journal("handover-scheduled")[-1]["reason"],
+                         "its process is gone with 1 piece(s) of mail pending")
+        self.assertEqual(mailbox.find(self.root, task)[0]["claimed_by"], a)
+        self.assertEqual([j for j in self.journal("deliver") if j["action"] == "resume failed"], [])
+
+    def test_mail_for_a_killed_assistant_is_not_assigned_to_it_and_reaches_its_continuation(self):
+        # Mail that arrives before any pass of the monitor finds the process gone as well: nothing is assigned
+        # to a dead session (version 0.7.0 did, because its orphaned mail waiter still ran), and nothing tries
+        # to resume a session the user opened
+        b = self.interactive()
+        self.task_for(b)
+        self.hook("stop", b)
+        marker = self.root / ".asterism/run" / ("wait-%s.json" % b)
+        core.write_json(marker, {"pid": os.getpid(), "of": os.getpid()})        # its mail waiter
+        self.assertTrue(courier.waiter_alive(self.root, b))
+        self.killed(b)
+        core.write_json(marker, {"pid": os.getpid(), "of": registry.get(self.root, b)["pid"]})   # orphaned
+        self.assertFalse(courier.waiter_alive(self.root, b))
+        n = self.notice("after the kill")
+        planned = []
+        with mock.patch.object(assistant, "handover_schedule", lambda root, s, hid, delay=None: planned.append((s, hid))):
+            acts = courier.route_all(self.root)                # the pass that delivers finds the process gone
+        self.assertEqual([(x["action"], x.get("session")) for x in acts if x["mail"] == n], [("wait", None)])
+        self.assertIn("has ended and goes on as a background session", acts[-1]["reason"])
+        self.assertEqual(mailbox.find(self.root, n)[0]["claimed_by"], None)
+        marker.unlink()
+        with self.successor(source="resume") as booted:
+            self.assertTrue(assistant.handover_run(self.root, *planned[0]))
+        self.assertEqual(booted, [b])
+        self.assertIn("after the kill", self.briefs[b])        # its start delivers
+        self.assertEqual(mailbox.find(self.root, n)[0]["claimed_by"], b)
+        self.assertEqual([j for j in self.journal("deliver") if j["action"] == "resume failed"], [])
+
+    def test_a_session_the_user_opened_that_has_ended_is_never_resumed_by_the_courier(self):
+        # ended and not continued: its mail waits for the next session of the position
+        core.write_json(self.root / ".asterism/config.json", {"assistant_continue": "never"})
+        c = self.interactive()
+        t = self.send(c, "manager")
+        m, _ = self.boot("manager")
+        self.hook("stop", c)
+        direct = self.notice("for a session that is gone")
+        self.assertEqual(courier.route_all(self.root)[-1]["action"], "assigned, waiting for the session to claim it")
+        resumes = len([x for x in self.claude("--bg") if "--resume" in x])
+        self.ends(c)
+        self.run_cli("mail", "reply", t, "--body", "all finished", sid=m)        # a reply for that very session
+        acts = [x for x in courier.route_all(self.root) if x["position"] == "assistant"]
+        self.assertEqual([x["action"] for x in acts], ["wait", "wait"])
+        self.assertEqual(mailbox.find(self.root, direct)[0]["to"]["session"], None)
+        self.assertEqual(len([x for x in self.claude("--bg") if "--resume" in x]), resumes)
+        self.assertEqual([j for j in self.journal("deliver") if j["action"] == "resume failed"], [])
+
+    def test_a_mail_waiter_whose_session_was_killed_ends_by_itself(self):
+        core.write_json(self.root / ".asterism/config.json", {"wait_poll_seconds": 0.05, "wait_max_seconds": 30})
+        a = self.interactive()
+        self.hook("stop", a)
+        session = subprocess.Popen(["sleep", "60"])            # stands in for the session's `claude` process
+        self.addCleanup(lambda: (session.poll() is None and session.kill(), session.wait(10)))
+        result = {}
+        with mock.patch.dict(os.environ, {"CLAUDE_PID": str(session.pid)}):
+            th = threading.Thread(target=lambda: result.update(rc=hooks.wait_mail(self.root, {"session_id": a})))
+            th.start()
+            deadline = time.time() + 5
+            while time.time() < deadline and not courier.waiter_alive(self.root, a):
+                time.sleep(0.02)
+        self.assertTrue(courier.waiter_alive(self.root, a))
+        self.assertEqual(core.read_json(self.root / ".asterism/run" / ("wait-%s.json" % a))["of"], session.pid)
+        session.kill()                                         # kill -9: the waiter is orphaned, not stopped
+        session.wait(10)
+        th.join(5)
+        self.assertEqual((th.is_alive(), result.get("rc"), self.run_files("wait-*.json")), (False, 0, []))
+
+    def test_the_stop_hook_records_the_usage_of_the_turns_last_request(self):
+        # Measured (9.5): when the Stop hook starts, the transcript ends with the request before the turn's last
+        # one, and the record of the last one arrives 70 to 90 milliseconds later. Version 0.7.0 read at once.
+        sid = self.bg_assistant()
+        path = self.tmp / "session.jsonl"
+
+        def add(kind, tokens=None, side=False):
+            row = {"type": kind, "isSidechain": side, "message": {"content": "x"}}
+            if tokens:
+                row["message"]["usage"] = {"input_tokens": 2, "cache_creation_input_tokens": tokens - 2}
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+
+        def ends_turn(last, **kw):
+            timer = threading.Timer(0.15, add, ("assistant", last))
+            timer.start()
+            try:
+                return self.hook("stop", sid, transcript_path=str(path),
+                                 context_window={"context_window_size": 1000000}, **kw)
+            finally:
+                timer.join()
+        add("user")
+        add("assistant", 49072)                                # the first request: a tool call
+        add("user")                                            # its result
+        self.assertEqual(lifecycle.last_request(path), (49072, False))
+        ends_turn(63648)
+        rec = registry.get(self.root, sid)
+        self.assertEqual((rec["ctx_tokens"], rec["ctx_first"], rec["ctx_pct"]), (63648, 63648, 15.9))
+        self.assertEqual(lifecycle.last_request(path), (63648, True))
+        add("user")                                            # the second turn: one request
+        self.assertEqual(lifecycle.last_request(path), (63648, False))
+        ends_turn(64757)
+        rec = registry.get(self.root, sid)
+        self.assertEqual((rec["ctx_tokens"], rec["ctx_first"]), (64757, 63648))
+        add("assistant", 999999, side=True)                    # a subagent's record is never the conversation's
+        add("user", side=True)
+        self.assertEqual(lifecycle.transcript_reading(path, 0.5), (64757, True))
+        # a first turn of one request: when the hook starts, the file has no assistant record at all yet
+        c = self.bg_assistant_beside(sid)
+        path = self.tmp / "short.jsonl"
+        add("user")
+        self.assertEqual(lifecycle.last_request(path), (None, False))
+        timer = threading.Timer(0.15, add, ("assistant", 48000))
+        timer.start()
+        self.hook("stop", c, transcript_path=str(path), context_window={"context_window_size": 1000000})
+        timer.join()
+        rec = registry.get(self.root, c)
+        self.assertEqual((rec["ctx_tokens"], rec["ctx_first"]), (48000, 48000))
+        self.assertEqual(lifecycle.transcript_reading(str(self.tmp / "no-such-file.jsonl"), 5), (None, False))
+        # A transcript that does not get there in time is read one request behind, and what the first turn took
+        # is then taken at the end of the next turn, by which the first turn is in the file whole
+        b = self.bg_assistant_beside(sid)
+        other = self.tmp / "other.jsonl"
+        path = other
+        add("user")
+        add("assistant", 50000)
+        add("user")
+        with mock.patch.object(lifecycle, "SETTLE_SECONDS", 0.1):
+            t0 = time.time()
+            self.hook("stop", b, transcript_path=str(other), context_window={"context_window_size": 1000000})
+            self.assertLess(time.time() - t0, 2.0)
+            rec = registry.get(self.root, b)
+            self.assertEqual((rec["ctx_tokens"], rec.get("ctx_first"), rec["ctx_seen"]), (50000, None, True))
+            # the rule "grown by a quarter since its first turn" waits for that number instead of guessing
+            self.assertFalse(assistant.due({"retire_pct": 10}, rec, 50000, 12.5))
+            add("assistant", 66000)
+            add("user")
+            self.hook("stop", b, transcript_path=str(other), context_window={"context_window_size": 1000000})
+        rec = registry.get(self.root, b)
+        self.assertEqual((rec["ctx_tokens"], rec["ctx_first"]), (66000, 66000))
+        self.assertFalse(assistant.due({"retire_pct": 10}, rec, 80000, 20.0))
+        self.assertTrue(assistant.due({"retire_pct": 10}, rec, 82500, 20.6))
+        self.assertTrue(assistant.due({"retire_pct": 10}, rec, None, 20.6))      # only the status line's number
+
+    def bg_assistant_beside(self, sid):
+        """One more session of the assistant, for a second transcript: registered like the first."""
+        b = str(uuid.uuid4())
+        self.envs[b] = dict(self.envs[sid])
+        registry.register(self.root, b, "assistant", state="live", launcher="current", kind="interactive",
+                          pid=os.getpid())
+        return b
+
+    def test_an_assistant_whose_process_is_gone_without_a_session_end_is_not_called_running(self):
+        sid, short = self.background()
+        self.hook("stop", sid)
+        # Claude Code stops an idle background session by itself after about an hour, and no SessionEnd runs
+        # (measured, 9.4). Until version 0.7.0 the registry went on calling it live.
+        self.killed(sid)
+        self.assertEqual(registry.get(self.root, sid)["state"], "live")
+        self.assertFalse(courier.has_work(self.root))          # no monitor is kept alive for an idle assistant
+        rc, out, _ = self.run_cli("hr", "list")                # whoever reads the registry is told the truth
+        (line,) = [x for x in out.splitlines() if sid in x]
+        self.assertEqual(line.split()[:3], ["assistant", "closed", "idle"])
+        rec = registry.get(self.root, sid)
+        self.assertEqual((rec["state"], rec["closed_reason"], rec["pid"]), ("closed", "process gone", None))
+        self.assertEqual([j["result"] for j in self.journal("sync")], ["process gone, marked closed"])
+        self.assertEqual(json.loads(self.run_cli("assistant", "status")[1])["holder"]["state"], "closed")
+        self.assertEqual(self.open(attach=False), 0)
+        self.assertEqual(self.said[0], "The assistant is background session %s, which is stopped; opening it "
+                                       "resumes it." % short)
+        mail = self.notice("after the idle hour")
+        acts = courier.route_all(self.root)                    # resumed, which is what happens; not "woken"
+        self.assertEqual([(x["action"], x["session"]) for x in acts], [("resumed", sid)])
+        # Stopped first, then resumed. Claude Code counts a session whose process was killed as one that runs,
+        # and answers a resume with a copy that has neither the plugin nor the settings (measured, 9.5); the
+        # stop is what makes it count the session as stopped, and it continues under its ID.
+        calls = [c for c in self.claude() if c[:1] == ["stop"] or "--resume" in c]
+        self.assertEqual([c[:3] for c in calls[-2:]], [["stop", short], ["--bg", "--resume", sid]])
+        self.assertEqual((len(self.stub_sessions()), self.journal("resume-copied")), (1, []))
+        self.assertEqual(mailbox.find(self.root, mail)[0]["claimed_by"], sid)
+        self.hook("session-start", sid, source="resume")
+        self.hook("stop", sid)
+        # Found at the delivery itself as well, when nobody read the registry in between
+        self.killed(sid)
+        second = self.notice("the second")
+        self.assertEqual([x["action"] for x in courier.route_all(self.root)], ["resumed"])
+        self.assertEqual((len(self.stub_sessions()), len(self.journal("sync"))), (1, 2))
+        self.hook("session-start", sid, source="resume")
+        self.hook("stop", sid)
+        self.assertEqual(mailbox.find(self.root, second)[1], "done")
+        # A process ID on record that is gone is not enough when Claude Code lists the session with another
+        # one: it restarted and has not reported yet. Nothing is closed, and the new process is on record
+        registry.set_fields(self.root, sid, pid=self.dead_pid(), pid_start=1)
+        self.assertEqual(hr.look(self.root), [])
+        rec = registry.get(self.root, sid)
+        self.assertEqual((rec["state"], rec["pid"]), ("live", os.getpid()))
+        # a process ID that another process got meanwhile is not taken for the session
+        registry.set_fields(self.root, sid, pid=os.getpid(), pid_start=1)
+        self.assertEqual(launchers.process_alive(registry.get(self.root, sid)), False)
+        # and a session scripts are restarting right now is left alone
+        self.killed(sid)
+        registry.set_fields(self.root, sid, waking=core.now_ts())
+        self.assertEqual((hr.look(self.root), registry.get(self.root, sid)["state"]), ([], "live"))
+
+    def test_an_assistant_that_comes_back_from_a_resume_without_the_plugin_is_not_left_running(self):
+        # What a resume inside those seconds made of the assistant in the real run (9.5): a copy that held the
+        # position as `starting` for good, with no hook of the plugin in it. A session the courier resumed is
+        # watched until its SessionStart arrives, the assistant's too.
+        sid, short = self.background()
+        self.hook("stop", sid)
+        rows = self.stub_sessions()
+        rows[0].update(running=False, pid=None, status=None, crashed=True)     # killed
+        core.write_json(self.state, rows)
+        self.hook("session-end", sid, reason="other")          # (closed by a hook: no stop comes before the resume)
+        self.notice("into the gap")
+        self.assertEqual(courier.route_all(self.root)[-1]["action"], "resumed")
+        (copy,) = [j["copy"] for j in self.journal("resume-copied")]
+        held = assistant.holder(self.root)
+        self.assertEqual((held["handle"], held["state"], held["resuming"]), (copy, "starting", True))
+        self.assertTrue(courier.has_work(self.root))
+        self.assertEqual(hr.sync(self.root), [])               # it has a process; give it a moment
+        with mock.patch.object(core, "now_ts", return_value=time.time() + launchers.UNHOOKED_SECONDS + 1):
+            (change,) = hr.sync(self.root)
+        self.assertEqual(change["change"], "did not come back (no-hooks)")
+        self.assertEqual((self.claude("stop")[-1], self.running(), self.journal("reaped")), (["stop", copy], [], []))
+        self.assertEqual(registry.get(self.root, held["id"])["state"], "closed")
+
+    def test_the_notice_for_a_failed_handover_says_what_applies_to_a_background_session(self):
+        sid, short = self.background()
+        self.at_the_limit(sid)
+        with self.successor(starts=False):
+            self.hook("stop", sid, **self.usage(341000))
+        (notice,) = [m for m in mailbox.listing(self.root, "assistant", "new") if m["from"]["position"] == "hr"]
+        lost, body = self.stub_sessions()[-1]["id"], notice["body"]
+        self.assertEqual(notice["subject"], "The assistant could not hand over to a new session at the context limit")
+        # Version 0.6.0 pointed at Orca tabs, tmux windows and the trust prompt, which a session of the
+        # assistant passed on to the user as the likely cause (9.4). None of them exists for `claude --bg`.
+        for word in ("tab", "window", "trust", "launcher", "Orca", "tmux"):
+            self.assertNotIn(word, body)
+        self.assertIn("`claude --bg` reported that it had started the session (short ID %s), and the session's "
+                      "SessionStart did not arrive within 120 seconds" % lost, body)
+        self.assertIn("It was stopped again.", body)
+        self.assertIn("This session keeps the assistant position, with its mail and open tasks", body)
+        self.assertIn("Nothing has to be done: the handover is tried again at the end of a later turn, not before "
+                      "60 seconds have passed", body)
+        self.assertIn("`claude agents --json --all` lists the job %s with its state, and `claude logs %s` shows what "
+                      "it printed" % (lost, lost), body)
+        self.assertIn("recorded as a problem in Asterism itself", body)
+        cfg = core.load_config(self.root)
+        failed = {"ok": False, "rc": 3, "detail": "stub: launch failed", "handle": None, "copy": None}
+        subject, body = assistant._failed_notice(self.root, "continue", "other", failed, 1, cfg)
+        self.assertEqual(subject, "The assistant could not go on as a background session after its process ended")
+        self.assertIn("`claude --bg` failed with exit code 3: stub: launch failed.", body)
+        self.assertIn("`asterism assistant start` opens one, and `asterism assistant resume-bg <session ID>` tries "
+                      "this continuation again", body)
+        _, body = assistant._failed_notice(self.root, "convert", "workspace-not-trusted", dict(failed, rc=1), 2, cfg)
+        self.assertIn("accept the trust prompt", body)         # where it is the cause, it is named
+        self.assertIn("`asterism assistant background` tries again.", body)
+
+    def test_a_successor_is_told_what_its_predecessor_left_running_and_nothing_is_ended(self):
+        sid, short = self.background()
+        job = registry.get(self.root, sid)["job_dir"]
+        # a background command the predecessor started: after a handover to another session ID no session owns it
+        left = subprocess.Popen(["sleep", "61"], env={"PATH": os.environ["PATH"], "CLAUDE_JOB_DIR": job})
+        self.addCleanup(lambda: (left.poll() is None and left.kill(), left.wait(10)))
+        other = subprocess.Popen(["sleep", "62"], env={"PATH": os.environ["PATH"], "CLAUDE_JOB_DIR": job + "x"})
+        self.addCleanup(lambda: (other.poll() is None and other.kill(), other.wait(10)))
+        self.at_the_limit(sid)
+        with mock.patch.object(launchers, "REAP_GRACE_SECONDS", 0.1), self.successor() as booted:
+            self.hook("stop", sid, **self.usage(341000))
+        (new,) = booted
+        self.assertEqual((left.poll(), other.poll()), (None, None))              # nothing is ended, by anybody
+        self.assertEqual((self.journal("reaped"), len(self.claude("stop"))), ([], 1))
+        (mail,) = [m for m in mailbox.listing(self.root, "assistant", "new") if m["from"]["position"] == "hr"]
+        self.assertEqual((mail["to"]["session"], mail["subject"]),
+                         (new, "Processes the previous session of the assistant left running"))
+        self.assertIn("  - pid %d: `sleep 61`" % left.pid, mail["body"])
+        self.assertNotIn("sleep 62", mail["body"])
+        self.assertIn("End one only when the user says so, with `kill <pid>`", mail["body"])
+        (kept,) = registry.get(self.root, sid)["left_behind"]
+        self.assertEqual((kept["pid"], kept["comm"], kept["cmd"]), (left.pid, "sleep", "sleep 61"))
+        self.assertEqual([(j["session"], j["heir"], j["processes"]) for j in self.journal("left-running")],
+                         [(sid, new, [{"pid": left.pid, "comm": "sleep"}])])
+        # it reaches the successor when its turn ends, and the brief names it at every later start while it runs
+        self.assertIn("pid %d: `sleep 61`" % left.pid, self.hook("stop", new)[1])
+        brief = self.hook("session-start", new, source="compact")[1]
+        self.assertIn("scripts end none of them", brief)
+        self.assertIn("  - pid %d: `sleep 61`" % left.pid, brief)
+        left.kill()
+        left.wait(10)
+        self.assertNotIn("sleep 61", self.hook("session-start", new, source="resume")[1])
+        self.assertEqual(assistant.still_running(self.root), [])
+
 
 class Unstuck(Base):
     """A task never stays open silently, and no session waits for mail inside a command (docs/design.md 3.3,
@@ -3963,7 +4516,7 @@ class QuickIssue(Base):
     def failing_hook(self, sid):
         """Make the Stop hook fail with an exception whose message is full of secrets, the way Claude Code would
         run it: through the command line."""
-        with mock.patch.object(lifecycle, "usage", side_effect=ValueError(self.planted())):
+        with mock.patch.object(lifecycle, "reading", side_effect=ValueError(self.planted())):
             return self.run_cli("hook", "stop", sid=sid, stdin=json.dumps({"session_id": sid, "cwd": str(self.root)}))
 
     def parts(self, out):

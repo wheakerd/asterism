@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 TABLE_NAME = "POSITIONS.md"
 STATE_DIR = ".asterism"
 ASSISTANT = "assistant"
@@ -275,6 +275,15 @@ class Procs:
         except (OSError, ValueError, IndexError, TypeError):
             return None
 
+    def cmdline(self, pid) -> str:
+        """The command line of a process as one text, empty when it cannot be read."""
+        try:
+            with open("/proc/%d/cmdline" % int(pid), "rb") as f:
+                raw = f.read()
+        except (OSError, ValueError, TypeError):
+            return ""
+        return " ".join(x.decode("utf-8", "replace") for x in raw.split(b"\0") if x)
+
     def env(self, pid):
         """The environment a process was started with, or None when it cannot be read."""
         try:
@@ -342,6 +351,18 @@ def claude_config_path(env=None) -> Path:
     if env.get("CLAUDE_CONFIG_DIR"):
         return Path(env["CLAUDE_CONFIG_DIR"]) / ".claude.json"
     return Path(os.path.expanduser("~")) / ".claude.json"
+
+
+def jobs_dir(env=None) -> Path:
+    """The folder in which Claude Code keeps one directory per background session (`CLAUDE_JOB_DIR` is one
+    of them). Its files are not a stable interface [docs: agent-view]: what is read there is a hint, and
+    nothing may depend on it alone. ASTERISM_CLAUDE_JOBS is for the tests."""
+    env = os.environ if env is None else env
+    if env.get("ASTERISM_CLAUDE_JOBS"):
+        return Path(env["ASTERISM_CLAUDE_JOBS"])
+    if env.get("CLAUDE_CONFIG_DIR"):
+        return Path(env["CLAUDE_CONFIG_DIR"]) / "jobs"
+    return Path(os.path.expanduser("~")) / ".claude" / "jobs"
 
 
 def run_cmd(argv, cwd=None, timeout=60, env=None, input=None):

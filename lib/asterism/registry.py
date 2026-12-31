@@ -238,17 +238,22 @@ def adopt(root, token, sid, pid=None, reason="replaced", **fields):
 def absorb(root, token, sid, **fields):
     """The session that was to take over from `sid` under spawn `token` turned out to be `sid` itself: Claude
     Code continued an ended session in place, as a background session. The entry of the spawn goes, `sid`
-    runs the spawn from now on, and the mail that had moved to the token comes back. Returns the record, or
-    None when there is no such pending takeover."""
+    runs the spawn from now on, and the mail that had moved to the token comes back. The handover is over
+    with that: the position has arrived where it was going, so the session takes its prompts again, its own
+    first prompt included (in version 0.7.0 it stayed "handing over" until the process that ran the handover
+    had noticed, and refused that prompt, docs/design.md 9.5). Returns the record, or None when there is no
+    such pending takeover, or the session no longer holds the position."""
     def fn(data):
         by_id = data["sessions"]
         ent, s = by_id.get(token), by_id.get(sid)
-        if s is None or ent is None or not ent.get("pending") or ent.get("takes_over") != sid:
+        if s is None or ent is None or not ent.get("pending") or ent.get("takes_over") != sid \
+                or s.get("state") == "retired":
             return None
         del by_id[token]
         data["spawns"][token] = sid
         s.update(spawn=token, settings=ent.get("settings"), launcher=ent.get("launcher"),
-                 handle=ent.get("handle"), successor=None, pending=False)
+                 handle=ent.get("handle"), successor=None, pending=False, takeover=ent.get("takeover"),
+                 handover=None, handover_failed=None)
         s.update(fields)
         s["updated"] = core.iso()
         mailbox.repoint(root, s["position"], token, sid)

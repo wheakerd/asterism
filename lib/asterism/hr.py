@@ -67,6 +67,59 @@ def waiting(entry: dict):
     return "`claude agents` lists it with %s and does not say what it waits for." % listed
 
 
+def look(root) -> list:
+    """Look at the processes of the assistant's sessions, in /proc alone, and settle what is found gone.
+    Returns what changed.
+
+    `sync` does this for every session, with `claude agents --json`, and it runs in the monitor, which does
+    not run for an assistant that sits idle (courier.has_work). So the registry went on calling a session
+    `live` whose process was gone without a SessionEnd: a background assistant that Claude Code had stopped
+    by itself after an idle hour, an assistant that was killed (docs/design.md 9.5). This is cheap enough
+    to run wherever the registry is read for a person (`asterism hr list`, `asterism assistant start` and
+    `status`) and before every delivery pass, so what they say and do is true: a session that is gone is
+    `closed`, mail resumes it instead of "waking" it, and an assistant the user opened that was killed with
+    work pending goes on in the background within a pass of the monitor, which runs while it has such work.
+
+    Only a process that is certainly gone counts: the one on record, by its ID and start time, and not
+    listed by Claude Code under another one (a session that restarted and has not reported yet). A session
+    scripts are restarting right now is left alone."""
+    changes, seen = [], None
+    for s in registry.sessions(root, position=core.ASSISTANT, states=("live",)):
+        if s.get("pending") or s.get("waking") or s.get("stopping") or launchers.process_alive(s) is not False:
+            continue
+        if seen is None:
+            seen = launchers.agents()
+        entry = seen.get(s["id"]) or {}
+        if core.pid_alive(entry.get("pid")):      # it runs, as another process: its SessionStart says so soon
+            registry.set_fields(root, s["id"], pid=entry["pid"],
+                                pid_start=(core.PROCS.stat(entry["pid"]) or {}).get("start"))
+            continue
+        changes.append(_gone(root, s))
+    return changes
+
+
+def _gone(root, s: dict) -> dict:
+    """The process of a session is gone and no hook said so. It is closed in the registry; an assistant the
+    user opened that still has work pending goes on as a background session (its SessionEnd hook plans
+    that when it runs; this is for a process that was killed before it could); otherwise what the session
+    never acknowledged goes back into the queue. Returns the change."""
+    sid = s["id"]
+    gone = registry.closed(root, sid, launchers.GONE)
+    hid = assistant.continue_if_pending(root, gone or s, "its process is gone")
+    if hid:
+        launchers.forget_run_files(root, sid)    # the marker of a mail waiter that was orphaned and has ended
+        assistant.handover_schedule(root, sid, hid, delay=0)
+        return {"session": sid, "change": "closed; it goes on as a background session"}
+    # What it never acknowledged goes back into the queue. A session that was resumed and never came back
+    # was delivered nothing, so that try is not counted against the mail.
+    mailbox.release(root, s["position"], sid, refund=s.get("state") == "starting")
+    launchers.forget_run_files(root, sid)
+    registry.journal(root, "sync", session=sid, result="process gone, marked closed")
+    if s.get("state") == "starting":             # resumed, and it never came back
+        launchers.never_resumed(root, s)
+    return {"session": sid, "change": "closed"}
+
+
 def sync(root) -> list:
     """Sync the registry with `claude agents --json`: a background session that is still registered under
     its spawn token gets its real ID; a spawn that never became a session is dropped and its mail requeued;
@@ -103,9 +156,12 @@ def sync(root) -> list:
         sid, entry = s["id"], seen.get(s["id"])
         pid = s.get("pid") or (entry or {}).get("pid")
         age = core.now_ts() - _ts(s.get("updated"))
-        if s.get("state") == "starting" and s.get("launcher") == "claude-bg" and s.get("position") != core.ASSISTANT:
+        if s.get("state") == "starting" and s.get("launcher") == "claude-bg" and (
+                s.get("position") != core.ASSISTANT or (s.get("resuming") and not s.get("pending"))):
             # Only a background session: an interactive one that has not started may be waiting at the trust
-            # prompt in its tab or window, where somebody can answer it.
+            # prompt in its tab or window, where somebody can answer it. Of the assistant's sessions, one the
+            # courier resumed: a session that takes the position over in a handover is watched by the
+            # handover itself (assistant.handover_run).
             if every is None:
                 every = list(launchers.agents(True).values())
             # A job that was listed as failed before this try began may still be listed so for a moment.
@@ -123,22 +179,7 @@ def sync(root) -> list:
                 launchers.abandon(root, s)
                 changes.append({"session": sid, "change": "never started; dropped, its mail requeued"})
                 continue
-            gone = registry.closed(root, sid, "process gone")
-            # An assistant the user opened that ended with work pending goes on as a background session.
-            # Its SessionEnd hook plans that; this is for a process that was killed before the hook ran.
-            hid = assistant.continue_if_pending(root, gone or s, "its process is gone")
-            if hid:
-                assistant.handover_schedule(root, sid, hid, delay=0)
-                changes.append({"session": sid, "change": "closed; it goes on as a background session"})
-                continue
-            # What it never acknowledged goes back into the queue. A session that was resumed and never came
-            # back was delivered nothing, so that try is not counted against the mail.
-            mailbox.release(root, s["position"], sid, refund=s.get("state") == "starting")
-            launchers.forget_run_files(root, sid)
-            registry.journal(root, "sync", session=sid, result="process gone, marked closed")
-            changes.append({"session": sid, "change": "closed"})
-            if s.get("state") == "starting":    # resumed, and it never came back
-                launchers.never_resumed(root, s)
+            changes.append(_gone(root, s))
             continue
         if entry:
             fields = {}
@@ -180,7 +221,8 @@ def _did_not_start(root, s: dict, failed, row=None) -> dict:
     stopped = None
     if not failed:                               # what runs is the session, or the copy started in its place
         running = dict(s, handle=(row or {}).get("id") or s.get("handle"), pid=(row or {}).get("pid") or s.get("pid"))
-        stopped, _ = launchers.close(root, running, reap_left=True)
+        # (the assistant's sessions are only stopped: what one of them started may be the user's)
+        stopped, _ = launchers.close(root, running, reap_left=position != core.ASSISTANT)
     registry.journal(root, "did-not-start", session=sid, position=position, launcher=launcher, cause=cause,
                      detail=detail, stopped=stopped)
     if not s.get("resuming"):                    # a spawn: it never was a session of its position

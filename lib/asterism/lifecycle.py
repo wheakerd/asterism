@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 from . import core
 
@@ -10,15 +11,27 @@ TAIL_BYTES = 512 * 1024
 STATUSLINE_FRESH_SECONDS = 600
 
 
-def transcript_tokens(path):
-    """Total input tokens of the last main-conversation assistant record in the transcript, or None."""
+SETTLE_SECONDS = 1.0              # how long the Stop hook waits for the transcript to have the turn's last request
+SETTLE_STEP = 0.02
+
+
+def last_request(path):
+    """(input tokens of the last main-conversation assistant record in the transcript, whether that record is
+    the turn's last request), or (None, False) when there is none.
+
+    Claude Code writes the transcript asynchronously, so when a hook runs it may not have the most recent
+    messages yet [docs: hooks, "Common input fields"]. Measured on 2.1.352 (docs/design.md 9.5): when the
+    Stop hook starts, the record of the turn's last request is not in the file, and it arrives 70 to 90
+    milliseconds later; what the file ends with until then is the request before it, or the previous turn.
+    A request is in the file when an assistant record follows the last user record: every request answers
+    a prompt or a tool result, both of which are user records."""
     if not path:
-        return None
+        return None, False
     path = os.path.expanduser(str(path))
     try:
         size = os.path.getsize(path)
     except OSError:
-        return None
+        return None, False
 
     def scan(offset):
         with open(path, "rb") as f:
@@ -26,26 +39,51 @@ def transcript_tokens(path):
             lines = f.read().split(b"\n")
         if offset:
             lines = lines[1:]          # the first line may be cut in half
+        newer = False                  # whether a user record follows the record that is looked at
         for raw in reversed(lines):
-            if b'"usage"' not in raw:
+            if b'"usage"' not in raw and b'"user"' not in raw:
                 continue
             try:
                 rec = json.loads(raw)
             except ValueError:
                 continue
-            if rec.get("type") != "assistant" or rec.get("isSidechain"):
+            if not isinstance(rec, dict) or rec.get("isSidechain"):
+                continue
+            if rec.get("type") == "user":
+                newer = True
+                continue
+            if rec.get("type") != "assistant":
                 continue
             usage = (rec.get("message") or {}).get("usage") or {}
             total = sum(int(usage.get(k) or 0) for k in
                         ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
             if total:
-                return total
-        return None
+                return total, not newer
+        return None, False
 
     found = scan(max(0, size - TAIL_BYTES))
-    if found is None and size > TAIL_BYTES:
+    if found[0] is None and size > TAIL_BYTES:
         found = scan(0)
     return found
+
+
+def transcript_reading(path, settle=0.0):
+    """last_request, waiting up to `settle` seconds for the turn's last request to be in the file. Returns
+    (tokens, whether they are that request's). Without it after the wait, the tokens are those of the
+    request before: at most one request behind."""
+    tokens, whole = last_request(path)
+    if not path or not os.path.exists(os.path.expanduser(str(path))):
+        return tokens, whole                     # no transcript to wait for
+    deadline = time.time() + float(settle or 0)
+    while not whole and time.time() < deadline:  # (a first turn of one request: no assistant record at all yet)
+        time.sleep(SETTLE_STEP)
+        tokens, whole = last_request(path)
+    return tokens, whole
+
+
+def transcript_tokens(path):
+    """Total input tokens of the last main-conversation assistant record in the transcript, or None."""
+    return last_request(path)[0]
 
 
 def limit_tokens(cfg: dict, hook_input: dict):
@@ -75,13 +113,20 @@ def record_statusline(root, data: dict):
     return sid, pct
 
 
-def usage(root, cfg: dict, sid: str, hook_input: dict):
-    """Returns (tokens, denominator, percentage). Whatever cannot be computed is None."""
+def reading(root, cfg: dict, sid: str, hook_input: dict, settle=0.0):
+    """Returns (tokens, denominator, percentage, whole). Whatever cannot be computed is None. `whole` says
+    whether the tokens are those of the turn's last request (transcript_reading); with settle, the Stop
+    hook waits that long for the transcript to have it."""
     rec = core.read_json(core.run_dir(root) / ("ctx-%s.json" % sid))
-    tokens = transcript_tokens((hook_input or {}).get("transcript_path"))
+    tokens, whole = transcript_reading((hook_input or {}).get("transcript_path"), settle)
     limit = limit_tokens(cfg, hook_input)
     if rec and core.now_ts() - float(rec.get("ts") or 0) < STATUSLINE_FRESH_SECONDS:
-        return tokens, limit, float(rec["pct"])
+        return tokens, limit, float(rec["pct"]), whole
     if tokens is None or not limit:
-        return tokens, limit, None
-    return tokens, limit, round(tokens * 100.0 / limit, 1)
+        return tokens, limit, None, whole
+    return tokens, limit, round(tokens * 100.0 / limit, 1), whole
+
+
+def usage(root, cfg: dict, sid: str, hook_input: dict):
+    """Returns (tokens, denominator, percentage). Whatever cannot be computed is None."""
+    return reading(root, cfg, sid, hook_input)[:3]

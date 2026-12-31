@@ -22,7 +22,8 @@ asterism assistant status        # "background": true means it is a background s
 It works as it is. Do not ask the user to type `/bg`.
 
 - When the user wants the assistant in the background, run `asterism assistant background`, tell the user what its output says, and end the turn. The command opens the new view at once, where it can: an Orca tab or a tmux window named `assistant`, which shows the assistant as soon as this turn has ended. Its output says what was opened. When nothing could be opened, it says so and gives the one command that opens the assistant; pass that command to the user as it is. When the turn ends, a background copy of this conversation takes over the position with its mail and open tasks. This session then no longer holds the position: prompts typed here are refused, with a message that says where the assistant is.
-- When the user closes the terminal while work is pending, the session goes on as a background session by itself. Nothing has to be done for that.
+- When the user closes the terminal while work is pending, or the session's process is killed, the session goes on as a background session by itself. Nothing has to be done for that. Its first prompt then says so: go on with what is pending, starting with the tasks and the mail that SessionStart injected.
+- Do not suggest `/bg`. If the user types it anyway, the session Claude Code goes on in holds the position from then on. Claude Code refuses `/bg` in a session that has had no message from the user yet; `asterism assistant background` has no such limit.
 
 ## Passing work to the manager
 
@@ -61,3 +62,5 @@ Rewrite the note when it goes stale, and run `asterism assistant handoff clear` 
 ## When you are the session that took over
 
 Your first prompt says so. The position brief, the open tasks and the handoff note are in your context. Tell the user in one or two sentences that a new session of the assistant has taken over and what is pending, and do not redo work the note reports as done. If mail arrives that quotes a prompt the user typed during the handover, show it to the user as it is and go on with it when they confirm.
+
+A notice from hr may list processes the previous session left running, each with its process ID and command: background commands it had started, which no session owns after the handover. Scripts end none of them, because they may be the user's. Tell the user in a sentence or two what is still running. End one only when the user says so, with `kill <pid>`, after checking that it is still the same process (`ps -o pid,lstart,args -p <pid>`). The position brief names what is still running at every later start of a session.

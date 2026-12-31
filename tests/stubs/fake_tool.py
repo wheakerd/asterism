@@ -43,6 +43,26 @@ Measured on 2026-12-31 with real sessions (docs/design.md 9.4):
     the workspace that contains the current directory (`result.worktree.path`), and answers
     `selector_not_found` when none does.
 
+Measured on 2026-12-31 with real sessions (docs/design.md 9.5):
+
+  - A session that `claude --bg` starts or continues runs the plugin's hooks itself: `SessionStart` first,
+    and then `UserPromptSubmit` for the prompt it was started with, as for a prompt a user types. A hook
+    that answers `decision: "block"` there keeps the session from taking that prompt. With STUB_HOOKS=1 the
+    stub does the same for the session it starts or continues, before it returns (the real one does it a
+    moment after): it runs the `SessionStart` and `UserPromptSubmit` commands of the `hooks/hooks.json`
+    in the session's `--plugin-dir`, in the environment the session's `--settings` file gives, and keeps
+    what the prompt's hook answered in the session's row (`blocked`). Hooks with `asyncRewake` are left
+    out: they wait for mail. Without the switch the tests send the hooks themselves, at the moment they
+    choose; the row keeps the prompt for that (`prompt`).
+
+  - A background session whose process was killed is still listed by `claude agents --json`, without `pid`,
+    and Claude Code starts it again by itself about eleven seconds later. `claude --bg --resume <id>`
+    without flags inside those seconds exits 0 and starts a copy, which has none of the session's saved
+    options (its own are `--model` alone): no plugin, no settings file. After `claude stop <short id>`,
+    which only says `stopped` for a session without a process, the same command continues the session
+    under its ID. The stub keeps such a session as `crashed` until it is stopped or resumed (the tests
+    set that; the stub starts nothing by itself).
+
 Documented, not measured (code.claude.com/docs, read on 2026-12-30):
 
   - `claude --bg` started from a terminal in a workspace that was never trusted shows the trust dialog and
@@ -84,9 +104,13 @@ The sessions live in the JSON file $STUB_STATE. Switches, all environment variab
                            nothing (the user leaves). The first entry is used and removed
   STUB_ORCA_TERMINALS      a JSON file: terminal handle -> the fields `orca terminal show` reports for it
   STUB_ORCA_SEND_RC, STUB_GH_RC  exit codes of `orca orchestration send` and of `gh`
+  STUB_HOOKS=1             `claude --bg` runs the hooks of the session it starts or continues (above). Only
+                           where the caller holds no lock that a hook takes: the real hooks run after the
+                           command has returned
 """
 import json
 import os
+import subprocess
 import sys
 import uuid
 
@@ -107,6 +131,85 @@ FLAGS = SAVED + ("--name", "--session-id")       # every flag that takes a value
 
 def value(flag):
     return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def first_prompt():
+    """The prompt a `claude` command line ends with, or None: what is neither a flag nor a flag's value."""
+    rest, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a in FLAGS + ("--resume",):
+            skip = True
+        elif not a.startswith("--"):
+            rest.append(a)
+    return rest[-1] if rest else None
+
+
+def keep(row):
+    """Remember what a session was started with: the values of the options it keeps, and its prompt."""
+    for f in SAVED:
+        if f in argv:
+            row.setdefault("saved", {})[f] = value(f)
+    row["prompt"] = first_prompt()
+    return row
+
+
+def run_hooks(row, source):
+    """What Claude Code does for a session it starts or continues (measured): its SessionStart hooks, then
+    UserPromptSubmit for the prompt it was started with. Returns the reason when that prompt was refused."""
+    if os.environ.get("STUB_HOOKS") != "1":
+        return None
+    saved = row.get("saved") or {}
+    plugin = saved.get("--plugin-dir")
+    try:
+        with open(os.path.join(plugin, "hooks", "hooks.json"), encoding="utf-8") as f:
+            hooks = json.load(f)["hooks"]
+    except (OSError, TypeError, ValueError, KeyError):
+        return None
+    env = dict(os.environ)
+    try:
+        with open(saved.get("--settings"), encoding="utf-8") as f:
+            env.update(json.load(f).get("env") or {})
+    except (OSError, TypeError, ValueError):
+        pass
+    jobs = os.environ.get("ASTERISM_CLAUDE_JOBS") or "/home/someone/.claude/jobs"
+    env.update(CLAUDE_CODE_SESSION_ID=row["sessionId"], CLAUDE_JOB_DIR=os.path.join(jobs, row["id"]),
+               CLAUDE_PLUGIN_ROOT=plugin, CLAUDE_PID=str(row.get("pid") or os.getppid()))
+    env.pop("STUB_HOOKS", None)                  # what a hook starts is not this session
+    blocked = None
+    events = [("SessionStart", {"source": source})]
+    if row.get("prompt"):
+        events.append(("UserPromptSubmit", {"prompt": row["prompt"]}))
+    for event, more in events:
+        data = dict({"session_id": row["sessionId"], "cwd": row.get("cwd") or os.getcwd(),
+                     "hook_event_name": event}, **more)
+        for group in hooks.get(event) or []:
+            for h in group.get("hooks") or []:
+                if h.get("asyncRewake"):
+                    continue
+                cmd = [x.replace("${CLAUDE_PLUGIN_ROOT}", plugin) for x in [h["command"]] + (h.get("args") or [])]
+                r = subprocess.run(cmd, input=json.dumps(data), capture_output=True, text=True, env=env,
+                                   timeout=60)
+                try:
+                    out = json.loads(r.stdout) if r.stdout.strip() else {}
+                except ValueError:
+                    out = {}
+                if event == "UserPromptSubmit" and out.get("decision") == "block":
+                    blocked = out.get("reason") or "blocked"
+    return blocked
+
+
+def started(rows, row, source):
+    """A session was started or continued: save it, run its hooks, and keep what became of its prompt."""
+    save_state(rows)
+    blocked = run_hooks(row, source)
+    if blocked is not None:
+        rows = load_state()
+        for r in rows:
+            if r["sessionId"] == row["sessionId"]:
+                r["blocked"] = blocked
+        save_state(rows)
 
 
 def load_state():
@@ -168,28 +271,40 @@ def claude_bg():
             backgrounded(old)
             return 0
         if "--fork-session" in argv:             # a copy on purpose: no note
-            copy = new_session(rows, value("--name") or old.get("name"), [f for f in SAVED if f in argv],
-                               derived_from=old["sessionId"])
+            copy = keep(new_session(rows, value("--name") or old.get("name"), [f for f in SAVED if f in argv],
+                                    derived_from=old["sessionId"]))
             backgrounded(copy)
+            started(rows, copy, "fork")
         elif old.get("kind") == "interactive" and not old.get("running"):
             # a session the user had opened, its process gone: continued in place, with the flags
             old.update(kind="background", id=old["sessionId"][:8], running=True, state="working", status="busy",
                        pid=os.getppid(), options=[f for f in SAVED if f in argv], name=value("--name") or old.get("name"))
-            backgrounded(old)
+            backgrounded(keep(old))
+            started(rows, old, "resume")
         elif given:
-            copy = new_session(rows, old.get("name"), [f for f in SAVED if f in argv], derived_from=old["sessionId"])
+            copy = keep(new_session(rows, old.get("name"), [f for f in SAVED if f in argv],
+                                    derived_from=old["sessionId"]))
             print("note: background session %s keeps its own saved options, so the flags you passed started a copy "
                   "as %s. Without flags, the same command continues %s itself." % (old["id"], copy["id"], old["id"]))
             backgrounded(copy, with_name=False)
-        elif old.get("running"):                 # the wording of this note is not measured
-            copy = new_session(rows, old.get("name"), old.get("options") or [], derived_from=old["sessionId"])
+            started(rows, copy, "resume")
+        elif old.get("crashed"):                 # killed, and not stopped: Claude Code counts it as running
+            copy = new_session(rows, None, ["--model"], derived_from=old["sessionId"])
+            copy["prompt"] = first_prompt()
             print("note: session %s is already running, so this started a copy as %s." % (old["id"], copy["id"]))
             backgrounded(copy, with_name=False)
+            started(rows, copy, "resume")
+        elif old.get("running"):                 # the wording of this note is not measured
+            copy = new_session(rows, old.get("name"), old.get("options") or [], derived_from=old["sessionId"])
+            copy.update(saved=dict(old.get("saved") or {}), prompt=first_prompt())
+            print("note: session %s is already running, so this started a copy as %s." % (old["id"], copy["id"]))
+            backgrounded(copy, with_name=False)
+            started(rows, copy, "resume")
         else:
-            old.update(running=True, state="working", status="busy", pid=os.getppid())
+            old.update(running=True, state="working", status="busy", pid=os.getppid(), prompt=first_prompt())
             print("note: woke session %s with its saved options (%s)." % (old["id"], ", ".join(old.get("options") or [])))
             backgrounded(old)
-        save_state(rows)
+            started(rows, old, "resume")
         return 0
     if os.environ.get("STUB_CLAUDE_UNTRUSTED") == "1":
         if os.environ.get("STUB_TERMINAL") != "1":
@@ -207,16 +322,18 @@ def claude_bg():
     if "--session-id" in argv:
         sys.stderr.write("warning: --bg manages the session id; ignoring --session-id (use --resume <id> to continue "
                          "an existing session)\n")
-    backgrounded(new_session(rows, value("--name"), [f for f in SAVED if f in argv]))
-    save_state(rows)
+    row = keep(new_session(rows, value("--name"), [f for f in SAVED if f in argv]))
+    backgrounded(row)
+    started(rows, row, "startup")
     return 0
 
 
 def claude_agents():
     rows = [] if os.environ.get("STUB_AGENTS_LAG") == "1" else load_state()
     if "--all" not in argv:
-        rows = [r for r in rows if r.get("running")]
-    listed = [{k: v for k, v in r.items() if k not in ("running", "options", "derivedFrom")} for r in rows]
+        rows = [r for r in rows if r.get("running") or r.get("crashed")]
+    listed = [{k: v for k, v in r.items() if k not in ("running", "options", "derivedFrom", "saved", "prompt",
+                                                       "blocked", "crashed")} for r in rows]
     extra = os.environ.get("STUB_AGENTS")
     if extra and os.path.exists(extra):
         with open(extra, encoding="utf-8") as f:
@@ -237,7 +354,7 @@ def claude_stop():
             sys.stderr.write("No background session with that id.\n")
             return 1
         return 0
-    row.update(running=False, state="stopped", status=None, pid=None)
+    row.update(running=False, state="stopped", status=None, pid=None, crashed=False)
     save_state(rows)
     return 0
 
