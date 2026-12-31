@@ -47,7 +47,7 @@ lib/asterism/             the implementation (Python standard library)
   lifecycle.py            context usage
   hooks.py                Claude Code hook handlers
   hr.py                   hr: registry upkeep, stationing, adding positions, the hr mailbox
-  assistant.py            the assistant: background-session check, start, handoff
+  assistant.py            the assistant: opened as a background session, followed by its terminal, handed over at the limit
   issue.py                Quick Issue: record problems in Asterism itself, draft a report, let the user send it
   doctor.py               doctor: read-only checks of the machine and of a project
   mcp_server.py           the optional MCP server
@@ -136,32 +136,41 @@ The Orca CLI is what `ORCA_CLI_COMMAND` names (Orca sets that variable in its ow
 
 Ready is about prerequisites. It does not say that a real session behaves as designed; the real-session results are in section 9 of [docs/design.md](docs/design.md), and every check is listed in section 12.
 
-Then open the assistant session in the project:
+Then open the assistant in the project:
 
 ```bash
 cd /path/to/project
-claude --plugin-dir /path/to/asterism           # the ordinary way
-/path/to/asterism/bin/asterism assistant start  # or: start the assistant as a background session and attach to it
+/path/to/asterism/bin/asterism assistant start  # the assistant as a background session, and this terminal attached to it
+claude --plugin-dir /path/to/asterism           # or an ordinary session in this terminal
 ```
 
-The first time, the ordinary way shows Claude Code's trust prompt for the project; accept it there. `asterism assistant start` and every position session need that to have happened: `claude --bg` does not start in a workspace that was never trusted.
+The session you open in this project is the assistant. Tell it what you want and it sends mail to the manager; the courier spawns manager, supervisor, lead and staff sessions as they are needed.
 
-The session the user opens in this project is the assistant. Tell it what you want and it sends mail to the manager; the courier spawns manager, supervisor, lead and staff sessions as they are needed.
+### Open the assistant: nothing to type afterwards
+
+You never type `/bg` or `/clear` for the assistant, and you do not have to type anything for it to read its mail.
+
+- **`asterism assistant start`** starts the assistant as a background session, or finds the one that runs, or resumes one that was stopped, and attaches your terminal to it. It keeps running when you leave (`Ctrl+Z`, or `←` and then out of agent view) or close the terminal, and the same command opens it again from any terminal. The command stays in charge of the terminal: when the assistant moves to another session, or is restarted to be given mail, it attaches again by itself.
+- **At the context limit** a background assistant writes a handoff note, and a new background session takes the position over with a fresh context: it gets the position brief, the note and the open tasks, and tells you that it took over. Your terminal follows it. Something you typed in the half second of the switch is not lost: it is passed on to the new session as your prompt.
+- **With plain `claude`** the assistant works in your terminal as before. At the limit Claude Code compacts it and the hooks put its context back. Ask it to go to the background and it does (`asterism assistant background`, which it runs itself): a background copy takes the position over, a tab or window named `assistant` opens inside Orca or tmux, and your terminal is left alone. If you close its terminal while work is pending, it goes on as a background session by itself.
+- **The first time in a project** Claude Code asks whether you trust the folder. `asterism assistant start` shows that dialog in your terminal; the answer is yours, and no script gives it. Every position session needs it to have been accepted: `claude --bg` does not start in a workspace that was never trusted.
+
+What is left to you: opening the assistant, that one trust dialog, and the assistant's own permission prompts. In a plain terminal, outside Orca and tmux, you also run `asterism assistant start` yourself after the assistant went to the background, because no script can open a terminal window there.
 
 ## How it works
 
 - **Mailboxes**: one directory per position, `.asterism/mail/<position>/`, one JSON file per piece of mail. `new` is unclaimed, `cur` is claimed, `done` is finished.
 - **The courier**: runs when mail is sent or replied to and whenever a session's turn ends. It picks a session for each piece of mail: a reply goes to the original session first, then an idle session, a session that can be resumed, or a new one. Mail that cannot be delivered yet waits in the mailbox, and the journal says once why.
-- **Getting mail into a session**: a busy session gets it when its turn ends (the Stop hook); an idle one is woken by its own mail waiter (an `asyncRewake` hook); a closed one is resumed with the mail through `claude --resume`, never while Claude Code still lists it with a process.
+- **Getting mail into a session**: a busy session gets it when its turn ends (the Stop hook); an idle one is woken by its own mail waiter (an `asyncRewake` hook that lives a day); a closed one is resumed with the mail through `claude --resume`, never while Claude Code still lists it with a process. The assistant is reached the same way as a background session; in a terminal of yours it is woken through Orca only when that terminal is certainly its own, and in a plain terminal without a waiter its mail waits for your next prompt.
 - **The registry**: `.asterism/registry.json`, kept up to date by the hooks. `.asterism/journal.jsonl` is an append-only journal.
-- **Retirement**: a session whose context usage reaches 80% of the auto-compact window, or that is compacted, retires and is closed once its current tasks are finished. Nobody replaces it; a new session is created when the next task arrives. The assistant does not retire.
+- **Retirement**: a session whose context usage reaches 80% of the auto-compact window, or that is compacted, retires and is closed once its current tasks are finished. Nobody replaces it; a new session is created when the next task arrives. The assistant does not retire: as a background session it hands its position over to a new one at the limit, and in your terminal it is compacted.
 - **End of task**: a session with no unanswered task is closed, and its conversation remains. A stationed position, or one whose After task is `keep`, is not closed. For the two or three seconds between the end of its turn and the close the session is `closing`: it gets no mail and is not resumed, the close stops it only if nothing took it up again, and mail that arrived meanwhile is delivered right after.
 - **How sessions are opened**: in a new tab when running inside Orca, otherwise as a `claude --bg` background session. This can be set per position or per call. Claude Code assigns the ID of a background session itself, so such a session is spawned under a spawn token and registered under its real ID as soon as that is known. When the chosen launcher cannot start a session because Orca does not know the project as a workspace, or because Orca or tmux is missing or not running, the session starts as a background session instead, and you are told once.
 - **When a session cannot be started**: the mail waits in the mailbox and nothing is left behind, neither a registry entry nor a file. An untrusted workspace, a project Orca does not know as a workspace, a missing command or a launcher that is not running is a condition of the environment: you are told once what to do, and no problem is recorded. The courier tries again after a growing wait and keeps trying for as long as mail waits; nobody has to start it again, and `asterism session retry <position>` is only a shortcut to the next try. A session that cannot be resumed is retired after a few tries, and a new one takes its mail. Only an untrusted workspace needs you: accept the trust prompt once.
 - **No prompt that nobody can answer**: a position session that would stop at a permission prompt refuses the call instead and goes on, or tells its superior by mail exactly what it needs; that reaches you through the assistant. Nothing is granted by this, and the sessions you open yourself, the assistant included, keep their prompts. `unattended_prompts` turns it back to prompting.
 - **The monitor**: the process that does what only time moves on (the next try after a failed start, mail that was never acknowledged, a session that is not moving). It starts by itself while there is such work and exits when there is none.
 - **Problems in Asterism itself**: the error paths record them in `.asterism/issues/`, as a fixed list of fields with no free text. A report can be drafted from a record; only the user can send it. See "Report a problem in Asterism" below.
-- **What it never does**: use subagents, type keystrokes into any terminal, approve a permission for a session, or send anything off the machine without the user.
+- **What it never does**: use subagents, type keystrokes into any terminal, close a terminal you opened, accept a trust dialog, approve a permission for a session, or send anything off the machine without the user.
 
 ## Commands
 
@@ -177,7 +186,7 @@ Every subcommand has `--help`.
 | `asterism monitor once\|run\|start\|stop\|status` | the courier and the monitor; the monitor starts by itself, and after `stop` it stays off until `start` |
 | `asterism hr list\|add-position\|station\|unstation\|retire\|register\|sync` | hr and the registry |
 | `asterism session spawn\|resume\|close\|retry` | manage sessions by hand; `retry` delivers a position's waiting mail now instead of at the courier's next try |
-| `asterism assistant status\|background\|start\|resume-bg\|handoff` | the assistant |
+| `asterism assistant start\|status\|background\|resume-bg\|handoff` | the assistant: `start` opens it as a background session and follows it; `background`, run by the assistant, turns a session in your terminal into one |
 | `asterism issue list\|draft\|show\|send\|discard` | report a problem in Asterism itself; `send` only runs for the user at a terminal |
 | `asterism statusline` | optional: wire it into the status line to record the context usage Claude Code computed |
 | `asterism mcp` | run as an MCP server |
@@ -202,6 +211,9 @@ Outside a session, name the position with `--as <position>`, for example `asteri
 | `unattended_prompts` | `deny` | what a position session does where a permission prompt would appear: `deny` refuses the call and tells the session how to go on; `ask` lets Claude Code prompt, and the session waits until somebody answers |
 | `monitor_autostart` | true | start the monitor automatically while there is time-based work. `asterism monitor stop` turns it off for the project until `asterism monitor start` |
 | `monitor_idle_seconds` | 60 | a monitor that was started automatically exits after this long without work |
+| `assistant_continue` | `pending` | what becomes of an assistant in your terminal when its process ends, the terminal being closed for one: `pending` continues it as a background session when it still has work pending (a task it took or sent that is not answered, mail it has not read); `never` leaves it ended |
+| `assistant_view` | `auto` | after the assistant in your terminal became a background session: `auto` opens `asterism assistant start` in a new tmux window or Orca tab when it runs inside one; `none` opens nothing |
+| `handover_wait_seconds` | 120 | how long the session that takes the assistant position over may take to start before the handover is undone and the position stays where it was |
 | `mcp` | false | whether spawned position sessions also get the MCP server |
 
 `.asterism/claude-settings.json` holds the Claude Code settings shared by all position sessions; it is passed with `--settings` when they are spawned. By default it only allows the `asterism` command and leaves the permission mode alone. To adjust permissions for all of them, edit this one file, for example by adding allow rules or `permissions.defaultMode`. It does not affect sessions you open by hand, and it never touches the project's `.claude/settings.json`. The Permission mode column of the position table can override the mode per position.
@@ -256,13 +268,14 @@ PYTHONPATH=lib python3 -m unittest tests.test_asterism.Lifecycle    # one group
 claude plugin validate "$PWD"   # validate the plugin manifest (read-only, starts no session)
 ```
 
-In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs/`. They record what they were called with, and the `claude` stub keeps a list of the background sessions it "started", so that it answers the way Claude Code 2.1.352 was measured to: it ignores `--session-id` with `--bg`, assigns the session ID itself, starts a copy when a background session is resumed with flags or while it still runs, and lists its sessions in `claude agents --json`. Where a test relies on documented behavior that was not measured, the stub says so in a comment. No real session starts, no issue is filed and nothing reaches the network.
+In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs/`. They record what they were called with, and the `claude` stub keeps a list of the background sessions it "started", so that it answers the way Claude Code 2.1.352 was measured to: it ignores `--session-id` with `--bg`, assigns the session ID itself, starts a copy when a background session is resumed with flags or while it still runs, continues a session the user had opened in place, lists its sessions in `claude agents --json`, and returns 0 from `claude attach` whatever ended it. Where a test relies on documented behavior that was not measured, the stub says so in a comment. No real session starts, no issue is filed and nothing reaches the network.
 
 ## Known limitations
 
 - In version 0.3.0, position sessions started with the `claude-bg` launcher could not finish a task on Claude Code 2.1.352. Version 0.4.0 fixes that, and the fix was re-verified with real sessions on 2026-12-31: a background position went through deliver, acknowledge, reply and close, and resumes kept its session ID. That run found a possible race when mail arrives in the two to three seconds between the end of a turn and the close, and a few smaller things. They are fixed in the code since then, with tests against stubs, and have not been run with real sessions again. All of it is in section 9 of [docs/design.md](docs/design.md).
 - What makes position sessions run unattended is tested with stubs only: the retries that never stop, the fallback to a background session, the refusal instead of a permission prompt, and the monitor that starts by itself. The refusal rests on Claude Code's documentation (`permissions.denyInsteadOfPrompting` and the `PermissionRequest` hook); no permission prompt has appeared in a real-session run yet. The `orca-tab` and `tmux` launchers have not been run with real sessions since 0.3.0.
-- A session cannot run `/bg` or `/clear` itself; the user has to type them.
+- The assistant no longer needs `/bg` or `/clear`. Each of its new paths ran once or more with real sessions on 2026-12-31: opening it as a background session and re-attaching, waking it, the handover at the limit, turning an interactive one into a background session, continuing one whose terminal was closed, and the wake through its own Orca terminal. Still unverified: a full day of the mail waiter, accepting the trust dialog through `asterism assistant start`, the Orca tab for the new view, a handover that fails, and the supervisor stopping an idle background assistant after an hour. An assistant in a plain terminal whose mail waiter is gone gets its mail at your next prompt. Section 9.3 of [docs/design.md](docs/design.md) has all of it.
+- A background assistant with nobody attached waits at a permission prompt until you open it: it keeps its prompts.
 - `asterism issue send` has only run against a stub of `gh`. No real issue was filed during development, and the issue form was never rendered by GitHub.
 - Claude Code is the only supported session runtime.
 - Installing from the marketplace was tried in an isolated configuration, not in a real session. Position sessions always get `--plugin-dir` as well; Claude Code's documentation says that a `--plugin-dir` plugin replaces an installed plugin of the same name for that session, so the plugin is not loaded twice. That has not been observed in a real session.

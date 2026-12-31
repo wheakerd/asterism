@@ -280,28 +280,30 @@ def cmd_session(args) -> int:
 def cmd_assistant(args) -> int:
     a = args.action
     if a == "status":
-        _print(assistant.status_checked(), True)
-        return 0
-    if a == "background":
         st = assistant.status_checked()
-        print("The current session is already a background session." if st["background"] else
-              "The current session is interactive (session ID: %s).\n%s" % (st["session"], assistant.BACKGROUND_HELP))
-        return 0
-    if a == "resume-bg":
-        print(assistant.resume_bg(args.session, core.find_root()))
+        root = core.find_root()
+        if root is not None:
+            held = assistant.holder(root)
+            st["holder"] = ({"session": held["id"], "short_id": held.get("handle"), "state": held.get("state")}
+                            if held else None)
+        _print(st, True)
         return 0
     root = core.require_root()
-    if a == "start":
-        sid, handle, detail = assistant.start(root, prompt=args.prompt, attach=not args.no_attach)
-        print("%s\nAssistant background session: %s (short ID %s). Attach with: claude attach %s"
-              % (detail, sid or "its ID is assigned by Claude Code and registered when the session starts",
-                 handle, handle))
+    if a == "background":
+        print(assistant.request_background(root))
+    elif a == "resume-bg":
+        print(assistant.resume_bg(root, args.session))
+    elif a == "start":
+        return assistant.start(root, prompt=args.prompt, attach=not args.no_attach)
+    elif a == "handover":
+        return 0 if assistant.handover_run(root, args.session, args.expect, delay=args.delay) else 1
     elif a == "handoff":
         position = getattr(args, "position", None) or core.ASSISTANT
         if args.op == "write":
-            p = assistant.handoff_write(root, position, core.read_text_arg(args.body, args.body_file),
-                                        os.environ.get("CLAUDE_CODE_SESSION_ID"))
-            print("Handoff note written to %s. It is injected into the new session after a compaction or /clear." % p)
+            sid, _ = registry.caller(root)
+            p = assistant.handoff_write(root, position, core.read_text_arg(args.body, args.body_file), sid)
+            print("Handoff note written to %s. The session that takes over the position gets it at its start, "
+                  "and so does this one after a compaction or /clear." % p)
         elif args.op == "show":
             print(assistant.handoff_read(root, position) or "(no handoff note)")
         else:
@@ -478,15 +480,25 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("position", metavar="POSITION")
     s.set_defaults(fn=cmd_session)
 
-    s = sub.add_parser("assistant", help="assistant: background-session check, background start, handoff")
+    s = sub.add_parser("assistant", help="assistant: open it as a background session, turn the current "
+                                         "session into one, handoff note")
     as_ = s.add_subparsers(dest="action", metavar="<action>", required=True)
-    as_.add_parser("status", help="whether the current session is a background session")
-    as_.add_parser("background", help="explain the official ways to move the current session to the background")
-    x = as_.add_parser("start", help="start the assistant as a background session and attach to it")
-    x.add_argument("--prompt", metavar="PROMPT")
-    x.add_argument("--no-attach", action="store_true", help="start only, do not attach")
-    x = as_.add_parser("resume-bg", help="after a session has exited, continue it in the background")
+    as_.add_parser("status", help="whether the current session is a background session, and which background "
+                                  "session holds the assistant position")
+    as_.add_parser("background", help="run by the assistant itself: turn this session into a background session "
+                                      "when the turn ends, with nobody typing /bg")
+    x = as_.add_parser("start", help="open the assistant: find or start its background session, attach to it, "
+                                     "and attach again by itself when the position moves to another session")
+    x.add_argument("--prompt", metavar="PROMPT", help="first prompt of a session that is started now")
+    x.add_argument("--no-attach", action="store_true", help="start or find it only, do not attach")
+    x = as_.add_parser("resume-bg", help="by hand: continue an ended session of the assistant as a background "
+                                         "session (it happens by itself when work is pending)")
     x.add_argument("session", metavar="SESSION_ID")
+    x = as_.add_parser("handover", help="internal: carry out a handover of the assistant position that a hook "
+                                        "planned")
+    x.add_argument("session", metavar="SESSION_ID")
+    x.add_argument("--expect", required=True, metavar="HANDOVER_ID")
+    x.add_argument("--delay", type=float, default=0.0, metavar="SECONDS")
     x = as_.add_parser("handoff", help="handoff note: write, show or clear it")
     x.add_argument("op", choices=["write", "show", "clear"]); x.add_argument("--position", metavar="POSITION")
     body(x)

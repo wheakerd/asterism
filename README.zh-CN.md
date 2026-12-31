@@ -47,7 +47,7 @@ lib/asterism/             实现（Python 标准库）
   lifecycle.py            上下文占用的计算
   hooks.py                Claude Code hook 处理器
   hr.py                   hr：登记册维护、驻守、增设岗位、hr 邮箱
-  assistant.py            assistant：后台会话检查、启动、交接
+  assistant.py            assistant：以后台会话打开、终端跟着它走、到上限时移交
   issue.py                快速 Issue：记录 Asterism 自身的问题、起草报告、交给用户发送
   doctor.py               doctor：对机器和项目的只读检查
   mcp_server.py           可选的 MCP server
@@ -134,32 +134,41 @@ Orca CLI 指的是 `ORCA_CLI_COMMAND` 指向的那个命令（Orca 在它自己�
 
 就绪说的是前提条件，不代表真实会话的表现符合设计；真实会话的验证结果在 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节，每一项检查列在第 12 节。
 
-然后在项目里打开 `assistant` 会话：
+然后在项目里打开 `assistant`：
 
 ```bash
 cd /path/to/project
-claude --plugin-dir /path/to/asterism           # 普通方式
-/path/to/asterism/bin/asterism assistant start  # 或者：让 assistant 一开始就是后台会话，并自动接入
+/path/to/asterism/bin/asterism assistant start  # assistant 作为后台会话运行，这个终端接入它
+claude --plugin-dir /path/to/asterism           # 或者：在这个终端里开一个普通会话
 ```
 
-第一次用普通方式打开时，Claude Code 会显示这个项目的信任提示；在那里接受它。`asterism assistant start` 和每个岗位会话都要求这件事已经做过：工作区从没被信任过时，`claude --bg` 不会启动。
+你在这个项目里打开的会话就是 `assistant`。把请求告诉它，它会发信给 `manager`；`manager`、`supervisor`、`lead`、`staff` 的会话由投递员按需拉起。
 
-用户在这个项目里打开的会话就是 `assistant`。把请求告诉它，它会发信给 `manager`；`manager`、`supervisor`、`lead`、`staff` 的会话由投递员按需拉起。
+### 打开 assistant：之后什么都不用敲
+
+你不需要为 `assistant` 敲 `/bg` 或 `/clear`，也不需要为了让它读信而敲任何东西。
+
+- **`asterism assistant start`**：把 `assistant` 作为后台会话启动，或者找到正在运行的那个，或者把停掉的那个恢复，然后让你的终端接入它。你离开（`Ctrl+Z`，或者按 `←` 再退出 agent view）或者关掉终端，它都继续运行；在任何终端里再运行同一条命令就能重新打开它。这条命令一直管着这个终端：`assistant` 换到另一个会话，或者为了送信被重启，它都会自己重新接入。
+- **到上下文上限时**，后台的 `assistant` 写好交接内容，由一个上下文全新的后台会话接管岗位：新会话拿到岗位说明、交接内容和未结任务，并告诉你它已接管。你的终端跟着它过去。切换的那半秒里你敲的内容不会丢：它会作为你的提示转给新会话。
+- **用普通 `claude` 打开时**，`assistant` 照旧在你的终端里工作。到上限时 Claude Code 压缩它，hook 把上下文补回来。你让它到后台去，它就去（它自己运行 `asterism assistant background`）：一个后台副本接管岗位，在 Orca 或 tmux 里会开出一个名叫 `assistant` 的标签页或窗口，你的终端原样不动。还有事没办完时你关掉它的终端，它自己接着作为后台会话运行。
+- **在一个项目里第一次打开时**，Claude Code 会问你是否信任这个文件夹。`asterism assistant start` 把这个提示显示在你的终端里；答案由你来给，脚本不会替你回答。每个岗位会话都要求它已经被接受：工作区从没被信任过时，`claude --bg` 不会启动。
+
+留给你的事：打开 `assistant`、那一次信任提示，以及 `assistant` 自己的权限提示。在 Orca 和 tmux 之外的普通终端里，`assistant` 转到后台之后还要你自己运行一次 `asterism assistant start`，因为那里脚本没法开终端窗口。
 
 ## 工作方式
 
 - **邮箱**：每个岗位一个目录 `.asterism/mail/<岗位>/`，一封信一个 JSON 文件。`new` 未领取，`cur` 已领取，`done` 已办结。
 - **投递员**：发信、回信、每个会话一轮结束时都会运行。它给每封信挑一个会话：回信优先原会话，其次是空闲会话、可恢复的会话、新建会话。暂时投不出去的信留在邮箱里等，流水账里只说一次原因。
-- **送进会话**：会话忙时等它这一轮结束（Stop hook）；空闲时由它自带的等信进程唤醒（`asyncRewake` hook）；进程已关时用 `claude --resume` 带着信恢复，但 Claude Code 仍把它列为有进程时绝不恢复。
+- **送进会话**：会话忙时等它这一轮结束（Stop hook）；空闲时由它自带的等信进程唤醒（`asyncRewake` hook，能活一天）；进程已关时用 `claude --resume` 带着信恢复，但 Claude Code 仍把它列为有进程时绝不恢复。`assistant` 作为后台会话时也是这样送到的；在你自己的终端里，只有这个终端确定是它自己的，才通过 Orca 唤醒它；在普通终端里又没有等信进程时，它的信等你下一次说话。
 - **登记册**：`.asterism/registry.json`，由 hook 自动维护；`.asterism/journal.jsonl` 是只追加的流水账。
-- **退役**：上下文占用到自动压缩窗口的 80%，或发生压缩的会话，做完手上的任务后退役并关闭。不补人，下次来任务再新建。`assistant` 不退役。
+- **退役**：上下文占用到自动压缩窗口的 80%，或发生压缩的会话，做完手上的任务后退役并关闭。不补人，下次来任务再新建。`assistant` 不退役：作为后台会话，它到上限时把岗位移交给一个新会话；在你的终端里，它被压缩。
 - **任务结束**：名下没有未回复任务的会话会被关闭，对话保留。被指派驻守的岗位，或 After task 列填 `keep` 的岗位不关。从这一轮结束到真正关闭之间的两三秒里，会话的状态是 `closing`：不给它投信，也不恢复它；只有在没有东西重新启用它时，关闭才会停掉它；这期间到达的信在关闭之后立刻投递。
 - **打开方式**：在 Orca 里运行时开新标签页，否则开 `claude --bg` 后台会话。可以按岗位或按次指定。后台会话的 ID 由 Claude Code 自己分配，所以这种会话先在一个拉起令牌名下拉起，一旦知道真实 ID 就登记到真实 ID 名下。选定的启动器因为 Orca 不认识这个项目，或者 Orca、tmux 没装或没在运行而启动不了会话时，会话改为作为后台会话启动，并告诉你一次。
 - **会话启动不了的时候**：信留在邮箱里等着，什么都不留下，既没有登记也没有文件。工作区未信任、项目不是 Orca 已知的工作区、命令不存在、启动器没在运行，这些是环境条件：会告诉你一次该怎么办，不记成问题。投递员隔一段越来越长的时间再试，只要还有信在等就一直试下去；不需要任何人让它重新开始，`asterism session retry <岗位>` 只是通往下一次尝试的捷径。恢复不了的会话在试过几次之后被退役，由新会话接手它的信。只有工作区未信任需要你出面：接受一次信任提示。
 - **不留没人能回答的提示**：岗位会话遇到本该停下来的权限提示时，改为拒绝这次调用并继续干活，或者用信把确切需要的东西告诉上级；这会经由 `assistant` 传到你这里。这样做不授予任何东西，你自己打开的会话（包括 `assistant`）照常弹提示。用 `unattended_prompts` 可以改回弹提示。
 - **监视器**：负责只靠时间推进的事（启动失败之后的下一次尝试、一直没确认的信、不动了的会话）的那个进程。有这样的事时它自己启动，没有了就退出。
 - **Asterism 自身的问题**：出错路径把它们记在 `.asterism/issues/` 里，只有固定的一组字段，没有自由文本。可以据此起草一份报告；只有用户能把它发出去。见下面的“报告 Asterism 自身的问题”。
-- **不做的事**：不用子代理；不往任何终端里敲键；不替会话批准权限；不在用户不知情时把任何东西发出本机。
+- **不做的事**：不用子代理；不往任何终端里敲键；不关你打开的终端；不替你接受信任提示；不替会话批准权限；不在用户不知情时把任何东西发出本机。
 
 ## 命令
 
@@ -175,7 +184,7 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 | `asterism monitor once\|run\|start\|stop\|status` | 投递员和监视器；监视器自己启动，`stop` 之后保持关闭，直到 `start` |
 | `asterism hr list\|add-position\|station\|unstation\|retire\|register\|sync` | hr 和登记册 |
 | `asterism session spawn\|resume\|close\|retry` | 手动管理会话；`retry` 立刻投递这个岗位积压的信，不等投递员的下一次尝试 |
-| `asterism assistant status\|background\|start\|resume-bg\|handoff` | assistant |
+| `asterism assistant start\|status\|background\|resume-bg\|handoff` | assistant：`start` 把它作为后台会话打开并跟着它走；`background` 由 `assistant` 自己运行，把你终端里的会话转成后台会话 |
 | `asterism issue list\|draft\|show\|send\|discard` | 报告 Asterism 自身的问题；`send` 只为坐在终端前的用户运行 |
 | `asterism statusline` | 可选：接进状态栏，记录 Claude Code 算好的上下文占用率 |
 | `asterism mcp` | 以 MCP server 方式运行 |
@@ -200,6 +209,9 @@ claude --plugin-dir /path/to/asterism           # 普通方式
 | `unattended_prompts` | `deny` | 岗位会话遇到本该弹出的权限提示时怎么办：`deny` 拒绝这次调用并告诉会话接下来怎么做；`ask` 让 Claude Code 弹提示，会话一直等到有人回答 |
 | `monitor_autostart` | true | 有靠时间推进的事时自动启动监视器。`asterism monitor stop` 会在这个项目里把它关掉，直到 `asterism monitor start` |
 | `monitor_idle_seconds` | 60 | 自动启动的监视器连续这么久没事可做就退出 |
+| `assistant_continue` | `pending` | 你终端里的 `assistant` 进程结束时（比如终端被关掉）怎么办：`pending` 表示它还有事没办完时（领了或发了还没得到回复的任务、还没读的信）接着作为后台会话运行；`never` 表示就此结束 |
+| `assistant_view` | `auto` | 你终端里的 `assistant` 转成后台会话之后：`auto` 表示它位于 tmux 或 Orca 里时，在新的 tmux 窗口或 Orca 标签页里打开 `asterism assistant start`；`none` 表示什么都不开 |
+| `handover_wait_seconds` | 120 | 接管 `assistant` 岗位的会话最多可以用多久启动；超过就撤回移交，岗位留在原处 |
 | `mcp` | false | 拉起岗位会话时是否带上 MCP server |
 
 `.asterism/claude-settings.json` 是所有岗位会话共用的 Claude Code 配置，拉起时通过 `--settings` 传入。默认只放行 `asterism` 命令，不改变权限模式。想统一调整权限就改这一个文件，例如加放行规则或 `permissions.defaultMode`。它不影响你自己手动打开的会话，也不会改动项目的 `.claude/settings.json`。岗位表的 Permission mode 列可以按岗位覆盖权限模式。
@@ -254,13 +266,14 @@ PYTHONPATH=lib python3 -m unittest tests.test_asterism.Lifecycle    # 只跑一�
 claude plugin validate "$PWD"   # 校验插件清单（只读，不会启动会话）
 ```
 
-测试里 `claude`、`orca`、`tmux`、`gh` 都是 `tests/stubs/` 下的替身。它们记录被调用的内容；`claude` 替身还记着它“启动”过的后台会话，好按实测到的 Claude Code 2.1.352 的行为作答：带 `--bg` 时忽略 `--session-id`，自己分配会话 ID，带参数恢复后台会话、或者会话还在运行时恢复它，都会另起副本，在 `claude agents --json` 里列出自己的会话。测试依赖的是文档记载而没有实测过的行为时，替身会在注释里写明。不会拉起任何真实会话，不会提交任何 Issue，也不访问网络。
+测试里 `claude`、`orca`、`tmux`、`gh` 都是 `tests/stubs/` 下的替身。它们记录被调用的内容；`claude` 替身还记着它“启动”过的后台会话，好按实测到的 Claude Code 2.1.352 的行为作答：带 `--bg` 时忽略 `--session-id`，自己分配会话 ID，带参数恢复后台会话、或者会话还在运行时恢复它，都会另起副本；用户打开过的会话则在原地继续；在 `claude agents --json` 里列出自己的会话；`claude attach` 不管因为什么结束都返回 0。测试依赖的是文档记载而没有实测过的行为时，替身会在注释里写明。不会拉起任何真实会话，不会提交任何 Issue，也不访问网络。
 
 ## 已知限制
 
 - 0.3.0 版里，用 `claude-bg` 启动器拉起的岗位会话在 Claude Code 2.1.352 上完不成任务。0.4.0 修复了这个问题，并已于 2026-12-31 用真实会话重新验证：一个后台岗位完整走完了投递、确认、回复、关闭，恢复时也沿用了原会话 ID。那次运行发现了回合结束到关闭之间那两三秒里有信到达时可能出现的竞态，以及几个较小的问题。它们此后已在代码里修复，有针对替身的测试，但还没有用真实会话重新跑过。详见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节。
 - 让岗位会话无人值守运行的那些改动只用替身测试过：永不停止的重试、改用后台会话顶替、拒绝而不是弹权限提示，以及自己启动的监视器。拒绝这一项依据的是 Claude Code 的文档（`permissions.denyInsteadOfPrompting` 和 `PermissionRequest` hook）；到目前为止的真实会话运行里还没有出现过权限提示。`orca-tab` 和 `tmux` 启动器从 0.3.0 之后就没有用真实会话跑过。
-- 会话不能自己执行 `/bg` 和 `/clear`，这两步需要用户来敲。
+- `assistant` 不再需要 `/bg` 和 `/clear`。它的每条新路径都在 2026-12-31 用真实会话跑过一次以上：作为后台会话打开并重新接入、唤醒、到上限时移交、把交互会话转成后台会话、终端被关掉后接着运行、通过它自己的 Orca 终端唤醒。仍未核实的有：等信进程活满一天、通过 `asterism assistant start` 接受信任提示、为新界面开出的 Orca 标签页、失败的移交，以及 supervisor 在一小时后停掉空闲的后台 `assistant`。在普通终端里、等信进程又不在了的 `assistant`，它的信要等你下一次说话。详见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 的 9.3。
+- 没人接入的后台 `assistant` 遇到权限提示时会一直等到你打开它：它照常弹提示。
 - `asterism issue send` 只对着 `gh` 的替身运行过。开发期间没有提交过真实的 Issue，issue 表单也没有被 GitHub 渲染过。
 - 只支持 Claude Code 作为会话运行时。
 - 从插件市场安装只在隔离的配置里试过，还没有在真实会话里试过。岗位会话总会同时带上 `--plugin-dir`；按 Claude Code 文档的说法，`--plugin-dir` 指定的插件会在该会话里替换同名的已安装插件，所以插件不会被加载两次。这一点还没有在真实会话里观察过。

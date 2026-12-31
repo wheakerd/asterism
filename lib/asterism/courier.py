@@ -83,9 +83,17 @@ def _pick(root, pos, mail, sess):
     idle = [s for s in cands if s.get("state") == "live" and s.get("activity") == "idle"]
     free = [s for s in idle if load_of(s) == 0]
     if pos.name == core.ASSISTANT or pos.launcher == "current":
-        users = sorted([s for s in cands if s.get("state") == "live"], key=lambda s: s.get("updated", ""))
-        if users:
-            return "session", users[-1], None
+        # The assistant. Its sessions are the user's: the one they opened, or the background session that
+        # `asterism assistant start` runs. No session is started for mail alone, but a background assistant
+        # whose process is gone is resumed with it, and one that is just taking the position over gets it
+        # when it starts. A session that is giving the position away gets nothing (docs/design.md 3.2, 5).
+        able = sorted([s for s in cands if not (s.get("handover") or {}).get("stage") == "switching"],
+                      key=lambda s: s.get("updated", ""))
+        for state in ("live", "starting", "closed"):
+            users = [s for s in able if s.get("state") == state
+                     and (state == "live" or s.get("launcher") in launchers.NAMES)]
+            if users:
+                return "session", users[-1], None
         return "wait", None, ("no-session", "no session of position %s is open. Its sessions are opened by the "
                               "user and never by scripts; the mail is delivered when one starts." % pos.name)
     if free:
@@ -303,9 +311,12 @@ def has_work(root) -> bool:
     """Whether there is work that only time moves on, which is what the monitor is for:
 
       - a session scripts started that is starting, running or closing: `hr sync` watches it (a process that
-        is gone, a spawn that never started, a session listed as waiting, a close that is overdue);
+        is gone, a spawn that never started, a session listed as waiting, a close that is overdue). The
+        assistant's background session counts only while it starts or is being restarted;
+      - a handover of the assistant position that is under way (`hr sync` settles one that got stuck);
       - mail waiting in the mailbox of a position that scripts start sessions for (a retry after a failed
-        start, a session limit), or of any position that has a session in the registry's running states;
+        start, a session limit), or of any position that has a session in the registry's running states,
+        or of the assistant when a background session of it can be resumed;
       - mail that was delivered and not acknowledged yet (the acknowledgement timeout).
 
     Mail for the assistant with no assistant session open is not such work: only the user opening a session
@@ -314,10 +325,21 @@ def has_work(root) -> bool:
         tbl = table_mod.load(root)
     except core.AsterismError:
         return False
-    sessions = registry.sessions(root, states=registry.RUNNING)
-    if any(s.get("launcher") in launchers.NAMES for s in sessions):
+    everyone = registry.sessions(root)
+    sessions = [s for s in everyone if s.get("state") in registry.RUNNING]
+
+    def watched(s):
+        """A session scripts started is watched while it has a process. The assistant's background session
+        is the user's and can sit idle for hours: it is watched only while something is under way."""
+        if s.get("launcher") not in launchers.NAMES:
+            return False
+        return s.get("position") != core.ASSISTANT or s.get("state") != "live" or bool(s.get("waking"))
+    if any(watched(s) for s in sessions) or any(s.get("handover") for s in everyone):
         return True
     occupied = {s.get("position") for s in sessions}
+    if any(s.get("position") == core.ASSISTANT and s.get("state") == "closed" and registry.eligible(s)
+           and s.get("launcher") in launchers.NAMES for s in everyone):
+        occupied.add(core.ASSISTANT)             # a background assistant that mail resumes
     for name in mailbox.positions_with_mail(root):
         pos = tbl.positions.get(name)
         if pos is None:

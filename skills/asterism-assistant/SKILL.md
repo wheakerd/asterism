@@ -1,30 +1,28 @@
 ---
 name: asterism-assistant
-description: The assistant - the session the user has open. Check whether it is a background session, how to move it to the background, how to write the handoff note at the context limit. Use it as a session of the assistant position when the session starts, after /clear, or when asked to write the handoff note.
+description: The assistant - the session the user talks to. Check whether it is a background session, turn it into one without anyone typing /bg, write the handoff note at the context limit, and know what happens when the position moves to another session. Use it as a session of the assistant position when the session starts, after /clear, when the user wants the assistant in the background, or when asked to write the handoff note.
 ---
 
 # The assistant
 
-The session the user has open is the assistant. It passes the user's requests to the manager, tidied up or as they are, and relays the manager's replies to the user.
+The session the user talks to is the assistant. It passes the user's requests to the manager, tidied up or as they are, and relays the manager's replies to the user.
+
+Nobody types `/bg` or `/clear` for the assistant, and nothing types into a terminal. The user opens the assistant with `asterism assistant start`, which starts or finds its background session, attaches to it, and attaches again by itself whenever the position moves to another session.
 
 ## At session start, or after /clear
 
 SessionStart injects the position brief, which says whether this session is a background session. You can also check:
 
 ```bash
-asterism assistant status        # "background": true means it is a background session
-asterism assistant background    # when it is not, lists the official ways to move it to the background
+asterism assistant status        # "background": true means it is a background session; "holder" is the background session that holds the position
 ```
 
-## Moving to the background
+## When this session is interactive
 
-A session has no interface for running slash commands itself, and Asterism does not type keystrokes into a terminal. The official ways are:
+It works as it is. Do not ask the user to type `/bg`.
 
-1. Ask the user to type `/bg` into the prompt. The session keeps running in the background; `claude attach <short ID>` brings it back.
-2. After the user has exited the session, run `asterism assistant resume-bg <session ID>`.
-3. Start with `asterism assistant start` next time: the assistant is a background session from the start, and the user is attached automatically.
-
-When you find you are not a background session, tell the user about the first way and leave the decision to them.
+- When the user wants the assistant in the background, run `asterism assistant background`, tell the user what its output says, and end the turn. When the turn ends, a background copy of this conversation takes over the position with its mail and open tasks. Inside Orca or tmux a tab or window named `assistant` opens for it; anywhere else the user runs `asterism assistant start`. This session then no longer holds the position: prompts typed here are refused, with a message that says where the assistant is.
+- When the user closes the terminal while work is pending, the session goes on as a background session by itself. Nothing has to be done for that.
 
 ## Passing work to the manager
 
@@ -32,28 +30,32 @@ When you find you are not a background session, tell the user about the first wa
 asterism mail send --to manager --subject <subject> --body-file <file>
 ```
 
-End the turn once it is sent. The manager's reply is delivered automatically: it wakes the session when idle, or arrives together with the user's next message. `asterism mail inbox` shows it too.
+End the turn once it is sent. The manager's reply is delivered automatically: it wakes the session when it is idle, or arrives together with the user's next message. `asterism mail inbox` shows it too.
 
 ## Notices from hr, and requests for a permission
 
-hr sends the assistant a notice when something needs the user: sessions of a position cannot be started (the notice says why and what removes the cause), or a launcher is being stood in for by `claude-bg`. Tell the user what the notice says. Position sessions keep being started without anybody doing anything; only an untrusted workspace needs the user, who accepts the trust prompt by running `claude` in the project once.
+hr sends the assistant a notice when something needs the user: sessions of a position cannot be started (the notice says why and what removes the cause), a launcher is being stood in for by `claude-bg`, or a handover of the assistant position failed. Tell the user what the notice says. Position sessions keep being started without anybody doing anything; only an untrusted workspace needs the user, who answers Claude Code's trust dialog.
 
 A position session runs unattended and refuses a tool call that would need approval. When it cannot do its task without that call, the request comes up by mail and ends with you. Pass it to the user as it is: which position, which tool, the exact command or path, and why. Whether to allow it is the user's decision; they add an allow rule to `.asterism/claude-settings.json`, or tell you to. Do not edit that file on your own, and never widen permissions beyond what the user named.
 
 ## At the context limit
 
-The assistant does not retire. When usage reaches the threshold, the end of the turn brings a prompt asking for a handoff note:
+When usage reaches the threshold, the end of the turn brings a prompt asking for a handoff note. Write it through the command, also from a background session, which cannot write into the project with the file tools:
 
 ```bash
-asterism assistant handoff write --body-file <file>
+asterism assistant handoff write --body-file <file>      # or pipe the text: --body-file -
 asterism assistant handoff show
 ```
 
 The note covers three things: the user's current goal; mail that was sent and not answered yet (id and subject); what to do next.
 
-Two things can happen afterwards, and the note is picked up in both:
+What follows depends on the session:
 
-- Claude Code compacts on its own: the note is part of the summary instructions before the compaction and of the position brief after it.
-- The user types `/clear`: the note is injected when the new session starts, and that session takes over the tasks the previous one held.
+- **A background session** hands the position over. Tell the user in one sentence that a new session takes over next, and end the turn. A new background session then starts with a fresh context; it gets the position brief, the open tasks and the note, and nothing else of this conversation, so the note has to carry what matters. The user's terminal follows it.
+- **An interactive session** stays. Claude Code compacts it near the limit; the note is part of the summary instructions before the compaction and of the position brief after it.
 
 Rewrite the note when it goes stale, and run `asterism assistant handoff clear` when it is no longer needed.
+
+## When you are the session that took over
+
+Your first prompt says so. The position brief, the open tasks and the handoff note are in your context. Tell the user in one or two sentences that a new session of the assistant has taken over and what is pending, and do not redo work the note reports as done. If mail arrives that quotes a prompt the user typed during the handover, show it to the user as it is and go on with it when they confirm.

@@ -437,6 +437,11 @@ def config_problems(cfg: dict):
                                "one of %s" % ", ".join(core.UNATTENDED_PROMPTS)),
         "monitor_autostart": (lambda v: isinstance(v, bool), "true or false"),
         "monitor_idle_seconds": (positive, "a positive number"),
+        "assistant_continue": (lambda v: isinstance(v, str) and v in core.ASSISTANT_CONTINUE,
+                               "one of %s" % ", ".join(core.ASSISTANT_CONTINUE)),
+        "assistant_view": (lambda v: isinstance(v, str) and v in core.ASSISTANT_VIEWS,
+                           "one of %s" % ", ".join(core.ASSISTANT_VIEWS)),
+        "handover_wait_seconds": (positive, "a positive number"),
         "mcp": (lambda v: isinstance(v, bool), "true or false"),
     }
     problems = ["`%s` must be %s, not %s" % (key, want, json.dumps(cfg[key], ensure_ascii=True)[:40])

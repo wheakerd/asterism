@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 TABLE_NAME = "POSITIONS.md"
 STATE_DIR = ".asterism"
 ASSISTANT = "assistant"
@@ -27,7 +27,7 @@ DEFAULT_CONFIG = {
     "ack_timeout_seconds": 300,     # how long delivered mail may stay unacknowledged before redelivery
     "max_attempts": 3,              # how many times one piece of mail is delivered at most
     "wait_poll_seconds": 1.0,       # polling interval of the mail waiter
-    "wait_max_seconds": 3000,       # lifetime of the mail waiter; must stay below the timeout in hooks.json
+    "wait_max_seconds": 86100,      # lifetime of the mail waiter; must stay below the timeout in hooks.json (a day)
     "monitor_interval_seconds": 2.0,
     "close_delay_seconds": 2.0,     # delay between the Stop hook returning and the session being closed
     "spawn_retry_seconds": 60,      # wait after a failed spawn or resume of a position; doubles with every failure in a row
@@ -36,10 +36,17 @@ DEFAULT_CONFIG = {
     "unattended_prompts": "deny",   # deny | ask: what a position session does where a permission prompt would appear
     "monitor_autostart": True,      # start the monitor when there is time-based work and none is running
     "monitor_idle_seconds": 60,     # a monitor that was started automatically exits after this long without work
+    "assistant_continue": "pending",    # pending | never: an interactive assistant whose process ended while work
+                                        # was pending goes on as a background session
+    "assistant_view": "auto",       # auto | none: after an interactive assistant became a background session,
+                                    # open `asterism assistant start` in a new Orca tab or tmux window
+    "handover_wait_seconds": 120,   # how long the session that takes the assistant position over may take to start
     "mcp": False,                   # whether spawned position sessions also get the MCP server
 }
 LAUNCHER_FALLBACKS = ("claude-bg", "none")
 UNATTENDED_PROMPTS = ("deny", "ask")
+ASSISTANT_CONTINUE = ("pending", "never")
+ASSISTANT_VIEWS = ("auto", "none")
 
 
 # .asterism/.gitignore as `asterism init` writes it; `asterism doctor` checks a project against it
@@ -99,6 +106,15 @@ def now_ts() -> float:
 
 def iso(ts=None) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts() if ts is None else ts))
+
+
+def ts_of(iso_text) -> float:
+    """The time of a stamp iso() wrote, in seconds since the epoch; 0.0 for anything else."""
+    import calendar
+    try:
+        return float(calendar.timegm(time.strptime(iso_text, "%Y-%m-%dT%H:%M:%SZ")))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def new_id(prefix: str) -> str:
@@ -190,6 +206,79 @@ def in_orca(env=None) -> bool:
     if env.get("CLAUDE_JOB_DIR"):
         return False
     return bool(env.get("ORCA_TERMINAL_HANDLE") or env.get("ORCA_WORKTREE_ID"))
+
+
+class Procs:
+    """What /proc says about a process. The tests replace core.PROCS with a table of their own."""
+
+    def stat(self, pid):
+        """{"comm", "ppid", "sid", "tty"} of a process, or None when it is gone. `sid` is the ID of its
+        session, whose leader is the shell a terminal started; `tty` is its controlling terminal, 0 for none."""
+        try:
+            with open("/proc/%d/stat" % int(pid)) as f:
+                text = f.read()
+            comm = text[text.index("(") + 1:text.rindex(")")]
+            rest = text.rsplit(")", 1)[1].split()
+            return {"comm": comm, "ppid": int(rest[1]), "sid": int(rest[3]), "tty": int(rest[4])}
+        except (OSError, ValueError, IndexError, TypeError):
+            return None
+
+    def env(self, pid):
+        """The environment a process was started with, or None when it cannot be read."""
+        try:
+            with open("/proc/%d/environ" % int(pid), "rb") as f:
+                raw = f.read()
+        except (OSError, ValueError, TypeError):
+            return None
+        out = {}
+        for item in raw.split(b"\0"):
+            name, sep, value = item.partition(b"=")
+            if sep:
+                out[name.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+        return out
+
+
+PROCS = Procs()
+
+
+def own_orca_terminal(env=None, pid=None):
+    """(handle, tty) of the Orca terminal a session runs in, when that is certain; otherwise None.
+
+    `ORCA_TERMINAL_HANDLE` alone proves nothing: every process started from an Orca terminal inherits it, a
+    tmux server and Claude Code's background daemon included (docs/design.md 9, items 18 and 29). The handle
+    is the session's own only when all of this holds:
+
+      - the session is not a background session (in_orca);
+      - its process has a controlling terminal, and from it up to the shell that terminal started (the leader
+        of its process session) every process is on that same terminal and carries that same handle;
+      - the process that started this shell can be read and does not carry the handle. Orca's terminal host
+        sets the variable for the shell it starts and does not have it itself, whereas a tmux pane's shell
+        was started by a tmux server that inherited it."""
+    env = os.environ if env is None else env
+    handle = env.get("ORCA_TERMINAL_HANDLE")
+    if not handle or not in_orca(env):
+        return None
+    try:
+        pid = int(pid or env.get("CLAUDE_PID") or os.getppid())
+    except ValueError:
+        return None
+    first = PROCS.stat(pid)
+    if not first or not first["tty"]:
+        return None
+    cur = pid
+    for _ in range(64):
+        st = PROCS.stat(cur)
+        if not st or st["tty"] != first["tty"] or (PROCS.env(cur) or {}).get("ORCA_TERMINAL_HANDLE") != handle:
+            return None
+        if st["sid"] == cur:                      # the shell the terminal started
+            above = PROCS.env(st["ppid"])
+            if above is None or above.get("ORCA_TERMINAL_HANDLE") == handle:
+                return None
+            return handle, first["tty"]
+        cur = st["ppid"]
+        if cur <= 1:
+            return None
+    return None
 
 
 def claude_config_path(env=None) -> Path:

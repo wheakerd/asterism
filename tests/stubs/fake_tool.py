@@ -13,7 +13,30 @@ The `claude` stub behaves the way Claude Code 2.1.352 was measured to (docs/desi
     `state` and `status`. The short ID is usually the start of the session ID, and not always.
   - `claude stop <short id>` stops a session.
 
+Measured on 2026-12-31 with real sessions, for the assistant (docs/design.md 9.3):
+
+  - `claude attach <short id>` returns 0 however it ends: the user left it, or the session was stopped
+    from outside, and then it prints `Session <id> has exited — run `claude attach <id>` to resume it.`
+    Attaching to a stopped session restarts it under its ID.
+  - `claude --resume <session id> "<prompt>"`, without `--bg` and in a terminal, sends the prompt to a
+    running background session and attaches: `Sent your prompt to the background session (<short id>);
+    opening it…`. It returns 0 as well.
+  - `claude --bg --resume <id> --fork-session` with flags starts a copy of a session that still runs,
+    without the `note:` line.
+  - `claude --bg --resume <id>` with flags, for a session the user had opened and whose process has gone,
+    continues that session in place: the same ID, now a background session, with the flags applied. (For a
+    session that already is a background session, flags start a copy, as above.)
+  - Declining the trust dialog makes `claude --bg` print `Claude Code didn't start because this folder
+    isn't trusted.` and exit with 1.
+  - `orca terminal show --terminal <handle> --json` answers with the terminal's `handle`, `connected`,
+    `orphaned` and `agentIdentity`, and with an error for a handle Orca does not have (the wording of that
+    error is not measured).
+
 Documented, not measured (code.claude.com/docs, read on 2026-12-30):
+
+  - `claude --bg` started from a terminal in a workspace that was never trusted shows the trust dialog and
+    starts the session once the user accepts [agent-view]. Only declining was tried. The stub takes the
+    dialog as shown when STUB_TERMINAL is set, which the tests set where the command gets the terminal.
 
   - A row of `claude agents --json` has `pid` and `status` only while the session's process is alive, and
     `waitingFor` when `status` is `waiting`: `permission prompt`, `input needed`, `sandbox request`,
@@ -36,6 +59,12 @@ The sessions live in the JSON file $STUB_STATE. Switches, all environment variab
   STUB_ORCA_UNKNOWN_WORKSPACE=1  `orca terminal create` fails with selector_not_found
   STUB_ORCA_NOT_RUNNING=1        `orca terminal create` fails with runtime_unavailable
   STUB_STOP_RC             exit code of `claude stop` when it is not 0: the session keeps running
+  STUB_TERMINAL=1          the command was given a terminal: an untrusted workspace shows the trust dialog
+  STUB_TRUST_DIALOG        `accept` or `decline` (the default): what the user answers in that dialog
+  STUB_ATTACH              a JSON file with a list of what happens during the next `claude attach` calls,
+                           one entry each: `stop` (the session is stopped from outside), anything else or
+                           nothing (the user leaves). The first entry is used and removed
+  STUB_ORCA_TERMINALS      a JSON file: terminal handle -> the fields `orca terminal show` reports for it
   STUB_ORCA_SEND_RC, STUB_GH_RC  exit codes of `orca orchestration send` and of `gh`
 """
 import json
@@ -105,7 +134,16 @@ def claude_bg():
         if old is None:                          # the wording of this error is not measured
             sys.stderr.write("No conversation found with session ID: %s\n" % target)
             return 1
-        if given:
+        if "--fork-session" in argv:             # a copy on purpose: no note
+            copy = new_session(rows, value("--name") or old.get("name"), [f for f in SAVED if f in argv],
+                               derived_from=old["sessionId"])
+            backgrounded(copy)
+        elif old.get("kind") == "interactive" and not old.get("running"):
+            # a session the user had opened, its process gone: continued in place, with the flags
+            old.update(kind="background", id=old["sessionId"][:8], running=True, state="working", status="busy",
+                       pid=os.getppid(), options=[f for f in SAVED if f in argv], name=value("--name") or old.get("name"))
+            backgrounded(old)
+        elif given:
             copy = new_session(rows, old.get("name"), [f for f in SAVED if f in argv], derived_from=old["sessionId"])
             print("note: background session %s keeps its own saved options, so the flags you passed started a copy "
                   "as %s. Without flags, the same command continues %s itself." % (old["id"], copy["id"], old["id"]))
@@ -121,9 +159,14 @@ def claude_bg():
         save_state(rows)
         return 0
     if os.environ.get("STUB_CLAUDE_UNTRUSTED") == "1":
-        sys.stderr.write("Workspace not trusted. Run `claude` in %s once and accept the trust prompt, then retry.\n"
-                         % os.getcwd())
-        return 1
+        if os.environ.get("STUB_TERMINAL") != "1":
+            sys.stderr.write("Workspace not trusted. Run `claude` in %s once and accept the trust prompt, then "
+                             "retry.\n" % os.getcwd())
+            return 1
+        if os.environ.get("STUB_TRUST_DIALOG") != "accept":
+            print("Claude Code didn't start because this folder isn't trusted.\nRun claude again and choose Yes, "
+                  "or run it in another folder.")
+            return 1
     rc = int(os.environ.get("STUB_CLAUDE_RC", "0"))
     if rc:
         sys.stderr.write("stub: launch failed\n")
@@ -166,6 +209,58 @@ def claude_stop():
     return 0
 
 
+def claude_attach():
+    """`claude attach <short id>`: restarts a stopped session, then something ends it (STUB_ATTACH)."""
+    rows = load_state()
+    row = next((r for r in rows if argv[1:2] == [r["id"]]), None)
+    if row is None:                              # the wording of this error is not measured
+        sys.stderr.write("No background session with that id.\n")
+        return 1
+    if not row.get("running"):
+        row.update(running=True, state="done", status="idle", pid=os.getppid())
+    script = os.environ.get("STUB_ATTACH")
+    events = []
+    if script and os.path.exists(script):
+        with open(script, encoding="utf-8") as f:
+            events = json.load(f)
+    event = events.pop(0) if events else "leave"
+    if script and os.path.exists(script):
+        with open(script, "w", encoding="utf-8") as f:
+            json.dump(events, f)
+    if event == "stop":
+        row.update(running=False, state="stopped", status=None, pid=None)
+        print("Session %s has exited \u2014 run `claude attach %s` to resume it." % (row["id"], row["id"]))
+    save_state(rows)
+    return 0
+
+
+def claude_send():
+    """`claude --resume <session id> "<prompt>"` in a terminal: the prompt goes to the running background
+    session, and the terminal attaches to it."""
+    target = value("--resume")
+    row = next((r for r in load_state() if target in (r["sessionId"], r["id"])), None)
+    if row is None or not row.get("running") or row.get("kind") != "background":
+        sys.stderr.write("stub: no running background session %s\n" % target)
+        return 1
+    print("Sent your prompt to the background session (%s); opening it\u2026" % row["id"])
+    return 0
+
+
+def orca_show():
+    path, handle = os.environ.get("STUB_ORCA_TERMINALS"), value("--terminal")
+    known = {}
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            known = json.load(f)
+    if handle not in known:                      # the wording of this error is not measured
+        print(json.dumps({"id": "stub", "ok": False, "error": {"code": "terminal_not_found"}}))
+        return 1
+    term = {"handle": handle, "connected": True, "orphaned": False, "writable": True, "agentIdentity": "claude"}
+    term.update(known[handle])
+    print(json.dumps({"id": "stub", "ok": True, "result": {"terminal": term}}))
+    return 0
+
+
 rc = 0
 if tool == "claude":
     if argv[:1] == ["--version"]:
@@ -174,8 +269,12 @@ if tool == "claude":
         rc = claude_agents()
     elif argv[:1] == ["stop"]:
         rc = claude_stop()
+    elif argv[:1] == ["attach"]:
+        rc = claude_attach()
     elif "--bg" in argv:
         rc = claude_bg()
+    elif "--resume" in argv:
+        rc = claude_send()
 elif tool == "orca":
     if argv[:2] == ["terminal", "create"]:
         if os.environ.get("STUB_ORCA_NOT_RUNNING") == "1":
@@ -193,6 +292,8 @@ elif tool == "orca":
             print(json.dumps({"result": {"terminal": {"handle": "term_stub_%d" % n}}}))
     elif argv[:2] == ["orchestration", "send"]:
         rc = int(os.environ.get("STUB_ORCA_SEND_RC", "0"))
+    elif argv[:2] == ["terminal", "show"]:
+        rc = orca_show()
 elif tool == "tmux":
     if argv[:1] == ["new-window"]:
         print("@7")
