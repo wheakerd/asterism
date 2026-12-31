@@ -16,6 +16,8 @@ Every conclusion has one of three sources, marked in the text:
 
 What a session does after it has really been spawned, woken or closed was tried with real sessions on 2026-12-31; the results, the defects found and what is still unverified are in section 9. The defects are fixed in the code since then. The fixes were tested with stubs that behave the way Claude Code was measured to, and were re-verified with real sessions on 2026-12-31 (9.1). What that re-verification found (9.2, N1 to N5) is fixed in the code since then, and position sessions were changed so that nobody has to step in for them: failed starts are retried without end, another launcher stands in, a permission prompt is refused instead of waited at, and the monitor starts by itself (3.5, 3.7, 3.8, 6). Those changes are tested with stubs only. None of them has been run with real sessions yet.
 
+Since then the assistant was changed so that the user never types `/bg` or `/clear` for it (section 5). That was built with real sessions at hand: every new path ran at least once, on 2026-12-31, and what those runs showed, with what is still unverified, is in 9.3.
+
 ## 1. Overall design
 
 ### 1.1 Shape
@@ -77,7 +79,7 @@ When none of the three gives a value, usage cannot be computed and that turn doe
 - A position session is marked retiring when its usage reaches `retire_pct` (80 by default) or when it has been compacted (the `PreCompact` hook, or `SessionStart` with `source: "compact"`). A retiring session gets no new mail; it retires and is closed once the tasks it holds are finished.
 - Nobody replaces it. A new session is created when the position gets its next task.
 - A stationed session retires all the same. Stationing only guarantees that the session is not closed when its task ends, and it is recorded on the position rather than on the session: after a stationed session retires, the next session created for the position is stationed too.
-- The assistant does not retire. It is the session the user is talking to, and the user would bear the cost of replacing it, so it relies on Claude Code's own compaction and on hooks that put the context back (section 5).
+- The assistant does not retire the way a position session does: the user talks to it, so its position has to stay held at every moment. What happens at the limit depends on where it runs (section 5). As a background session it hands the position over to a new background session with a fresh context, which is the trade the 80% rule makes for position sessions (2.5), and `asterism assistant start` takes the attached user along. In a terminal the user opened it stays where it is and relies on Claude Code's own compaction and on the hooks that put the context back.
 - A retired session that someone reopens still counts as retired.
 
 ### 2.5 Why position sessions retire instead of simply being compacted
@@ -122,7 +124,7 @@ The implementation is `_pick` in `lib/asterism/courier.py`. Retired and retiring
 
 Steps 3 and 4 start a process. They are skipped while the position is on hold after failed starts (3.7); the mail waits.
 
-The assistant is an exception. Its sessions are opened by the user and scripts never create one for it. Mail goes to the most recently active assistant session, or waits if there is none.
+The assistant is an exception. Its sessions are the user's: the one they opened, or the background session that `asterism assistant start` runs. Scripts never start one for mail alone. Mail goes to the most recently active assistant session that runs. When none runs, a background session of the assistant whose process is gone is resumed with the mail (3.3); otherwise the mail waits. A session that is handing the position over gets nothing, and the session that takes over gets the mail when it starts (5.4).
 
 Mail for hr is not delivered to a session. The script handles it on the spot and replies. Each pass handles script-run positions first, so that their replies are routed in the same pass.
 
@@ -131,16 +133,18 @@ Mail for hr is not delivered to a session. The script handles it on the spot and
 ### 3.3 Getting mail into a session
 
 1. Mail is waiting when a session's turn ends: the `Stop` hook returns `decision: "block"` with a `reason`, and the session carries on with the mail as its next input [docs]. The hook looks for that mail under the courier's lock (3.5).
-2. Mail arrives while the session is idle: a command hook with `asyncRewake: true` runs in the background, and when it exits with code 2 it wakes the idle session and its stderr is given to the model [docs]. Every session gets a mail waiter (`asterism hook wait-mail`) at `SessionStart` and at `Stop`; it watches for mail assigned to the session, claims it under the courier's lock, writes it to stderr and exits with 2. The wake-up works for background sessions [measured, item 3 of section 9]. At `SessionStart` the waiter runs beside the hook that registers the session, so it waits up to 15 seconds for the registration instead of giving up.
+2. Mail arrives while the session is idle: a command hook with `asyncRewake: true` runs in the background, and when it exits with code 2 it wakes the idle session and its stderr is given to the model [docs]. Every session gets a mail waiter (`asterism hook wait-mail`) at `SessionStart` and at `Stop`; it watches for mail assigned to the session, claims it under the courier's lock, writes it to stderr and exits with 2. The wake-up works for background sessions [measured, item 3 of section 9]. At `SessionStart` the waiter runs beside the hook that registers the session, so it waits up to 15 seconds for the registration instead of giving up. That covers a session that was stopped and is back: until its `SessionStart` has run, the registry still says `closed`, and in version 0.5.0 the waiter left at once then (9.3). The waiter's hook has a `timeout` of 86400 seconds, a day, and the waiter ends by itself a little earlier (`wait_max_seconds`); the documentation states no maximum [docs: hooks], and the value was accepted [measured, item 27]. Until version 0.5.0 it was an hour, after which an idle session had no waiter.
 3. The waiter is gone, or the session process has stopped:
    - A background session is stopped and resumed with the mail: `claude stop <short ID>`, then `claude --bg --resume <session ID> "<mail>"` and no other flag. Without flags Claude Code continues the session under its ID with the options it saved at its first start; with any flag it starts a copy under a new ID [measured, item 4 of section 9]. If the stop fails and the process is still there, nothing is resumed, because resuming a running session also starts a copy [docs: `claude --help`]. After a stop that worked, the resume waits up to ten seconds until `claude agents --json` no longer lists the session with a process; while it does, nothing is resumed and the session stays live.
    - A tmux session is killed and resumed in a new window, with its flags (an interactive session has no saved options).
    - A session in a tab that the `orca-tab` launcher created gets `orca orchestration send --to <terminal handle>`, which is how Orca wants agents to message each other [measured, item 6]. The handle is the one `orca terminal create` returned to the launcher. A handle is never taken from the environment. Orca then asks the session to run `orca-ide orchestration check`, and the settings file built for a session in an Orca tab allows exactly that command (section 6).
-   - A session the user opened is never woken by a script, in an Orca terminal or anywhere else. Its mail waits for its waiter or for the user's next prompt. The same holds for the assistant that `asterism assistant start` made a background session: it is the session the user talks to and is never stopped under them. (Version 0.3.0 sent to the `ORCA_TERMINAL_HANDLE` found in such a session's environment. A background session inherits that variable from an unrelated terminal, so the message could have gone to somebody else's terminal: D3.)
+   - The assistant as a background session is woken the same way as any background session, by a stop and a resume without flags, and only while it is idle. It is the session the user talks to, so two things are added. It is marked `waking` before the stop: `asterism assistant start`, whose `claude attach` returns when the session stops, reads the mark, waits for the session's `SessionStart` and attaches again, so the user stays with it without typing [measured, item 28]. And a session that is handing the position over is left alone (5.4). With a waiter that lives a day this route is for a waiter that died.
+   - The assistant in a terminal the user opened is woken through Orca, and only when that terminal is certainly its own (4.4): `orca orchestration send --to <handle>`, right after `orca terminal show` confirmed the terminal [measured, item 29]. Orca then types its check command into that terminal. What the session's permission mode says about that command applies; the assistant keeps its prompts (6.2).
+   - In any other terminal a session the user opened is not woken by a script. Its mail waits for its waiter or for the user's next prompt. (Version 0.3.0 sent to the `ORCA_TERMINAL_HANDLE` found in such a session's environment. A background session inherits that variable from an unrelated terminal, so the message could have gone to somebody else's terminal: D3. From 0.4.0 to 0.5.0 no session the user opened was woken at all.)
 
-   The stop-and-resume without flags was seen once in the re-verification and kept the session's ID [measured, 9.1]. The wait for the listing was added after it and is [unverified].
+   The stop-and-resume without flags was seen once in the re-verification and kept the session's ID [measured, 9.1], and once more for the assistant [measured, item 28]. The wait for the listing was added after the first and is [unverified].
 
-None of these routes types keystrokes into a terminal.
+None of these routes types keystrokes into a terminal. With `orca orchestration send` it is Orca that types its own check command, which is its documented way to reach an agent.
 
 **Never a session that still runs.** `claude --bg --resume` of a session that is still running starts a copy [docs: `claude --help`]. Before every resume the courier therefore reads `claude agents --json`: a row has `pid` only while the session's process is alive [docs: agent-view]. A session that is listed with a live process is not resumed. Its mail waits, and the next pass tries again. That is not a failed start and counts nowhere (3.7). Together with the `closing` state (3.5) this is what keeps a copy from being started; should Claude Code start one all the same, the copy takes the session's place (4.2).
 
@@ -234,7 +238,7 @@ The same holds for sessions that are gone. When a session is closed, the marker 
 Some work is moved on by time alone: the next try after a failed start, dropping a spawn that never started, requeuing mail that was not acknowledged, closing a session whose scheduled close never ran, telling a superior that a session is not moving. While a session's turn ends, its hooks do this in passing. When every session is idle or closed, nothing runs, and until version 0.4.0 somebody had to run `asterism monitor start` or `asterism monitor once`. The implementation is `ensure_monitor`, `has_work` and `monitor_loop` in `lib/asterism/courier.py`.
 
 - **Started when there is work.** After every delivery pass, and so at every `SessionStart`, at the end of every turn and after every `asterism mail send`, Asterism checks whether there is such work and no monitor, and then starts one as a detached process (`asterism monitor run --auto`).
-- **What counts as work:** a session that scripts started and that is starting, live or closing; mail that waits in the mailbox of a position scripts start sessions for, or of any position that has a session with a process; mail that was delivered and not acknowledged yet. Mail for the assistant with no assistant session open is not work: only the user opening a session moves it on, and that session's `SessionStart` delivers it.
+- **What counts as work:** a session that scripts started and that is starting, live or closing; a handover of the assistant position that is under way (5.4); mail that waits in the mailbox of a position scripts start sessions for, or of any position that has a session with a process; mail that was delivered and not acknowledged yet. The assistant's background session counts only while it starts or is being restarted: idle, it can sit for hours with nothing to watch. Mail for the assistant counts when a background session of it can be resumed. With no assistant session open and none to resume, its mail is not work: only the user opening a session moves it on, and that session's `SessionStart` delivers it.
 - **One per project.** The monitor holds a file lock on `.asterism/run/monitor.json` for as long as it lives. A second one that is started at the same moment does not get the lock and leaves quietly. The lock, not the recorded process ID, says whether a monitor runs, so a process ID that another program got after a crash is never taken for it.
 - **Gone when the work is.** A monitor that was started automatically exits after `monitor_idle_seconds` (60 by default) without work. One the user started (`asterism monitor start`, `asterism monitor run`, the systemd unit) stays until it is stopped.
 - **The user's stop is respected.** `asterism monitor stop` stops the monitor and leaves a marker, `.asterism/run/monitor.stopped`. While the marker is there nothing starts a monitor in this project; `asterism monitor start` removes it. `monitor_autostart: false` in `.asterism/config.json` turns the automatic start off for good, for a project whose monitor runs under systemd for example.
@@ -291,7 +295,23 @@ A session spawned with `claude --bg` moves into its own git worktree under `.cla
 
 A session spawned by the scripts carries a position marker (4.2). A session without one that has this plugin loaded in a project containing a position table is the assistant. When the user opens several sessions in one project, they are all sessions of the assistant position, and each gets the replies to its own mail. In a project without a position table, every hook does nothing.
 
-A session the user opened is registered with the launcher `current`. Scripts never close it and never wake it, and no terminal handle is recorded for it. A background session that carries a position marker is never registered that way, also when the registry does not know its token (its entry was dropped as never started, or the registry was reset): it is a `claude-bg` session with the short ID from `CLAUDE_JOB_DIR`, so scripts can close it. In version 0.3.0 every real background session ended up as `current`, with another terminal's handle (D2).
+A session the user opened is registered with the launcher `current`. Scripts never close it. A background session that carries a position marker is never registered that way, also when the registry does not know its token (its entry was dropped as never started, or the registry was reset): it is a `claude-bg` session with the short ID from `CLAUDE_JOB_DIR`, so scripts can close it. In version 0.3.0 every real background session ended up as `current`, with another terminal's handle (D2).
+
+**The assistant as a background session.** It is registered with the launcher `claude-bg` and the short ID that `claude attach` and `claude stop` take, and there are three ways to get there:
+
+- `asterism assistant start` spawned it, under a spawn token like any background session (4.2).
+- It took the position over from another session, again under a spawn token (5.4, 5.5).
+- It is an assistant the user had opened in a terminal, seen again under the same ID as a background session: continued after its process had ended (5.5).
+
+The session Claude Code goes on in after the user typed `/bg` has a new ID and no token [measured, item 23]. It takes the place and the mail of the session it came from when the job's `state.json` names that session (`movedFromSessionId`). The files of a job are not a stable interface [docs: agent-view], so that record is a hint and nothing else depends on it. A background session with neither a spawn token nor that record is one the user dispatched: it stays `current`, scripts never stop it, and it does not hand its position over.
+
+**The Orca terminal of a session the user opened.** `ORCA_TERMINAL_HANDLE` in a session's environment proves nothing. Every process started from an Orca terminal inherits it, a tmux server included, and Claude Code's background daemon passes the markers of an unrelated terminal to every background session (item 18). A handle is recorded for a session (`orca_handle`) only at its `SessionStart`, and only when all of this holds (`core.own_orca_terminal`):
+
+- the session is not a background session;
+- its `claude` process has a controlling terminal, and from it up to the shell that terminal started, every process sits on that same terminal and carries that same handle;
+- the process that started this shell can be read and does not carry the handle. Orca's terminal host sets the variable for the shell it starts and does not have it itself; the shell of a tmux pane was started by a tmux server that inherited it [measured, item 29].
+
+The handle is taken afresh at every `SessionStart` (after `/clear`, after a resume in another terminal), dropped as soon as the session is seen as a background session, and checked again right before anything is sent to it (`launchers.terminal_is_own`): the process on record is alive, is `claude`, sits on the same terminal, still carries the handle and is not a background session, and `orca terminal show` lists the terminal as connected, with a Claude agent in it. Orca reports neither a session ID nor a process for a terminal, so the check of the process is done locally. A check that fails drops the handle, and the session's mail waits for its next prompt.
 
 ### 4.5 Hook commands use exec form
 
@@ -302,43 +322,109 @@ The eight commands in `hooks/hooks.json` are all in exec form: `"command"` holds
 - Exec form has no shell to fall back on, so `bin/asterism` must be executable (Git records it as 100755).
 - The tests run all eight hooks from a plugin path with spaces, the way exec form does: no shell, one argument each [measured]. How Claude Code calls these hooks in a real session is [unverified].
 
-## 5. The assistant: going to the background, and handoff
+## 5. The assistant: nobody types `/bg` or `/clear`
+
+The requirement asks that the session the user has open checks whether it is a background session, that a reusable script turns it into one, and that at the context limit a new session takes over. Until version 0.5.0 the user typed `/bg` and `/clear` for that. On 2026-12-30 the user added that the workflow must need no such intervention. This section says how that is done with documented commands and hooks only; what real sessions showed is in 9.3.
 
 ### 5.1 Checking whether it is a background session
 
-Two pieces of evidence: a background session has `CLAUDE_JOB_DIR` in its environment [docs] and an interactive one does not [measured]; and every entry of `claude agents --json` has `kind: interactive|background` and a `sessionId` [docs + measured]. `asterism assistant status` looks at both.
+Two pieces of evidence: a background session has `CLAUDE_JOB_DIR` in its environment [docs] and an interactive one does not [measured]; and every entry of `claude agents --json` has `kind: interactive|background` and a `sessionId` [docs + measured]. `asterism assistant status` looks at both, and also names the background session that holds the assistant position. The position brief at `SessionStart`, also after `/clear`, tells the session which of the two it is.
 
 `CLAUDE_JOB_DIR` is `~/.claude/jobs/<short ID>` [measured]. Its last component is the short ID that `claude attach`, `logs` and `stop` take, and the `id` of the session's row in `claude agents --json`.
 
-### 5.2 Only official routes to the background
+### 5.2 What the user never has to type
 
-1. The user types `/bg` (that is, `/background`) into the prompt once.
-2. After exiting the session, run `asterism assistant resume-bg <session ID>`, which is `claude --bg --resume <session ID>` with no other flag.
-3. Start with `asterism assistant start`: the assistant is a background session from the start (`claude --bg`), and `claude attach` connects to it. It is spawned like any background session (4.2): under a spawn token, with the launcher `claude-bg`, and registered under the ID Claude Code assigns.
+| What was typed until 0.5.0 | What happens instead |
+| --- | --- |
+| `/bg`, to make the assistant a background session | `asterism assistant start` opens it as one from the start (5.3). An assistant opened with plain `claude` turns itself into one with `asterism assistant background`, and goes on as one by itself when its terminal is closed while work is pending (5.5) |
+| `claude attach <short ID>`, again after every change | `asterism assistant start` stays in the terminal and attaches again by itself (5.3) |
+| `/clear`, at the context limit | A background assistant hands the position over to a new session with a fresh context (5.4). An assistant in a terminal is compacted by Claude Code, and the hooks put its context back (5.5) |
+| anything at all, so that waiting mail is read | The mail waiter lives a day; a background assistant without one is stopped and resumed with the mail; an assistant in its own Orca terminal is woken through Orca (3.3) |
 
-The third was tried [measured, section 9]: the session starts and can be attached to. In version 0.3.0 it then registered as a session the user opened (D1, D2); that is fixed and not rerun. The second is [unverified]. `claude --bg --resume <session ID>` cannot be used to move the running session itself to the background: while the session is still running it starts a second copy [docs].
+What is left to the user, and why:
 
-### 5.3 Why nothing types into a terminal
+- **Opening the assistant**: `asterism assistant start`, or `claude`. Somebody has to open the session they want to talk to.
+- **The trust dialog, once per workspace.** Claude Code asks the user, and no script may answer for them (12.7). `asterism assistant start` lets Claude Code show its own dialog in that terminal and goes on when it is accepted.
+- **The assistant's own permission prompts.** It is the session the user talks to and keeps its prompts (6.2). A background assistant with nobody attached waits at one, as any Claude Code session does.
+- **After `asterism assistant background` in a plain terminal**, running `asterism assistant start` once. Inside Orca or tmux a tab or window is opened for it; in a plain terminal emulator no script can open one.
+- **An assistant in a plain terminal whose mail waiter is gone** gets its mail at the user's next prompt (3.3).
 
-A session has no interface for running slash commands itself, and a `/compact` or the like sent by another session is treated as plain text [docs]. The only way for a script to run `/bg` and `/clear` "automatically" would be to type keystrokes into its own terminal (`orca terminal send` inside Orca, `tmux send-keys` inside tmux). Asterism does not do this, for these reasons:
+### 5.3 `asterism assistant start`: a background session from the start, and a terminal that follows it
 
-- When the assistant reaches the context limit, Claude Code's own compaction handles it; there is no need to switch to a new session through `/clear`. Compaction is not a cost problem, and task drift can be repaired through the official hook entry points (see 2.5).
-- After `/bg` the Orca tab returns to the shell and `claude attach` has to be typed as well. The chain is long and fragile.
-- Orca's documentation asks agents not to type into another agent's prompt. Typing into one's own pane is allowed, but it is working at the edge of the official interface.
-- The path could not be tested during development.
+`asterism assistant start` finds the background session that holds the assistant position (`assistant.holder`), or starts one with `claude --bg` like any background session (4.2: a spawn token, the launcher `claude-bg`, registered under the ID Claude Code assigns), and runs `claude attach <short ID>` as a child process. A holder whose process is gone is attached to all the same: `claude attach` restarts a stopped session under its ID [measured, item 22].
 
-This was decided together with the user. Accordingly, "turn itself into a background session" became two scripts: `asterism assistant status|background` checks and tells the user which official route to take, and `asterism assistant start` starts the assistant as a background session directly.
+**The wrapper stays.** `claude attach` returns 0 however it ends [measured, item 21]: the user left with `Ctrl+Z`, or with `←`, `/exit` or a double `Ctrl+C`, which lead into agent view first and to the shell from there; or the session was stopped from outside, and then it prints `Session <id> has exited` within a second and returns 0 as well. The exit code says nothing, so the wrapper reads the registry and `claude agents --json` (`assistant.after_attach`):
 
-### 5.4 Handoff at the limit
+| What it finds when `claude attach` has returned | What it does |
+| --- | --- |
+| a handover is under way, or the session is marked `waking`, or it is `starting` | waits for that to end; the mark is set before anything is stopped, so the wrapper never takes a restart for the user leaving. The wait is bounded |
+| another session holds the position now | attaches to that session |
+| the session was restarted to be given mail (its `wakes` count changed) | attaches to it again |
+| the session runs and nothing changed | the user left: it ends and says how to come back |
+| the session does not run and nothing is under way | somebody stopped it: it ends and says so. Mail for it resumes it (3.3), and the next `asterism assistant start` opens it |
+
+The wrapper never starts a second session beside one that exists, and never stops one.
+
+**The trust dialog.** `claude --bg` with pipes refuses an untrusted workspace (`Workspace not trusted`, 12.7). When that happens and the user is at a terminal, the wrapper runs the same command once more with that terminal as its own. Claude Code then shows its dialog ("Accessing workspace: ... Yes, I trust this folder / No, exit") [measured, item 32]. Declining makes `claude --bg` exit with 1; the wrapper says that no session was started, leaves nothing behind and records no problem, because it is the user's choice. Accepting was not tried [docs: the session starts once the user accepts]; nothing can be read from the command then, so the session is found by the name it was given, or by its own `SessionStart`.
+
+### 5.4 A background assistant at the context limit: a new session takes over
+
+This is what the requirement calls "prepare `/clear` and let a new session take over", without `/clear`. The implementation is `handover_run` in `lib/asterism/assistant.py` (kind `limit`) and `_assistant_turn_end` in `hooks.py`.
 
 | Step | Mechanism |
 | --- | --- |
-| Automatic preparation | When the `Stop` hook finds the assistant's usage over the threshold, it asks the assistant to write a handoff note to `.asterism/handoff/assistant.md` (once per session) |
+| The note | The `Stop` hook finds usage at `retire_pct` and returns `decision: "block"`: write the handoff note with `asterism assistant handoff write`, tell the user that a new session takes over, end the turn. The note goes through the CLI because a background session cannot write into the shared checkout with the file tools, and a worktree of its own would have another `.asterism/`; the CLI finds the project through `ASTERISM_ROOT` (4.3) |
+| Planned | At the end of the next turn the `Stop` hook plans the handover and returns. A detached process carries it out `close_delay_seconds` later, as it does for a close (3.5) |
+| Begun | Under the courier's lock, and only if no prompt reached the session meanwhile: the successor is registered under a spawn token, the predecessor points at it, and the predecessor's mail and open tasks move to it |
+| Started | `claude --bg` starts a new session with a fresh context. Its `SessionStart` injects the position brief, the handoff note and the open tasks, which it already holds; its first prompt says that it took over and asks it to tell the user |
+| Moved | Only when the successor's `SessionStart` has arrived: the predecessor is recorded as retired, with a pointer to the successor, and is stopped with `claude stop`. Its conversation remains |
+| Followed | `claude attach` returns in the user's terminal, and `asterism assistant start` attaches to the successor (5.3) |
+
+In the real runs the successor was live 0.3 to 0.4 seconds after it was started, and the predecessor was stopped about half a second after the handover began [measured, item 33].
+
+**The position is held at every moment, and no mail is lost.** The successor is registered before it is started, so mail for the assistant finds a session at every moment: the predecessor until the handover begins, the successor from then on. A successor that cannot be started, or whose `SessionStart` never arrives within `handover_wait_seconds`, undoes all of it: what was started is stopped, the entry and its settings file go, the mail moves back, and the predecessor keeps the position; a prompt it refused in the meantime comes back to it as mail to show to the user. The assistant is told once by a notice; the next try waits as a failed start does (3.7), and Claude Code compacts on its own meanwhile. A handover whose process died is settled by `asterism hr sync`: run if it never began, finished if the successor did start, undone otherwise.
+
+**No prompt is lost in the window** (`_assistant_prompt` in `hooks.py`):
+
+- *Planned, not begun.* A prompt that reaches the session calls the handover off (`UserPromptSubmit`), and the session takes it as usual. Because what it does next is not in the note, the note is asked for again at the end of that turn, and the handover is planned anew after it. The process that was to run the first plan finds it gone and does nothing. A turn the mail waiter started counts the same.
+- *Begun.* The session must not take the prompt, or the two sessions would part ways. The hook refuses it (`decision: "block"`), which shows the user the reason and the prompt, and keeps the text in `.asterism/run/`. `asterism assistant start` then opens the successor with `claude --resume <session ID> "<prompt>"` instead of `claude attach`: in a terminal that sends the prompt to the running background session and attaches, the prompt arrives as the user's own, and it waits its turn while the session is busy [measured, item 30]. When no wrapper picks the text up within ten seconds, the successor gets it as mail that asks it to show the text to the user. The mail alone would not do: a session does not take text that reaches it through a hook for the user's prompt [measured, item 31].
+- *Moved.* The predecessor no longer holds the position. A prompt typed there is refused, and the reason says where the assistant is.
+
+One window cannot be closed from outside, as with any stop (3.5): a prompt submitted in the instant between the last check and `claude stop`, before Claude Code has run the hook. Text that is typed and not submitted when the view changes is lost as well.
+
+**A threshold that cannot be met.** A session hands over only when its context has grown by a quarter since its first turn (`assistant.due`). With a threshold below what the brief alone takes, every successor would be over it from its first turn on; it then stays, and compaction applies.
+
+### 5.5 An assistant the user opened with plain `claude`
+
+It keeps working where it is, with no typing either.
+
+**At the context limit** Claude Code compacts it, and the hooks put its context back:
+
+| Step | Mechanism |
+| --- | --- |
+| Automatic preparation | When the `Stop` hook finds usage over the threshold, it asks for a handoff note in `.asterism/handoff/assistant.md` (once per session) |
 | Before a compaction | The stdout of the `PreCompact` hook tells the summary to keep the position identity, the mail ids of open tasks and the handoff note |
-| After a compaction | `SessionStart` (source `compact`) injects the position brief, the list of open tasks and the handoff note again |
-| After the user types `/clear` | `SessionStart` (source `clear`) fires in the same process and injects the handoff note; the new session takes over the old session's position and the tasks it held, and the old session is recorded as retired |
+| After a compaction | `SessionStart` (source `compact`) injects the position brief, the list of open tasks and the handoff note again [measured, item 8] |
+| If the user types `/clear` anyway | `SessionStart` (source `clear`) fires in the same process and injects the handoff note; the new session takes over the old session's position and the tasks it held |
 
 How well the re-injected content prevents drift after a compaction is [unverified].
+
+**Into the background on request: `asterism assistant background`.** The assistant runs it itself, when the user wants the assistant in the background. Nothing happens until the turn ends; then `handover_run` (kind `convert`) does what 5.4 does, with two differences. The successor is a copy of the conversation, `claude --bg --resume <session ID> --fork-session` with `--name`, `--plugin-dir`, `--settings` and the model: a session that still runs cannot be moved, only copied [docs], and a session the user opened has no saved options, so the flags are given. The copy has the whole conversation and the plugin [measured, item 25]. And the original is the user's terminal: it is not stopped and nothing is typed into it. It is recorded as retired, and whoever types there is told where the assistant is. The new view, `asterism assistant start`, is opened in a tmux window when the session runs inside tmux, or in an Orca tab when it runs inside Orca, beside the user's own and without taking the focus (`assistant_view: none` turns that off). In a plain terminal nothing can be opened, and the session says which command opens the assistant.
+
+**Into the background when its process ends with work pending.** Closing the terminal is all the user does. Claude Code runs `SessionEnd` then, with the reason `other` [measured, item 24]. The hook (`session_end`) looks whether the session still has something to see through (`assistant.pending_work`: tasks it took and did not answer, mail that waits for it or that it has not acknowledged, tasks it sent that are not answered), and if so a detached process continues the session once its process has gone: `claude --bg --resume <session ID>` with the same flags (kind `continue`). Claude Code continues such a session in place, under its ID, now as a background session [measured, item 26]; should it start a copy instead, the copy takes the place. The hook has to return at once, because `SessionEnd` hooks share 1.5 seconds [docs]. A process that was killed before the hook ran is noticed by `asterism hr sync`. Nothing is continued after `/clear`, a switch with `/resume` or a logout, for a session with nothing pending, or with `assistant_continue: never`; `asterism assistant resume-bg <session ID>` does it by hand.
+
+**If the user types `/bg` anyway.** Claude Code ends the session (`SessionEnd`, reason `prompt_input_exit`) and goes on in a new background session under a new ID (`SessionStart`, source `fork`) [measured, item 23]. That session takes the place and the mail of the one it came from (4.4).
+
+### 5.6 Why keystrokes are still not used
+
+A session has no interface for running slash commands itself, and a `/compact` or the like sent by another session is treated as plain text [docs]. A script could only run `/bg` or `/clear` by typing into the terminal (`orca terminal send`, `tmux send-keys`). Asterism still does not:
+
+- **Nothing needs it any more.** Everything above uses documented commands and hook decisions: `claude --bg`, `claude attach`, `claude stop`, `claude --bg --resume` with and without `--fork-session`, `claude --resume <ID> "<prompt>"`, `decision: "block"` in `Stop` and `UserPromptSubmit`, `orca terminal create`, `tmux new-window`, `orca orchestration send`.
+- **Typed keys land wherever the terminal is.** The user may be typing, a dialog may be open, another program may have the terminal. A script cannot see which, and cannot take keys back.
+- **`/bg` would not even keep the session.** It ends the session and starts another one under a new ID, and the terminal is left at the shell (item 23).
+- **Orca asks agents not to type into another agent's prompt.** `orca orchestration send` is its documented way to reach one; the check command that appears in the terminal then is typed by Orca, not by Asterism.
+
+The price is the last entry of 5.2: an assistant in a plain terminal whose waiter is gone waits for the user's next prompt.
 
 ## 6. Permission configuration
 
@@ -415,7 +501,7 @@ When `claude agents --json` lists a session as waiting, `asterism hr sync` sends
 | Where state lives | `.asterism/` in the root of the target project | The position table is per project, and the state goes with the project. The directory has its own `.gitignore` for runtime state; the two configuration files can be committed |
 | Concurrency | atomic renames for mailboxes; `fcntl.flock` plus atomic replace for the registry | JSON files can be opened and read directly by people and agents, which suits a registry |
 | Monitor | a polling loop in a process of its own, started automatically while there is time-based work and gone when there is none (3.8); for permanent hosting, a systemd user unit template that is never installed automatically | Sending mail routes on the spot and every session's hooks sweep as well, but a retry after a wait, or the redelivery after a crashed session, needs a process when every session is idle. One detached process per project does it, with a file lock for "one" |
-| Install | loaded per session with `claude --plugin-dir <path>` | Nothing needs installing. `--plugin-dir` is carried along by `/bg` [docs], and the scripts pass it when they spawn position sessions |
+| Install | loaded per session with `claude --plugin-dir <path>` | Nothing needs installing. `--plugin-dir` is carried along by `/bg` [docs; measured, item 23], and the scripts pass it when they spawn position sessions and when they make a background session of one the user opened (5.5) |
 | Tests | the standard library's `unittest`, with fake executables for `claude`, `orca`, `tmux` and `gh` | No real session is started and no issue is filed |
 
 ## 9. What real sessions showed
@@ -426,14 +512,14 @@ Until 2026-12-30 only stubs were used: the tests show that the scripts issue the
 | --- | --- | --- |
 | 1 | Does `claude --bg --session-id <UUID>` accept a session ID chosen in advance? | **No** [measured]. Claude Code prints `warning: --bg manages the session id; ignoring --session-id` and assigns its own ID, which `claude agents --json` reports. An interactive session (`claude --session-id`, without `--bg`) keeps the chosen ID. See D1. Asterism 0.4.0 no longer relies on it: it registers a background session under a spawn token and re-keys it to the real ID, which the re-verification of 2026-12-31 confirmed [measured]. |
 | 2 | Does the `env` in `--settings` reach the hooks and the Bash tool? | Yes [measured]: `ASTERISM_ROOT`, `ASTERISM_POSITION` and `ASTERISM_SESSION` are set in both. In a background session `ASTERISM_SESSION` is the pre-chosen ID that item 1 ignores. (That was version 0.3.0. The file now carries `ASTERISM_SPAWN` in its place, see 4.2.) |
-| 3 | Does an `asyncRewake` hook exiting with code 2 wake an idle session, and is `timeout: 3600` accepted? | Yes for background sessions [measured]: woken about a second after the mail arrived; the waiter survived 645 seconds idle. Not tried in an interactive session, and the full `wait_max_seconds` was not waited out. |
+| 3 | Does an `asyncRewake` hook exiting with code 2 wake an idle session, and is `timeout: 3600` accepted? | Yes for background sessions [measured]: woken about a second after the mail arrived; the waiter survived 645 seconds idle. Not tried in an interactive session then, and the full `wait_max_seconds` was not waited out. Since then the timeout is a day, and an interactive session was woken too (item 27). |
 | 4 | Does `claude --resume <ID> --bg "<prompt>"` after `claude stop` continue under the same ID? | **Not with the flags Asterism passes** [measured]. With `--plugin-dir` and `--settings`, Claude Code starts a copy under a new ID (`the flags you passed started a copy`); without flags it continues the same session with its saved options. See D4. Asterism 0.4.0 resumes a background session without flags: in the re-verification four resumes, one of them a wake by stop and resume, kept the session's ID and started no copy [measured]. |
 | 5 | Does the detached process started in the `Stop` hook survive the session and complete the close? | Yes [measured], for an Orca tab and for a background session whose registration was correct. Re-verified on 0.4.0 without any manual correction: four closes, all `ok` [measured]. |
 | 6 | Is a session started by `orca terminal create --command` an agent to Orca, and does `orca orchestration send --to <handle>` wake it? | Yes [measured]: Orca reports `agentIdentity: claude`, and the session ran the check command Orca typed and acknowledged the mail. The project has to be a workspace Orca knows, otherwise `selector_not_found` (D7). The woken session runs `orca-ide orchestration check`, which `Bash(asterism *)` does not allow. (The settings file built for a session in an Orca tab allows that one command since then, 6.3.) |
 | 7 | Does `ASTERISM_ROOT` still point at the main project after a background session moved into its own worktree? | Yes [measured]. The session's transcript moves with it, so the transcript path registered at `SessionStart` goes stale (usage is computed from the path in the hook input, which stays right). |
 | 8 | Does `SessionStart` with source `compact` re-inject the position's context? | The mechanism works [measured]: after `/compact` the `PreCompact` hook ran and the full position brief arrived as additional context. How well it prevents drift was not assessed. |
 | 9 | How do exec-form hooks behave in a real session? | As intended [measured]: all seven hook commands ran with `claude` as their direct parent, with no shell in between. |
-| 10 | Does the session ID change after `/bg`? | Not tested: it needs the user to type `/bg`. |
+| 10 | Does the session ID change after `/bg`? | **Yes** [measured, item 23]: `/bg` ends the session and Claude Code goes on in a new background session under a new ID. |
 | 11 | Does it run on every supported Python version? | Yes [measured, 2026-12-31, GitHub Actions on ubuntu-24.04]: the whole suite passes on 3.9, 3.10, 3.11, 3.12, 3.13, 3.14 and 3.15, and CI runs it on every pull request (`.github/workflows/tests.yml`). The suite uses stubs, so this is about the Python code, not about real sessions. |
 | 12 | The cap on Orca worker nesting | Dropped: the guide bundled with Orca 1.4.326 states none, and the argument in 1.2 no longer relies on one. |
 | 13 | What a real `gh issue create --repo ... --title ... --body-file -` does | Not run: it would file an issue in the public repository. |
@@ -491,9 +577,48 @@ Added in the same change, tested with stubs and [unverified] with real sessions,
 - The refusal instead of a prompt: `permissions.denyInsteadOfPrompting` in a background session, the `PermissionRequest` hook's `deny`, and the allow rule for `orca-ide orchestration check` (section 6).
 - The documented values of `waitingFor` in `hr sync`'s notice (6.3), and the trust rule by repository root in `doctor` (12.7).
 
+### 9.3 The assistant without `/bg` and `/clear`
+
+Tried on 2026-12-31 on the development machine (Claude Code 2.1.352, Orca 1.4.326), while section 5 was being built, in a throwaway project and with every session on `claude-haiku-5-5`: 12 session starts in all, resumes and copies included, at most 2 alive at once, the sessions hosted in tmux panes and in one Orca tab that were created for it. It was also the first real run of version 0.5.0. The items continue the numbering of the table above.
+
+| # | Question | Result |
+| --- | --- | --- |
+| 21 | What does `claude attach <short ID>` do and return when the user leaves, and when the session is stopped? | It returns 0 in every case [measured]. `Ctrl+Z` returns to the shell at once. `←` on an empty prompt, `/exit` and a double `Ctrl+C` lead into agent view, which lists all background sessions of the machine, and from there a double `Ctrl+C` returns to the shell; the session runs on in every case and no `SessionEnd` fires. When the session is stopped from outside (`claude stop`), `claude attach` prints ``Session <id> has exited — run `claude attach <id>` to resume it.`` within a second and returns 0. So the exit code tells nothing apart (5.3). |
+| 22 | Does attaching to a stopped session resume it? | Yes [measured]: `claude attach <short ID>` restarted the session under the same ID in about two seconds (`SessionStart`, source `resume`). |
+| 23 | What does `/bg`, typed into an interactive session, do to its ID and its registration? (item 10) | The session does not keep its ID [measured]. The interactive session ends (`SessionEnd`, reason `prompt_input_exit`), the terminal prints `backgrounded · <short ID>` and returns to the shell, and a new background session starts under a new ID (`SessionStart`, source `fork`). `--plugin-dir` is carried along, so the plugin's hooks run in it. The job's `state.json` names the session it came from as `movedFromSessionId`. Asterism registered the new session as one more session of the assistant, so the open tasks would have stayed with the ended one (read from the code); it now takes that session's place (4.4, 5.5). That is tested with stubs. |
+| 24 | Which `reason` does `SessionEnd` give? | `other` when a background session is stopped with `claude stop`, and `other` when the terminal of an interactive session is closed (an Orca tab, closed with `orca terminal close`); `prompt_input_exit` at `/bg` [measured]. `/exit`, `Ctrl+D`, `/clear`, `/resume` and a logout were not tried. |
+| 25 | Is a copy made from a running interactive session usable as the assistant? | Yes [measured]. `claude --bg --resume <ID> --fork-session` with `--name`, `--model`, `--plugin-dir` and `--settings` started a background session under a new ID (`SessionStart`, source `fork`) that had the whole conversation and the plugin, registered through its spawn token and answered its first prompt. The original went on running in its terminal. |
+| 26 | Does a session that began interactively continue in the background under its ID after its process has gone, and with which flags is the plugin loaded again? | Yes, with the flags given [measured, twice]: `claude --bg --resume <ID>` with `--name`, `--model`, `--plugin-dir` and `--settings` continued the session in place, under the same ID, as a background session (`CLAUDE_JOB_DIR` set, `SessionStart` with source `resume`), with the plugin loaded and no copy. That differs from a session that already is a background session, where any flag starts a copy (item 4). Without flags it was not tried. |
+| 27 | Is a long hook `timeout` accepted, and is the waiter alive? (item 3) | `timeout: 86400` was accepted: the waiter started at `SessionStart` and at `Stop` and stayed [measured, for the minutes of the run; a full day was not waited out]. It woke an idle background session and an idle interactive one about a second after the mail arrived; the interactive case was missing in item 3. Claude Code hands the waiter's text to the model as a task notification titled `Stop hook feedback`, and `UserPromptSubmit` fires for it. |
+| 28 | Is an attached background assistant woken by a stop and a resume, and does the user stay with it? | Yes [measured]: the delivery took 1.2 seconds and reported `woken`, the session kept its ID (`SessionEnd` with `other`, `SessionStart` with `resume`, then `UserPromptSubmit` with the mail), and `asterism assistant start` attached to it again within two seconds. |
+| 29 | Can an interactive session prove that an Orca terminal is its own, and is it woken through it? | Yes [measured]. In a session started in an Orca terminal, `claude` and the shell above it sit on the terminal and carry `ORCA_TERMINAL_HANDLE`; the process that started the shell, `orca-terminal-host`, does not. The handle recorded at `SessionStart` was the one `orca terminal create` had returned. `orca terminal show --json` reports `handle`, `connected`, `orphaned` and `agentIdentity`, and neither a session ID nor a process. With its waiter killed, the session was woken with `orca orchestration send`: Orca typed its check command, the session ran it and acknowledged the task, in `auto` mode without a prompt. The refusals (a tmux pane that inherited the handle, a terminal that changed) are tested with stubs. |
+| 30 | Does `claude --resume <session ID> "<prompt>"` in a terminal deliver a prompt to a running background session? | Yes [measured]: it prints `Sent your prompt to the background session (<short ID>); opening it…` and attaches; the prompt arrives as `UserPromptSubmit` in the same process, and it waits for the end of the turn while the session is busy. It returns 0 when left. Two terminals can be attached to one session at once. |
+| 31 | Does a session act on a user's prompt that reaches it as mail? | No [measured, once, on `claude-haiku-5-5`]: the session told the user that such a text had arrived as hook output, did not act on it, and asked to be told directly. That is why a prompt typed during a handover is carried by `asterism assistant start` as a prompt (5.4), and the mail only asks the session to show the text. |
+| 32 | How does the trust dialog appear when `claude --bg` is started from a terminal? | Claude Code shows it in that terminal ("Accessing workspace: ... No, exit / Yes, I trust this folder") [measured]. Declined, it prints `Claude Code didn't start because this folder isn't trusted.` and exits with 1, and no session exists. Accepting was not tried; no trust prompt was accepted in any run. |
+| 33 | How long does a handover at the limit take? | In three runs the successor's `SessionStart` arrived 0.3 to 0.4 seconds after it was started, and the predecessor was retired and stopped 0.5 to 0.55 seconds after the handover began [measured]. The successor told the user that it took over and read the handoff note. A prompt submitted inside that half second was refused by the predecessor's hook and reached the successor as a prompt, carried by `asterism assistant start`, which acted on it. A prompt during the planned delay called the handover off and was processed. |
+| 34 | Did version 0.5.0 work in its first real run? | A background assistant started, registered under its real ID and answered. The monitor started by itself. One defect, below. |
+
+**A defect of 0.5.0, found in this run and fixed.** A session that was restarted without a prompt had no mail waiter: `claude attach` on a stopped session, for one. `SessionStart` runs the waiter beside the hook that registers the session; the waiter found the session `closed`, as the stopped process had left it, and gave up at once. It now waits for the registration of its own process (3.3). A session resumed with mail was not affected, because the end of that turn starts a waiter.
+
+**Still unverified.**
+
+- A full day of the waiter, and what Claude Code does when the `timeout` is reached.
+- Accepting the trust dialog through `asterism assistant start`.
+- `asterism assistant background` inside Orca: the tab for the new view (the tmux window was seen).
+- A handover that fails, and `asterism hr sync` settling one whose process died.
+- A session whose process is killed without `SessionEnd`, and Claude Code starting a copy instead of continuing in place.
+- `/bg` with the fix: that `state.json` names the session it came from at the moment `SessionStart` runs.
+- The supervisor stopping an idle background assistant after about an hour [docs: agent-view, `claude daemon --help`], and mail resuming it.
+- `SessionEnd` at `/exit`, `Ctrl+D`, `/clear`, `/resume` and a logout.
+- Everything in 9.2 that was listed as unverified there stays so: this run started no position session.
+
 ## 10. What is not implemented
 
-- Typing keystrokes into a terminal to run `/bg` and `/clear`: decided against, see 5.3.
+- Typing keystrokes into a terminal: still not done, and `/bg` and `/clear` are no longer needed, see 5.6.
+- Turning an assistant the user opened with plain `claude` into a background session at its start, unasked: it happens when the assistant runs `asterism assistant background`, or when its process ends with work pending (5.5). The session the user chose to type into is not taken away under them.
+- Opening a window for the assistant outside Orca and tmux: no script can open one in a plain terminal emulator; the session says which command opens it (5.5).
+- Waking an assistant in a plain terminal whose mail waiter is gone: its mail waits for the next prompt (3.3).
+- Carrying attachments of a prompt typed during a handover: only its text is kept and passed on (5.4).
 - Approving anything for an unattended session: a permission prompt is refused, never answered with an approval (6.2). What a position session may do is decided by the user, in `.asterism/claude-settings.json` or the Permission mode column.
 - A fallback for an untrusted workspace, and accepting the trust prompt: only the user can do that (3.7, 12.7).
 - A fallback on resume: a session is resumed by the launcher that started it. One that cannot be resumed for a reason of its own is retired and replaced (3.7).
@@ -565,7 +690,7 @@ No flag, environment variable or configuration key skips a step. `ASTERISM_GH_BI
 
 When `gh` is not installed, the command prints the text and the plain address `https://<host>/<owner>/<name>/issues/new/choose`, which carries nothing, and the user pastes the report there. When `gh` is not logged in (exit code 4), nothing is filed and the user is told to run `gh auth login` themselves.
 
-What this guarantees, and what it does not. No `asterism` command, hook or MCP tool makes report data leave the machine without the user. It cannot stop a process that runs as the user from faking a terminal: tmux, `expect`, or a new Orca terminal with typed keystrokes would pass the checks. Each of those needs a command other than `asterism`, which the `Bash(asterism *)` rule does not allow, and typing into a terminal, which Asterism never does (5.3); the skill forbids them in so many words. An agent that is allowed to run `gh` freely can also file an issue without Asterism. Claude Code's permissions govern that, not this tool.
+What this guarantees, and what it does not. No `asterism` command, hook or MCP tool makes report data leave the machine without the user. It cannot stop a process that runs as the user from faking a terminal: tmux, `expect`, or a new Orca terminal with typed keystrokes would pass the checks. Each of those needs a command other than `asterism`, which the `Bash(asterism *)` rule does not allow, and typing into a terminal, which Asterism never does (5.6); the skill forbids them in so many words. An agent that is allowed to run `gh` freely can also file an issue without Asterism. Claude Code's permissions govern that, not this tool.
 
 One false refusal is known: a shell in a tmux server that was first started from inside a Claude Code session inherits that server's environment, the markers included. Running the command from another terminal works.
 
@@ -729,7 +854,7 @@ Notes on a few of them:
 - The project checks are exactly what `asterism init` sets up. A file or directory that is absent names `asterism init` as its fix, and `init` creates it without overwriting anything. A file that exists but is wrong (a table with problems, a configuration file that does not parse, a `.gitignore` that lacks lines) is left alone by `init`; its fix says what to correct.
 - `core.read_json` returns the default for a file it cannot parse, so a broken `config.json` silently becomes the defaults and an invalid `launcher` silently becomes `auto`. `doctor` parses the two configuration files itself and reports exactly that.
 - Whether a launcher is needed is decided the way the courier decides it: the Launcher column first, then `launcher` in the configuration, and for `auto` the environment (4.1). `doctor` can only resolve `auto` for the environment it runs in, and says which one that is. Run inside Orca it reports `orca-tab`; run in a plain shell, or in a background session whatever Orca markers that inherited, it reports `claude-bg`.
-- Running in an Orca terminal does not by itself make the Orca CLI required. A session the user opened is never woken through Orca (3.3); until version 0.3.0 it was, and the check was required there.
+- Running in an Orca terminal does not by itself make the Orca CLI required. An assistant the user opened in an Orca terminal is woken through Orca only when its mail waiter is gone (3.3), and without the Orca CLI its mail waits for the next prompt, so nothing stops working. Until version 0.3.0 every such session was woken that way, and the check was required there.
 - The Orca CLI and tmux stay required where a position's launcher reaches them, although `claude-bg` would stand in when they fail (3.7). Ready means that the launchers the project chose can work, not that something else would cover for them. The Launcher fallback check says what would.
 
 ### 12.4 The Orca CLI is never executed

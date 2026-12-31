@@ -33,7 +33,7 @@ Retired and retiring sessions get no new mail. Neither does a session that is `c
 | closed, not retired | `claude --resume` with the mail (a background session: `claude --bg --resume <session ID>` and no other flag). Never while Claude Code still lists the session with a process: the mail waits and the next pass tries again |
 | no session available | a new one is spawned |
 
-The assistant is a session the user opened, so scripts never stop, restart or wake it, in an Orca terminal or anywhere else. Mail for the assistant wakes it when it is idle and its waiter is still there; otherwise the mail is delivered the next time the user speaks.
+The assistant is the user's session, and no session is started for its mail alone. Its waiter, which lives a day, wakes it when it is idle. Without a waiter: as a background session it is stopped and resumed with the mail like any other, and `asterism assistant start` keeps an attached user with it; one whose process is gone is resumed with the mail. In a terminal the user opened it is woken through Orca only when that terminal is certainly its own, and anywhere else the mail is delivered the next time the user speaks. A session that is handing the assistant position over gets nothing; the session that takes over does.
 
 ## Trace one piece of mail
 

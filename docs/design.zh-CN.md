@@ -16,6 +16,8 @@
 
 “会话真的被拉起、被唤醒、被关闭之后的表现”已于 2026-12-31 用真实会话验证过；结果、发现的缺陷和仍未核实的部分见第 9 节。那些缺陷此后已在代码里修复。修复是用替身测试的，替身的行为与实测到的 Claude Code 一致，并在 2026-12-31 用真实会话重新验证过（见 9.1）。那次重新验证里发现的问题（9.2 的 N1 到 N5）此后也已在代码里修复，岗位会话也改成了不需要任何人介入：启动失败会一直重试，换一个启动器顶上，遇到权限提示时拒绝而不是等着，监视器自己启动（见 3.5、3.7、3.8、第 6 节）。这些改动只用替身测试过，还没有一项用真实会话跑过。
 
+在那之后，`assistant` 改成了用户不必再为它敲 `/bg` 和 `/clear`（见第 5 节）。这部分是一边用真实会话试一边做的：每条新路径都在 2026-12-31 至少跑过一次，看到的结果和仍未核实的部分见 9.3。
+
 ## 1. 总体设计
 
 ### 1.1 形态
@@ -77,7 +79,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 - 岗位会话的占用到 `retire_pct`（默认 80），或者发生过压缩（`PreCompact` hook，或 `SessionStart` 的 `source: "compact"`），标记为待退役。待退役的会话不接新信，做完名下的任务后退役并关闭。
 - 退役后不补人。该岗位来了新任务再新建会话。
 - 驻守的会话照样退役。驻守只保证“任务结束后不关”，并且记在岗位上而不是会话上：驻守的会话退役后，这个岗位下一个新建的会话接着驻守。
-- `assistant` 不退役。它是用户正在对话的会话，换掉的代价由用户承担，所以走官方的自动压缩，再靠 hook 把上下文补回来（见第 5 节）。
+- `assistant` 不像岗位会话那样退役：用户在和它对话，所以这个岗位每一刻都得有会话担任。到上限时怎么办，看它运行在哪里（见第 5 节）。作为后台会话，它把岗位移交给一个上下文全新的后台会话，这和 80% 规则对岗位会话做的取舍是同一个（见 2.5），接入着的用户由 `asterism assistant start` 带过去。在用户自己打开的终端里，它留在原地，走 Claude Code 自己的压缩，再靠 hook 把上下文补回来。
 - 被用户重新打开的已退役会话仍然算退役。
 
 ### 2.5 为什么岗位会话要退役，而不是任由它压缩
@@ -122,7 +124,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 第 3、4 步要启动进程。岗位因为启动失败而被暂停时（见 3.7）跳过这两步，信先等着。
 
-`assistant` 岗位例外：它的会话由用户自己打开，脚本不会替它新建。信给最近活动的那个 `assistant` 会话，没有就等。
+`assistant` 岗位例外。它的会话是用户的：用户自己打开的那个，或者 `asterism assistant start` 运行的那个后台会话。脚本从不单为一封信去新建会话。信给正在运行的、最近活动的那个 `assistant` 会话。没有在运行的会话时，如果有一个进程已经不在的后台 `assistant` 会话，就带着信把它恢复（见 3.3）；否则信等着。正在把岗位移交出去的会话不再收信，接管的会话启动时拿到这些信（见 5.4）。
 
 `hr` 岗位的信不投给会话，由脚本当场处理并回信。每一遍投递先处理由脚本执行的岗位，这样它们的回信能在同一遍里送出去。
 
@@ -131,16 +133,18 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 ### 3.3 把信送进会话
 
 1. 会话一轮结束时还有信：`Stop` hook 返回 `decision: "block"` 加 `reason`，会话带着信的内容继续干活【文档】。hook 是在投递员的锁里找这些信的（见 3.5）。
-2. 会话空闲时来信：`asyncRewake: true` 的命令型 hook 在后台运行，以退出码 2 结束时唤醒空闲会话，stderr 的内容交给模型【文档】。每个会话在 `SessionStart` 和 `Stop` 时挂一个等信进程（`asterism hook wait-mail`），它盯着指派给本会话的信，有信就在投递员的锁里领取、写到 stderr、以 2 退出。对后台会话，唤醒是成立的【实测，第 9 节第 3 条】。`SessionStart` 时等信进程和登记会话的那个 hook 同时运行，所以它最多等 15 秒让登记完成，而不是直接放弃。
+2. 会话空闲时来信：`asyncRewake: true` 的命令型 hook 在后台运行，以退出码 2 结束时唤醒空闲会话，stderr 的内容交给模型【文档】。每个会话在 `SessionStart` 和 `Stop` 时挂一个等信进程（`asterism hook wait-mail`），它盯着指派给本会话的信，有信就在投递员的锁里领取、写到 stderr、以 2 退出。对后台会话，唤醒是成立的【实测，第 9 节第 3 条】。`SessionStart` 时等信进程和登记会话的那个 hook 同时运行，所以它最多等 15 秒让登记完成，而不是直接放弃。被停掉又回来的会话也包括在内：它的 `SessionStart` 运行之前，登记册里还写着 `closed`，0.5.0 版里等信进程这时会马上退出（见 9.3）。等信进程那条 hook 的 `timeout` 是 86400 秒，也就是一天，等信进程自己会稍早一点结束（`wait_max_seconds`）；文档没有给这个值规定上限【文档：hooks】，这个值也确实被接受了【实测，第 27 条】。0.5.0 及以前是一小时，过了一小时空闲的会话就没有等信进程了。
 3. 等信进程不在了，或者会话进程已经停了：
    - 后台会话：停掉再带着信恢复，即 `claude stop <短 ID>`，再 `claude --bg --resume <会话ID> "<信>"`，不带别的参数。不带参数时 Claude Code 在原 ID 下继续这个会话，沿用它首次启动时保存的选项；带任何参数都会另起一个新 ID 的副本【实测，第 9 节第 4 条】。停止失败而进程还在时不恢复，因为恢复一个还在运行的会话同样会另起副本【文档：`claude --help`】。停止成功之后，恢复最多等十秒，直到 `claude agents --json` 不再把这个会话列为有进程；还列着的时候不恢复，会话保持运行中。
    - tmux 会话：杀掉窗口，在新窗口里带着原来的参数恢复（交互会话没有保存的选项）。
    - `orca-tab` 启动器开出的标签页里的会话：`orca orchestration send --to <终端句柄>`，这是 Orca 规定的给别的智能体发消息的方式【实测，第 6 条】。句柄用的是 `orca terminal create` 返回给启动器的那个，从不取环境里的。之后 Orca 会让会话运行 `orca-ide orchestration check`，为 Orca 标签页里的会话生成的 settings 文件正好放行这一条命令（见第 6 节）。
-   - 用户自己打开的会话：脚本从不唤醒它，不管它在不在 Orca 终端里。它的信等它的等信进程，或者等用户下一次说话。`asterism assistant start` 启动成后台会话的 `assistant` 也一样：它是用户正在对话的会话，从不在用户眼前被停掉。（0.3.0 版会往这种会话环境里的 `ORCA_TERMINAL_HANDLE` 发消息。后台会话的这个变量是从别的无关终端继承来的，消息可能发到别人的终端上：见 D3。）
+   - 作为后台会话的 `assistant`：和别的后台会话一样，停掉再不带参数恢复，而且只在它空闲时这样做。它是用户对话的会话，所以多了两点。停掉之前先给它标上 `waking`：`asterism assistant start` 里的 `claude attach` 在会话停下时返回，包装进程读到这个标记，就等会话的 `SessionStart`，然后重新接入，用户什么都不用敲就留在这个会话上【实测，第 28 条】。另外，正在把岗位移交出去的会话不去动它（见 5.4）。等信进程能活一天，所以这条路只在等信进程意外没了的时候才用得上。
+   - 在用户自己打开的终端里的 `assistant`：通过 Orca 唤醒，而且只在这个终端确定是它自己的时候（见 4.4）：先用 `orca terminal show` 确认终端，紧接着 `orca orchestration send --to <句柄>`【实测，第 29 条】。之后 Orca 会往这个终端里敲入它的检查命令。这条命令放不放行，按会话自己的权限模式来；`assistant` 照常弹提示（见 6.2）。
+   - 在其他终端里，用户自己打开的会话不由脚本唤醒。它的信等它的等信进程，或者等用户下一次说话。（0.3.0 版会往这种会话环境里的 `ORCA_TERMINAL_HANDLE` 发消息。后台会话的这个变量是从别的无关终端继承来的，消息可能发到别人的终端上：见 D3。0.4.0 到 0.5.0 版里，用户打开的会话一律不唤醒。）
 
-   “停掉再不带参数恢复”这条路在重新验证里出现过一次，会话 ID 没变【实测，见 9.1】。等列表那一步是之后加的，【未核实】。
+   “停掉再不带参数恢复”这条路在重新验证里出现过一次，会话 ID 没变【实测，见 9.1】，后来在 `assistant` 身上又出现过一次【实测，第 28 条】。等列表那一步是第一次之后加的，【未核实】。
 
-任何一条路都不往终端里敲键。
+任何一条路都不往终端里敲键。用 `orca orchestration send` 时，敲入检查命令的是 Orca 自己，这是它规定的联系智能体的方式。
 
 **绝不恢复还在运行的会话。** 对还在运行的会话执行 `claude --bg --resume` 会另起副本【文档：`claude --help`】。所以每次恢复之前，投递员都先读 `claude agents --json`：只有会话的进程还活着时，它那一行才有 `pid`【文档：agent-view】。被列为有活进程的会话不恢复，它的信先等着，下一遍再试。这不算启动失败，哪里都不计数（见 3.7）。它和 `closing` 状态（见 3.5）一起保证不会另起副本；万一 Claude Code 还是另起了，副本接替原会话的位置（见 4.2）。
 
@@ -234,7 +238,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 有些事只靠时间推进：启动失败之后的下一次尝试、丢掉始终没有启动的拉起、把没确认的信放回队列、补做始终没有执行的关闭、告诉上级某个会话不动了。会话的回合结束时，它的 hook 会顺手做这些。所有会话都空闲或关闭时就没有东西在跑，0.4.0 版及以前得有人运行 `asterism monitor start` 或 `asterism monitor once`。实现在 `lib/asterism/courier.py` 的 `ensure_monitor`、`has_work` 和 `monitor_loop`。
 
 - **有事可做时启动。** 每一遍投递之后，也就是每次 `SessionStart`、每个回合结束、每次 `asterism mail send` 之后，Asterism 都会检查是不是有这样的事而又没有监视器在跑；是的话就把监视器作为分离进程启动（`asterism monitor run --auto`）。
-- **什么算有事可做：** 脚本启动的、正在启动、运行中或正在关闭的会话；在邮箱里等着的信，前提是这个岗位的会话由脚本启动，或者这个岗位有一个带进程的会话；已经送出但还没确认的信。给 `assistant` 的信而 `assistant` 没有打开的会话，不算：只有用户打开会话才能推进它，而那个会话的 `SessionStart` 会把信送到。
+- **什么算有事可做：** 脚本启动的、正在启动、运行中或正在关闭的会话；正在进行的 `assistant` 岗位移交（见 5.4）；在邮箱里等着的信，前提是这个岗位的会话由脚本启动，或者这个岗位有一个带进程的会话；已经送出但还没确认的信。`assistant` 的后台会话只在启动期间和被重启期间才算：空闲时它可以一放几个小时，没有什么可盯的。有一个可以恢复的后台 `assistant` 会话时，给 `assistant` 的信算有事。`assistant` 既没有打开的会话、也没有可恢复的会话时，它的信不算：只有用户打开会话才能推进它，而那个会话的 `SessionStart` 会把信送到。
 - **每个项目一个。** 监视器活着的时候一直握着 `.asterism/run/monitor.json` 的文件锁。同一时刻启动的第二个拿不到锁，悄悄退出。判断监视器是否在跑看的是这把锁，不是记录下来的进程号，所以崩溃之后被别的程序拿走的进程号不会被当成它。
 - **没事了就走。** 自动启动的监视器在连续 `monitor_idle_seconds`（默认 60 秒）没事可做之后退出。用户自己启动的（`asterism monitor start`、`asterism monitor run`、systemd 单元）一直留到被停掉。
 - **尊重用户的停止。** `asterism monitor stop` 停掉监视器并留下标记 `.asterism/run/monitor.stopped`。标记还在时，这个项目里没有任何东西会启动监视器；`asterism monitor start` 把它去掉。`.asterism/config.json` 里的 `monitor_autostart: false` 永久关掉自动启动，比如给监视器交由 systemd 托管的项目用。
@@ -291,7 +295,23 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 由脚本拉起的会话带着岗位标记（见 4.2）。没有岗位标记、又在放了岗位表的项目里加载了本插件的会话，就是 `assistant`。同一项目里用户开了多个会话时，它们都是 `assistant` 岗位的会话，回信各回各的。项目里没有岗位表时，所有 hook 什么都不做。
 
-用户自己打开的会话登记的启动器是 `current`。脚本从不关闭它，也从不唤醒它，也不为它记录任何终端句柄。带着岗位标记的后台会话从不这样登记，即使登记册不认识它的令牌（它的登记因为“始终没启动”被删掉了，或者登记册被重置过）：它是 `claude-bg` 会话，句柄取 `CLAUDE_JOB_DIR` 里的短 ID，所以脚本关得掉它。0.3.0 版里，每个真实的后台会话最后都成了 `current`，还带着别人终端的句柄（D2）。
+用户自己打开的会话登记的启动器是 `current`。脚本从不关闭它。带着岗位标记的后台会话从不这样登记，即使登记册不认识它的令牌（它的登记因为“始终没启动”被删掉了，或者登记册被重置过）：它是 `claude-bg` 会话，句柄取 `CLAUDE_JOB_DIR` 里的短 ID，所以脚本关得掉它。0.3.0 版里，每个真实的后台会话最后都成了 `current`，还带着别人终端的句柄（D2）。
+
+**作为后台会话的 assistant。** 它登记的启动器是 `claude-bg`，句柄是 `claude attach` 和 `claude stop` 要的短 ID。有三条路会走到这里：
+
+- `asterism assistant start` 拉起的，和别的后台会话一样有拉起令牌（见 4.2）。
+- 它从另一个会话手里接管了岗位，同样有拉起令牌（见 5.4、5.5）。
+- 它是用户在终端里打开过的 `assistant`，现在在同一个 ID 下作为后台会话再次出现：进程结束之后被接着跑起来的（见 5.5）。
+
+用户敲了 `/bg` 之后，Claude Code 接着干的那个会话是新 ID，没有令牌【实测，第 23 条】。这个后台任务的 `state.json` 如果写明了它来自哪个会话（`movedFromSessionId`），它就接过那个会话的位置和信。后台任务目录下的文件不是稳定接口【文档：agent-view】，所以这条记录只当线索用，别的都不依赖它。既没有拉起令牌、也没有这条记录的后台会话，是用户自己派发的：它保持 `current`，脚本从不停掉它，它也不移交岗位。
+
+**用户打开的会话所在的 Orca 终端。** 会话环境里有 `ORCA_TERMINAL_HANDLE`，什么也证明不了。从 Orca 终端里启动的每个进程都会继承它，tmux 的服务进程也一样；Claude Code 的后台守护进程还会把某个无关终端的标记传给每一个后台会话（第 18 条）。只有在会话的 `SessionStart` 时，并且下面几点全部成立，才给它记下句柄（`orca_handle`），判断在 `core.own_orca_terminal` 里：
+
+- 这个会话不是后台会话；
+- 它的 `claude` 进程有控制终端，并且从它往上、一直到这个终端启动的那个 shell，每个进程都在同一个终端上，都带着同一个句柄；
+- 启动这个 shell 的进程读得到，而且它不带这个句柄。Orca 的终端宿主进程只给它启动的 shell 设这个变量，自己没有；tmux 窗格里的 shell 则是由一个继承了这个变量的 tmux 服务进程启动的【实测，第 29 条】。
+
+每次 `SessionStart`（`/clear` 之后、在另一个终端里恢复之后）都重新取一次句柄；一旦看到会话成了后台会话就丢掉；往它那里发任何东西之前再查一遍（`launchers.terminal_is_own`）：登记的进程还活着，是 `claude`，还在同一个终端上，仍然带着这个句柄，而且不是后台会话；`orca terminal show` 把这个终端列为已连接，里面有一个 Claude 智能体。Orca 不报告终端里是哪个会话、哪个进程，所以进程这部分是在本机查的。哪一项不成立，句柄就丢掉，会话的信等它下一次收到提示。
 
 ### 4.5 hook 命令用 exec 形式
 
@@ -302,43 +322,109 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 - exec 形式没有 shell 兜底，`bin/asterism` 必须有可执行位（Git 里记录的是 100755）。
 - 测试里按 exec 形式的语义（不经 shell、逐个参数传入）从一个带空格的插件路径运行了全部 8 条 hook【实测】。真实会话里由 Claude Code 调用这些 hook 的表现【未核实】。
 
-## 5. assistant：转后台与交接
+## 5. assistant：没有人需要敲 `/bg` 和 `/clear`
+
+需求要求：用户打开的会话要检查自己是不是后台会话，要有可复用的脚本把它转成后台会话，到上下文上限时由新会话接管。到 0.5.0 版为止，这些靠用户敲 `/bg` 和 `/clear`。2026-12-30 用户补充：工作流不能再要求使用者做这类操作。本节说明怎样只用有文档的命令和 hook 做到这一点；真实会话里看到的结果见 9.3。
 
 ### 5.1 检查是不是后台会话
 
-两个依据：后台会话的环境里有 `CLAUDE_JOB_DIR`【文档】，交互会话里没有【实测】；`claude agents --json` 每条有 `kind: interactive|background` 和 `sessionId`【文档 + 实测】。`asterism assistant status` 两个都看。
+两个依据：后台会话的环境里有 `CLAUDE_JOB_DIR`【文档】，交互会话里没有【实测】；`claude agents --json` 每条有 `kind: interactive|background` 和 `sessionId`【文档 + 实测】。`asterism assistant status` 两个都看，还会给出当前担任 `assistant` 岗位的那个后台会话。`SessionStart`（包括 `/clear` 之后）注入的岗位说明会告诉会话它是哪一种。
 
 `CLAUDE_JOB_DIR` 是 `~/.claude/jobs/<短 ID>`【实测】。它的最后一段就是 `claude attach`、`logs`、`stop` 要的短 ID，也是这个会话在 `claude agents --json` 里那一行的 `id`。
 
-### 5.2 转后台只走官方途径
+### 5.2 用户不再需要敲什么
 
-1. 用户在输入框里敲一次 `/bg`（即 `/background`）。
-2. 退出当前会话后运行 `asterism assistant resume-bg <会话ID>`，即 `claude --bg --resume <会话ID>`，不带别的参数。
-3. 用 `asterism assistant start` 启动：`assistant` 一开始就是后台会话（`claude --bg`），再 `claude attach` 接入。它和别的后台会话一样拉起（见 4.2）：有拉起令牌，启动器是 `claude-bg`，登记在 Claude Code 分配的 ID 名下。
+| 0.5.0 及以前要敲的 | 现在怎么做 |
+| --- | --- |
+| `/bg`，把 `assistant` 转成后台会话 | `asterism assistant start` 让它一开始就是后台会话（见 5.3）。用普通 `claude` 打开的 `assistant` 自己运行 `asterism assistant background` 就能转过去；它的终端在还有事没办完时被关掉，它自己接着在后台运行（见 5.5） |
+| 每次变动之后再敲一遍 `claude attach <短 ID>` | `asterism assistant start` 一直守在终端里，自己重新接入（见 5.3） |
+| 到上下文上限时敲 `/clear` | 后台的 `assistant` 把岗位移交给一个上下文全新的会话（见 5.4）。在终端里的 `assistant` 由 Claude Code 压缩，hook 把上下文补回来（见 5.5） |
+| 随便敲点什么，好让它读到在等的信 | 等信进程能活一天；没有等信进程的后台 `assistant` 被停掉再带着信恢复；在自己的 Orca 终端里的 `assistant` 通过 Orca 唤醒（见 3.3） |
 
-第三条试过【实测，第 9 节】：会话能启动，也能接入。0.3.0 版里它随后把自己登记成了用户打开的会话（D1、D2）；这一点已经修复，还没有重跑。第二条【未核实】。`claude --bg --resume <会话ID>` 不能用来把正在运行的自己转后台：会话还在运行时它会另起一个副本【文档】。
+留给用户的事，以及为什么留着：
 
-### 5.3 为什么不往终端里敲键
+- **打开 `assistant`**：`asterism assistant start`，或者 `claude`。想和哪个会话说话，总得有人去打开它。
+- **信任提示，每个工作区一次。** 这是 Claude Code 在问用户，脚本不能替用户回答（见 12.7）。`asterism assistant start` 让 Claude Code 在这个终端里显示它自己的提示，用户接受之后接着往下走。
+- **`assistant` 自己的权限提示。** 它是用户对话的会话，照常弹提示（见 6.2）。没人接入的后台 `assistant` 会停在提示上等，和任何 Claude Code 会话一样。
+- **在普通终端里运行 `asterism assistant background` 之后**，自己运行一次 `asterism assistant start`。在 Orca 或 tmux 里会替它开出标签页或窗口；普通的终端模拟器里，脚本没法开窗口。
+- **在普通终端里、等信进程又不在了的 `assistant`**，它的信等用户下一次说话（见 3.3）。
 
-会话没有自己执行斜杠命令的接口，别的会话发来的 `/compact` 之类也只当普通文本【文档】。脚本要“自动”执行 `/bg` 和 `/clear`，唯一的办法是往自己的终端里敲键（在 Orca 里是 `orca terminal send`，在 tmux 里是 `tmux send-keys`）。Asterism 不做这件事，理由：
+### 5.3 `asterism assistant start`：一开始就是后台会话，终端跟着它走
 
-- `assistant` 到上下文上限时，官方的自动压缩会处理，不需要靠 `/clear` 换一个新会话。压缩在计费上不是问题，任务偏移可以用官方的 hook 入口补回来（见 2.5）。
-- `/bg` 之后 Orca 标签页会回到 shell，还得再敲一次 `claude attach`，链条长而且脆。
-- Orca 的文档要求不要往别的智能体的输入框里敲字。对“自己的窗格”虽然允许，但这是在官方接口的边缘做事。
-- 这条路径在开发期间无法实测。
+`asterism assistant start` 先找担任 `assistant` 岗位的后台会话（`assistant.holder`），找不到就像拉起别的后台会话一样用 `claude --bg` 启动一个（见 4.2：有拉起令牌，启动器是 `claude-bg`，登记在 Claude Code 分配的 ID 名下），然后把 `claude attach <短 ID>` 作为子进程运行。找到的会话进程已经不在了也照样接入：`claude attach` 会在原 ID 下把停掉的会话重新启动【实测，第 22 条】。
 
-这是和用户确认过的决定。相应地，“把自己转为后台会话”拆成两个脚本：`asterism assistant status|background` 检查并告诉用户该走哪条官方途径；`asterism assistant start` 让 `assistant` 直接以后台会话启动。
+**这个包装进程不退出。** `claude attach` 不管怎么结束，返回的都是 0【实测，第 21 条】：用户用 `Ctrl+Z` 离开；或者用 `←`、`/exit`、连按两次 `Ctrl+C` 离开，这三种先进到 agent view，再从那里回到 shell；或者会话被外面停掉，这时它在一秒内打印 `Session <id> has exited`，同样返回 0。退出码什么也说明不了，所以包装进程去读登记册和 `claude agents --json`（`assistant.after_attach`）：
 
-### 5.4 到上限时的交接
+| `claude attach` 返回时看到的情况 | 它怎么做 |
+| --- | --- |
+| 正在移交，或者会话标着 `waking`，或者状态是 `starting` | 等这件事结束。标记是在停掉任何东西之前写下的，所以它不会把一次重启当成用户离开。等待有上限 |
+| 岗位现在由另一个会话担任 | 接入那个会话 |
+| 会话为了送信被重启过（它的 `wakes` 计数变了） | 重新接入它 |
+| 会话在运行，什么都没变 | 用户自己离开了：结束，并说明怎么回来 |
+| 会话没在运行，也没有什么事在进行 | 有人把它停了：结束，并照实说明。给它的信会把它恢复（见 3.3），下一次 `asterism assistant start` 会重新打开它 |
+
+包装进程从不在已有的会话旁边另起一个，也从不停掉会话。
+
+**信任提示。** 输入输出是管道时，`claude --bg` 拒绝没被信任过的工作区（`Workspace not trusted`，见 12.7）。遇到这种情况而用户又在终端前，包装进程把同一条命令再运行一次，这次把终端直接交给它。于是 Claude Code 显示它的提示（“Accessing workspace: ... Yes, I trust this folder / No, exit”）【实测，第 32 条】。用户拒绝时 `claude --bg` 以 1 退出；包装进程说明没有启动会话，不留下任何东西，也不记录问题，因为这是用户的选择。接受的情况没有试过【文档：用户接受之后会话启动】；那时命令的输出读不到，所以按启动时起的名字找会话，或者等它自己的 `SessionStart`。
+
+### 5.4 后台的 assistant 到上下文上限：新会话接管
+
+这就是需求里说的“准备 `/clear` 并由新会话继续接管”，只是不用 `/clear`。实现是 `lib/asterism/assistant.py` 里的 `handover_run`（类型 `limit`）和 `hooks.py` 里的 `_assistant_turn_end`。
 
 | 环节 | 机制 |
 | --- | --- |
-| 自动准备 | `Stop` hook 发现 `assistant` 的占用超过阈值时，让它把交接内容写进 `.asterism/handoff/assistant.md`（每个会话只提示一次） |
+| 交接内容 | `Stop` hook 发现占用到了 `retire_pct`，返回 `decision: "block"`：用 `asterism assistant handoff write` 写交接内容，告诉用户接下来由新会话接管，然后结束这一轮。交接内容走命令行，是因为后台会话不能用文件工具往共享的检出目录里写，它自己的工作树里又是另一个 `.asterism/`；命令行通过 `ASTERISM_ROOT` 找到项目（见 4.3） |
+| 计划 | 下一轮结束时，`Stop` hook 记下这次移交就返回。一个脱离出去的进程在 `close_delay_seconds` 之后执行它，和关闭会话的做法一样（见 3.5） |
+| 开始 | 在投递员的锁里，并且期间没有提示到达过这个会话：接任者登记在一个拉起令牌名下，前任指向它，前任的信和未结任务移到它名下 |
+| 启动 | `claude --bg` 启动一个上下文全新的会话。它的 `SessionStart` 注入岗位说明、交接内容和未结任务（这些任务此时已经在它名下）；它的第一条提示说明它接管了岗位，并让它告诉用户 |
+| 移交 | 等接任者的 `SessionStart` 到了之后：前任记为退役，带着指向接任者的指针，再用 `claude stop` 停掉。它的对话还在 |
+| 跟过去 | 用户终端里的 `claude attach` 返回，`asterism assistant start` 接入接任者（见 5.3） |
+
+真实运行里，接任者在启动后 0.3 到 0.4 秒就绪，前任在移交开始后大约半秒被停掉【实测，第 33 条】。
+
+**岗位每一刻都有会话担任，信也不会丢。** 接任者在启动之前就登记好了，所以给 `assistant` 的信每一刻都找得到会话：移交开始之前是前任，之后是接任者。接任者启动不了，或者它的 `SessionStart` 在 `handover_wait_seconds` 之内没有到，整件事原样撤回：启动了的东西停掉，登记和它的 settings 文件删掉，信移回去，前任继续担任岗位；这期间被它拒绝的提示作为一封信回到它那里，由它给用户看。`assistant` 会收到一封通知，只发一次；下一次尝试像启动失败那样隔一段时间再做（见 3.7），这期间 Claude Code 自己会压缩。执行移交的进程中途没了的，由 `asterism hr sync` 收尾：还没开始的现在执行，接任者已经启动的做完，否则撤回。
+
+**时间窗里的提示不会丢**（`hooks.py` 里的 `_assistant_prompt`）：
+
+- *已计划，还没开始。* 这时有提示到达会话，移交就取消（`UserPromptSubmit`），会话照常处理这条提示。它接下来做的事不在交接内容里，所以这一轮结束时会再要一次交接内容，之后重新计划移交。原来要执行第一次计划的进程发现计划没了，什么也不做。等信进程唤起的一轮也这样算。
+- *已经开始。* 这个会话不能再接提示，否则两个会话就各走各的了。hook 拒绝它（`decision: "block"`），用户会看到原因和自己敲的内容，文字留在 `.asterism/run/` 里。随后 `asterism assistant start` 打开接任者时用的不是 `claude attach`，而是 `claude --resume <会话ID> "<提示>"`：在终端里，这条命令把提示发给正在运行的后台会话并接入，提示是作为用户自己的提示到达的，会话正忙时它排队等这一轮结束【实测，第 30 条】。十秒之内没有包装进程来取这段文字时，接任者会收到一封信，信里请它把这段文字原样给用户看。只靠信不行：通过 hook 到达的文字，会话不会当成用户的提示去执行【实测，第 31 条】。
+- *已经移交。* 前任不再担任岗位。往它那里敲的提示被拒绝，原因里写明 `assistant` 现在在哪里。
+
+有一个时间窗从外面关不上，和任何一次停止一样（见 3.5）：在最后一次检查和 `claude stop` 之间的那一瞬间提交、Claude Code 还没来得及运行 hook 的提示。画面切换时已经敲出来但还没提交的文字也会丢。
+
+**达不到的阈值。** 会话的上下文比它第一轮结束时增长了四分之一以上，才会移交（`assistant.due`）。阈值如果比光是岗位说明占的还低，每个接任者从第一轮起就超过它；这时会话留着不动，由压缩处理。
+
+### 5.5 用普通 `claude` 打开的 assistant
+
+它就在原地工作，同样不用敲任何东西。
+
+**到上下文上限时**，Claude Code 压缩它，hook 把上下文补回来：
+
+| 环节 | 机制 |
+| --- | --- |
+| 自动准备 | `Stop` hook 发现占用超过阈值时，让它把交接内容写进 `.asterism/handoff/assistant.md`（每个会话只提示一次） |
 | 压缩前 | `PreCompact` hook 的 stdout 告诉摘要要保留岗位身份、未结任务的信件编号和交接内容 |
-| 压缩后 | `SessionStart`（`compact` 来源）重新注入岗位说明、名下未结任务的清单和交接内容 |
-| 用户敲 `/clear` 后 | `SessionStart`（`clear` 来源）在同一进程里触发，注入交接内容；新会话接过旧会话的岗位和名下的任务，旧会话记为退役 |
+| 压缩后 | `SessionStart`（`compact` 来源）重新注入岗位说明、名下未结任务的清单和交接内容【实测，第 8 条】 |
+| 用户还是敲了 `/clear` | `SessionStart`（`clear` 来源）在同一进程里触发，注入交接内容；新会话接过旧会话的岗位和名下的任务 |
 
 压缩后补回的内容对防止偏移的实际效果【未核实】。
+
+**按要求转到后台：`asterism assistant background`。** 用户想让 `assistant` 到后台去时，由 `assistant` 自己运行这条命令。这一轮结束之前什么都不发生；结束之后 `handover_run`（类型 `convert`）做的事和 5.4 一样，只有两点不同。接任者是对话的一个副本：`claude --bg --resume <会话ID> --fork-session`，加上 `--name`、`--plugin-dir`、`--settings` 和模型。还在运行的会话不能搬走，只能复制【文档】；用户打开的会话没有保存下来的选项，所以要把参数给上。副本带着完整的对话，插件也加载了【实测，第 25 条】。另一点是，原来的会话在用户的终端里：不停掉它，也不往里敲任何东西。它记为退役，谁往里敲字，就告诉谁 `assistant` 现在在哪里。新的界面，也就是 `asterism assistant start`，在会话位于 tmux 里时开在一个新的 tmux 窗口里，位于 Orca 里时开在一个新的 Orca 标签页里，开在用户自己的窗口旁边，不抢焦点（`assistant_view: none` 可以关掉）。在普通终端里什么也开不了，会话会说明用哪条命令打开 `assistant`。
+
+**进程结束时还有事没办完，就转到后台。** 用户只需要关掉终端。这时 Claude Code 会运行 `SessionEnd`，原因是 `other`【实测，第 24 条】。hook（`session_end`）看这个会话是不是还有要盯到底的事（`assistant.pending_work`：领了还没回复的任务，在等它的或者它还没确认的信，它发出去还没得到回复的任务）。有的话，一个脱离出去的进程等它的进程没了之后把会话接着跑起来：`claude --bg --resume <会话ID>`，带同样那些参数（类型 `continue`）。Claude Code 会在原地继续这样的会话，ID 不变，只是成了后台会话【实测，第 26 条】；万一它另起了副本，副本接替位置。hook 必须马上返回，因为所有 `SessionEnd` hook 一共只有 1.5 秒【文档】。进程在 hook 运行之前就被杀掉的，由 `asterism hr sync` 发现。`/clear`、用 `/resume` 切换、登出之后不继续；没有事在等的会话不继续；`assistant_continue: never` 时不继续。`asterism assistant resume-bg <会话ID>` 可以手工做这件事。
+
+**用户还是敲了 `/bg`。** Claude Code 结束这个会话（`SessionEnd`，原因 `prompt_input_exit`），在一个新 ID 的后台会话里接着干（`SessionStart`，来源 `fork`）【实测，第 23 条】。那个会话接过原会话的位置和信（见 4.4）。
+
+### 5.6 为什么仍然不往终端里敲键
+
+会话没有自己执行斜杠命令的接口，别的会话发来的 `/compact` 之类也只当普通文本【文档】。脚本要执行 `/bg` 或 `/clear`，只能往终端里敲键（`orca terminal send`、`tmux send-keys`）。Asterism 仍然不这样做：
+
+- **已经没有什么事需要它了。** 上面的一切用的都是有文档的命令和 hook 决定：`claude --bg`、`claude attach`、`claude stop`、带或不带 `--fork-session` 的 `claude --bg --resume`、`claude --resume <ID> "<提示>"`、`Stop` 和 `UserPromptSubmit` 里的 `decision: "block"`、`orca terminal create`、`tmux new-window`、`orca orchestration send`。
+- **敲进去的键落在终端当时所在的地方。** 用户可能正在打字，可能开着一个对话框，终端可能正被别的程序占着。脚本看不出是哪一种，敲下去的键也收不回来。
+- **`/bg` 根本保不住这个会话。** 它结束这个会话，另起一个新 ID 的会话，终端则回到 shell（第 23 条）。
+- **Orca 要求智能体不要往别的智能体的输入框里敲字。** `orca orchestration send` 是它规定的联系智能体的方式；随后出现在终端里的那条检查命令是 Orca 敲的，不是 Asterism 敲的。
+
+代价就是 5.2 的最后一条：在普通终端里、等信进程又不在了的 `assistant`，要等用户下一次说话。
 
 ## 6. 权限配置
 
@@ -415,7 +501,7 @@ Orca 标签页里没有等信进程的会话，用 `orca orchestration send` 唤
 | 状态存放 | 目标项目根目录下的 `.asterism/` | 岗位表是项目级的，状态跟着项目走。目录里自带 `.gitignore`，忽略运行时状态，两个配置文件可以提交 |
 | 并发控制 | 邮箱靠原子改名；登记册靠 `fcntl.flock` 加原子替换 | JSON 文件能让人和智能体直接打开看，更符合登记册的用途 |
 | 监视器 | 独立进程里的轮询循环，有靠时间推进的事时自动启动，没事了就退出（见 3.8）；长期托管只给 systemd 用户单元模板，不自动安装 | 发信时会就地路由一次，各会话的 hook 也会顺手扫一遍，但等待之后的重试、会话崩溃后的重投，在所有会话都空闲时需要有一个进程来做。每个项目一个分离进程，用文件锁保证只有一个 |
-| 安装方式 | `claude --plugin-dir <路径>` 按会话加载 | 不需要安装任何东西。`--plugin-dir` 在 `/bg` 时会带过去【文档】，脚本拉起岗位会话时也传这个参数 |
+| 安装方式 | `claude --plugin-dir <路径>` 按会话加载 | 不需要安装任何东西。`--plugin-dir` 在 `/bg` 时会带过去【文档；实测，第 23 条】，脚本拉起岗位会话时也传这个参数，把用户打开的会话转成后台会话时同样会传（见 5.5） |
 | 测试 | 标准库 `unittest`，`claude`、`orca`、`tmux`、`gh` 用假的可执行文件代替 | 不拉起任何真实会话，也不提交任何 Issue |
 
 ## 9. 真实会话验证结果
@@ -426,14 +512,14 @@ Orca 标签页里没有等信进程的会话，用 `orca orchestration send` 唤
 | --- | --- | --- |
 | 1 | `claude --bg --session-id <UUID>` 是否接受事先选定的会话 ID？ | **不接受**【实测】。Claude Code 打印 `warning: --bg manages the session id; ignoring --session-id`，自己分配 ID，`claude agents --json` 报告的是这个 ID。交互会话（`claude --session-id`，不带 `--bg`）会沿用选定的 ID。见 D1。 Asterism 0.4.0 不再依赖它：后台会话先以拉起令牌登记，再改记到真实 ID 名下，2026-12-31 的重新验证确认了这一点【实测】。 |
 | 2 | `--settings` 里的 `env` 能否到达 hook 和 Bash 工具？ | 能【实测】：两处都有 `ASTERISM_ROOT`、`ASTERISM_POSITION`、`ASTERISM_SESSION`。后台会话里的 `ASTERISM_SESSION` 是第 1 条里被忽略的那个预选 ID。（这是 0.3.0 版的情况。现在文件里放的是 `ASTERISM_SPAWN`，见 4.2。） |
-| 3 | 以退出码 2 结束的 `asyncRewake` hook 能否唤醒空闲会话，`timeout: 3600` 是否被接受？ | 对后台会话成立【实测】：信件到达约一秒后被唤醒；等待进程在空闲 645 秒后仍然存活。交互会话里没有试，也没有等满 `wait_max_seconds`。 |
+| 3 | 以退出码 2 结束的 `asyncRewake` hook 能否唤醒空闲会话，`timeout: 3600` 是否被接受？ | 对后台会话成立【实测】：信件到达约一秒后被唤醒；等待进程在空闲 645 秒后仍然存活。当时交互会话里没有试，也没有等满 `wait_max_seconds`。此后超时改成了一天，交互会话也被唤醒过（第 27 条）。 |
 | 4 | `claude stop` 之后用 `claude --resume <ID> --bg "<提示>"` 是否沿用同一个 ID？ | **按 Asterism 传的参数不成立**【实测】。带着 `--plugin-dir` 和 `--settings` 时，Claude Code 会另起一个新 ID 的副本（`the flags you passed started a copy`）；不带参数时才沿用原会话和它保存的选项。见 D4。 Asterism 0.4.0 恢复后台会话时不带参数：重新验证中四次恢复（其中一次是停掉再恢复的唤醒）都沿用了原 ID，没有产生副本【实测】。 |
 | 5 | `Stop` hook 里启动的分离进程能否活过会话本身并完成关闭？ | 能【实测】，Orca 标签页成立，登记正确的后台会话也成立。 在 0.4.0 上重新验证，不需要人工修正登记：四次关闭全部 `ok`【实测】。 |
 | 6 | 用 `orca terminal create --command` 启动的会话，Orca 是否认作智能体，`orca orchestration send --to <句柄>` 能否唤醒它？ | 能【实测】：Orca 报告 `agentIdentity: claude`，会话执行了 Orca 键入的检查命令并确认了信件。前提是项目必须是 Orca 已知的工作区，否则会得到 `selector_not_found`（D7）。被唤醒的会话要运行 `orca-ide orchestration check`，而 `Bash(asterism *)` 不放行这条命令。（此后为 Orca 标签页里的会话生成的 settings 文件已经放行这一条命令，见 6.3。） |
 | 7 | 后台会话进入自己的 worktree 之后，`ASTERISM_ROOT` 是否仍指向主项目？ | 是【实测】。会话的转录文件随之搬走，所以 `SessionStart` 时登记的转录路径会过期（用量是按 hook 输入里的路径算的，不受影响）。 |
 | 8 | `SessionStart`（source 为 `compact`）能否重新注入岗位上下文？ | 机制成立【实测】：`/compact` 之后 `PreCompact` hook 运行了，完整的岗位说明作为附加上下文送达。防止任务跑偏的效果没有评估。 |
 | 9 | exec 形式的 hook 在真实会话里表现如何？ | 符合预期【实测】：七条 hook 命令全部以 `claude` 为直接父进程运行，中间没有 shell。 |
-| 10 | `/bg` 之后会话 ID 会不会变？ | 没有测试：需要用户亲手键入 `/bg`。 |
+| 10 | `/bg` 之后会话 ID 会不会变？ | **会**【实测，第 23 条】：`/bg` 结束这个会话，Claude Code 在一个新 ID 的后台会话里接着干。 |
 | 11 | 在每个受支持的 Python 版本上都能运行吗？ | 能【实测，2026-12-31，GitHub Actions，ubuntu-24.04】：全部测试在 3.9、3.10、3.11、3.12、3.13、3.14、3.15 上通过，并且每个 pull request 都会在 CI 里跑一遍（`.github/workflows/tests.yml`）。测试用的是替身，所以这说明的是 Python 代码本身，不是真实会话。 |
 | 12 | Orca worker 嵌套的上限 | 不再需要：Orca 1.4.326 自带的指南没有写上限，1.2 的论证也不再依赖它。 |
 | 13 | 真实的 `gh issue create --repo ... --title ... --body-file -` 会怎样 | 没有运行：那会在公开仓库里真的提一个 Issue。 |
@@ -491,9 +577,48 @@ Orca 标签页里没有等信进程的会话，用 `orca orchestration send` 唤
 - 拒绝而不是弹提示：后台会话里的 `permissions.denyInsteadOfPrompting`、`PermissionRequest` hook 的 `deny`，以及 `orca-ide orchestration check` 的放行规则（见第 6 节）。
 - `hr sync` 通知里 `waitingFor` 的文档取值（见 6.3），以及 `doctor` 按仓库根目录判断信任的规则（见 12.7）。
 
+### 9.3 不用 `/bg` 和 `/clear` 的 assistant
+
+2026-12-31 在开发机上（Claude Code 2.1.352、Orca 1.4.326）试的，是在实现第 5 节的过程中做的：用一个一次性测试项目，所有会话都用 `claude-haiku-5-5`；一共 12 次会话启动（恢复和副本都算），同时存活最多 2 个，会话放在专门为此建的 tmux 窗格和一个 Orca 标签页里。这也是 0.5.0 版第一次用真实会话运行。条目接着上面那张表的编号。
+
+| # | 问题 | 结果 |
+| --- | --- | --- |
+| 21 | 用户离开时、会话被停掉时，`claude attach <短 ID>` 做什么、返回什么？ | 每种情况都返回 0【实测】。`Ctrl+Z` 直接回到 shell。在空输入框里按 `←`、敲 `/exit`、连按两次 `Ctrl+C`，都先进到 agent view（它列出这台机器上所有的后台会话），在那里再连按两次 `Ctrl+C` 才回到 shell；每种情况下会话都继续运行，不触发 `SessionEnd`。会话被外面停掉（`claude stop`）时，`claude attach` 在一秒内打印 ``Session <id> has exited — run `claude attach <id>` to resume it.``，返回 0。所以退出码分不出任何情况（见 5.3）。 |
+| 22 | 接入一个已经停掉的会话，会不会把它恢复？ | 会【实测】：`claude attach <短 ID>` 大约两秒内在原 ID 下把会话重新启动（`SessionStart`，来源 `resume`）。 |
+| 23 | 在交互会话里敲 `/bg`，它的 ID 和登记会怎样？（第 10 条） | 会话 ID 保不住【实测】。交互会话结束（`SessionEnd`，原因 `prompt_input_exit`），终端打印 `backgrounded · <短 ID>` 后回到 shell，一个新 ID 的后台会话启动（`SessionStart`，来源 `fork`）。`--plugin-dir` 被带了过去，所以插件的 hook 在新会话里照常运行。这个后台任务的 `state.json` 用 `movedFromSessionId` 记着它来自哪个会话。Asterism 当时把新会话登记成了 `assistant` 的又一个会话，这样未结任务会留在已经结束的那个会话名下（这一点是读代码得出的）；现在新会话接替那个会话的位置（见 4.4、5.5）。这一点用替身测试过。 |
+| 24 | `SessionEnd` 给出的 `reason` 是什么？ | 用 `claude stop` 停掉后台会话时是 `other`；交互会话的终端被关掉时（用 `orca terminal close` 关掉 Orca 标签页）也是 `other`；敲 `/bg` 时是 `prompt_input_exit`【实测】。`/exit`、`Ctrl+D`、`/clear`、`/resume` 和登出没有试。 |
+| 25 | 从正在运行的交互会话复制出来的副本，能当 `assistant` 用吗？ | 能【实测】。`claude --bg --resume <ID> --fork-session` 加上 `--name`、`--model`、`--plugin-dir`、`--settings`，启动了一个新 ID 的后台会话（`SessionStart`，来源 `fork`）：它带着完整的对话，加载了插件，通过拉起令牌完成登记，并回答了第一条提示。原会话继续在它的终端里运行。 |
+| 26 | 以交互方式开始的会话，进程没了之后能不能在原 ID 下到后台继续？要带哪些参数才能重新加载插件？ | 能，把参数带上就行【实测，两次】：`claude --bg --resume <ID>` 加上 `--name`、`--model`、`--plugin-dir`、`--settings`，在原地、原 ID 下把会话作为后台会话继续（设置了 `CLAUDE_JOB_DIR`，`SessionStart` 的来源是 `resume`），插件加载了，没有另起副本。这和本来就是后台会话的情况不同，那种会话带任何参数都会另起副本（第 4 条）。不带参数没有试。 |
+| 27 | 很长的 hook `timeout` 会不会被接受，等信进程是否活着？（第 3 条） | `timeout: 86400` 被接受了：等信进程在 `SessionStart` 和 `Stop` 时启动并一直在【实测，只覆盖运行的那几分钟；没有等满一天】。信到达大约一秒后，它唤醒了一个空闲的后台会话，也唤醒了一个空闲的交互会话；第 3 条里缺的正是交互会话这一种。Claude Code 把等信进程输出的文字作为标题是 `Stop hook feedback` 的任务通知交给模型，并且会为它触发 `UserPromptSubmit`。 |
+| 28 | 有人接入着的后台 `assistant`，用“停掉再恢复”唤醒行不行，用户会不会被留在原地？ | 行【实测】：投递用了 1.2 秒，报告 `woken`；会话 ID 没变（`SessionEnd` 是 `other`，`SessionStart` 是 `resume`，然后是带着那封信的 `UserPromptSubmit`）；`asterism assistant start` 在两秒内重新接入了它。 |
+| 29 | 交互会话能不能证明某个 Orca 终端是它自己的，能不能通过它被唤醒？ | 能【实测】。在 Orca 终端里启动的会话，`claude` 和它上面的 shell 都在这个终端上，都带着 `ORCA_TERMINAL_HANDLE`；启动这个 shell 的进程 `orca-terminal-host` 没有这个变量。`SessionStart` 时记下的句柄，就是 `orca terminal create` 返回的那个。`orca terminal show --json` 给出 `handle`、`connected`、`orphaned`、`agentIdentity`，不给会话 ID，也不给进程。杀掉等信进程之后，这个会话被 `orca orchestration send` 唤醒：Orca 敲入它的检查命令，会话运行了它并确认了任务，是在 `auto` 模式下，没有弹提示。各种拒绝的情形（继承了句柄的 tmux 窗格、已经变了的终端）用替身测试过。 |
+| 30 | 在终端里运行 `claude --resume <会话ID> "<提示>"`，能不能把提示送给正在运行的后台会话？ | 能【实测】：它打印 `Sent your prompt to the background session (<短 ID>); opening it…` 并接入；提示在同一个进程里作为 `UserPromptSubmit` 到达，会话正忙时等到这一轮结束。离开时返回 0。两个终端可以同时接入同一个会话。 |
+| 31 | 用户的提示如果是作为信到达的，会话会照着做吗？ | 不会【实测，一次，用的是 `claude-haiku-5-5`】：会话告诉用户有这样一段文字作为 hook 输出到达，没有照着做，并请用户直接告诉它。所以移交期间敲的提示由 `asterism assistant start` 作为提示带过去（见 5.4），信只是请会话把这段文字给用户看。 |
+| 32 | 从终端启动 `claude --bg` 时，信任提示是怎么出现的？ | Claude Code 就在这个终端里显示它（“Accessing workspace: ... No, exit / Yes, I trust this folder”）【实测】。拒绝后它打印 `Claude Code didn't start because this folder isn't trusted.` 并以 1 退出，没有任何会话。接受的情况没有试；所有运行里都没有接受过信任提示。 |
+| 33 | 到上限时的移交要多久？ | 三次运行里，接任者的 `SessionStart` 在它启动后 0.3 到 0.4 秒到达，前任在移交开始后 0.5 到 0.55 秒退役并被停掉【实测】。接任者告诉了用户它已接管，并读了交接内容。在这半秒里提交的一条提示被前任的 hook 拒绝，由 `asterism assistant start` 作为提示带给了接任者，接任者照着做了。在计划延迟期间敲的提示让移交取消，提示被正常处理。 |
+| 34 | 0.5.0 版第一次用真实会话运行，能用吗？ | 后台的 `assistant` 启动了，登记在它真实的 ID 名下，也作了回答。监视器自己启动了。有一个缺陷，见下。 |
+
+**这次运行里发现并已修复的 0.5.0 缺陷。** 不带提示被重新启动的会话没有等信进程，比如对一个停掉的会话执行 `claude attach`。`SessionStart` 时等信进程和登记会话的那个 hook 同时运行；等信进程看到会话还是 `closed`（那是停掉的进程留下的状态），马上就放弃了。现在它等的是自己这个进程完成登记（见 3.3）。带着信恢复的会话不受影响，因为那一轮结束时会再挂一个等信进程。
+
+**仍未核实的。**
+
+- 等信进程活满一天，以及到了 `timeout` 时 Claude Code 怎么处理。
+- 通过 `asterism assistant start` 接受信任提示。
+- 在 Orca 里运行 `asterism assistant background`：为新界面开出的标签页（tmux 窗口那一种看到过）。
+- 失败的移交，以及执行移交的进程没了之后由 `asterism hr sync` 收尾。
+- 进程被杀掉而没有 `SessionEnd` 的会话，以及 Claude Code 不在原地继续而是另起副本的情况。
+- 修复之后的 `/bg`：`SessionStart` 运行的那一刻，`state.json` 里是否已经写着它来自哪个会话。
+- supervisor 在大约一小时后停掉空闲的后台 `assistant`【文档：agent-view、`claude daemon --help`】，以及信把它恢复。
+- `/exit`、`Ctrl+D`、`/clear`、`/resume` 和登出时的 `SessionEnd`。
+- 9.2 里列为未核实的内容全部照旧：这次运行没有启动任何岗位会话。
+
 ## 10. 没有实现的部分
 
-- 往终端敲键执行 `/bg` 和 `/clear`：决定不做，见 5.3。
+- 往终端里敲键：仍然不做，而且 `/bg` 和 `/clear` 已经用不着了，见 5.6。
+- 用普通 `claude` 打开的 `assistant`，一启动就不经请求地转成后台会话：这件事在 `assistant` 运行 `asterism assistant background` 时做，或者在它的进程结束而还有事没办完时做（见 5.5）。用户选了在哪个会话里打字，不会在他们眼前把它换走。
+- 在 Orca 和 tmux 之外替 `assistant` 开窗口：普通的终端模拟器里脚本开不了窗口；会话会说明用哪条命令打开它（见 5.5）。
+- 唤醒普通终端里、等信进程已经不在的 `assistant`：它的信等下一次提示（见 3.3）。
+- 带走移交期间所敲提示里的附件：只保留并转交文字（见 5.4）。
 - 替无人值守的会话批准任何东西：权限提示只会被拒绝，从不以批准作答（见 6.2）。岗位会话能做什么由用户决定，写在 `.asterism/claude-settings.json` 或 Permission mode 列里。
 - 工作区未信任时的顶替，以及代为接受信任提示：只有用户能做（见 3.7、12.7）。
 - 恢复时的顶替：会话由当初启动它的启动器恢复。因为自身原因恢复不了的会话会被退役并换成新的（见 3.7）。
@@ -565,7 +690,7 @@ Orca 标签页里没有等信进程的会话，用 `orca orchestration send` 唤
 
 没有安装 `gh` 时，命令打印文本和不带任何参数的地址 `https://<主机>/<所有者>/<仓库>/issues/new/choose`，这个地址不携带任何内容，由用户把报告粘贴过去。`gh` 没有登录时（退出码 4）什么都不提交，并提示用户自己运行 `gh auth login`。
 
-这能保证什么，不能保证什么。任何 `asterism` 命令、hook、MCP 工具都不会在用户不在场的情况下让报告数据离开本机。它挡不住以用户身份运行的进程伪造终端：tmux、`expect`，或者新开一个 Orca 终端再往里敲键，都能通过这些检查。这些办法每一个都要用到 `asterism` 以外的命令（`Bash(asterism *)` 规则不放行），还要往终端里敲键（Asterism 从不这样做，见 5.3）；skill 文档里也明文禁止。被允许随意运行 `gh` 的智能体不通过 Asterism 也能提交 Issue，那归 Claude Code 的权限管，不归这个工具管。
+这能保证什么，不能保证什么。任何 `asterism` 命令、hook、MCP 工具都不会在用户不在场的情况下让报告数据离开本机。它挡不住以用户身份运行的进程伪造终端：tmux、`expect`，或者新开一个 Orca 终端再往里敲键，都能通过这些检查。这些办法每一个都要用到 `asterism` 以外的命令（`Bash(asterism *)` 规则不放行），还要往终端里敲键（Asterism 从不这样做，见 5.6）；skill 文档里也明文禁止。被允许随意运行 `gh` 的智能体不通过 Asterism 也能提交 Issue，那归 Claude Code 的权限管，不归这个工具管。
 
 已知一种误拒：一个 tmux 服务最初是在 Claude Code 会话里启动的，那么它里面的 shell 会继承这个服务的环境，包括那些标志。换一个终端运行即可。
 
@@ -729,7 +854,7 @@ Orca 标签页里没有等信进程的会话，用 `orca orchestration send` 唤
 - 项目这一组检查的正好是 `asterism init` 建立的那些东西。文件或目录不存在时，给出的修复办法是 `asterism init`，它会建立缺的东西，不覆盖任何文件。文件存在但内容不对（岗位表有问题、配置文件解析不了、`.gitignore` 缺行）时，`init` 不会动它；修复办法里会写明要改什么。
 - `core.read_json` 遇到解析不了的文件会返回默认值，所以写坏的 `config.json` 会悄悄变成默认配置，无效的 `launcher` 会悄悄变成 `auto`。`doctor` 自己解析这两个配置文件，并且如实报告这种情况。
 - 是否用得到某个启动器，按投递员的办法判断：岗位表的 Launcher 列优先，其次是配置里的 `launcher`，`auto` 再看环境（见 4.1）。`doctor` 只能按它自己所在的环境解析 `auto`，并说明是哪一种环境。在 Orca 里运行报告的是 `orca-tab`；在普通 shell 里运行，或者在后台会话里运行（不管它继承了什么 Orca 标志），报告的是 `claude-bg`。
-- 在 Orca 终端里运行，本身并不让 Orca CLI 变成必需。用户打开的会话从不通过 Orca 唤醒（见 3.3）；0.3.0 版及以前会，那时这项检查在 Orca 终端里是必需的。
+- 在 Orca 终端里运行，本身并不让 Orca CLI 变成必需。用户在 Orca 终端里打开的 `assistant` 只在它的等信进程不在时才通过 Orca 唤醒（见 3.3），没有 Orca CLI 时它的信就等下一次提示，所以什么都不会停摆。0.3.0 版及以前，这样的会话一律这样唤醒，那时这项检查在 Orca 终端里是必需的。
 - 岗位的启动器用得到 Orca CLI 或 tmux 时，它们仍然是必需的，尽管失败时 `claude-bg` 会顶上（见 3.7）。就绪的意思是项目选定的启动器能工作，而不是有别的东西能替它们兜着。会由什么顶上，由 Launcher fallback 这一项说明。
 
 ### 12.4 Orca CLI 从不被执行

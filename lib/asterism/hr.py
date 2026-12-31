@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 
-from . import core, issue, launchers, mailbox, registry, table as table_mod
+from . import assistant, core, issue, launchers, mailbox, registry, table as table_mod
 from .core import AsterismError
 
 
@@ -71,7 +71,7 @@ def sync(root) -> list:
     a session whose process is gone is marked closed; a session whose scheduled close never ran is closed
     now; a session the listing shows as waiting is reported to its superior position, in the listing's own
     terms. Files that sessions which are gone left in .asterism/run/ are removed."""
-    changes = []
+    changes = list(assistant.handover_sweep(root))   # a handover whose process is gone is settled first
     live = registry.sessions(root, states=registry.RUNNING)
     if not live:
         launchers.sweep_run_files(root)
@@ -102,7 +102,14 @@ def sync(root) -> list:
                 launchers.abandon(root, s)
                 changes.append({"session": sid, "change": "never started; dropped, its mail requeued"})
                 continue
-            registry.closed(root, sid, "process gone")
+            gone = registry.closed(root, sid, "process gone")
+            # An assistant the user opened that ended with work pending goes on as a background session.
+            # Its SessionEnd hook plans that; this is for a process that was killed before the hook ran.
+            hid = assistant.continue_if_pending(root, gone or s, "its process is gone")
+            if hid:
+                assistant.handover_schedule(root, sid, hid, delay=0)
+                changes.append({"session": sid, "change": "closed; it goes on as a background session"})
+                continue
             mailbox.release(root, s["position"], sid)      # what it never acknowledged goes back into the queue
             launchers.forget_run_files(root, sid)
             registry.journal(root, "sync", session=sid, result="process gone, marked closed")
@@ -138,12 +145,7 @@ def sync(root) -> list:
 
 
 def _ts(iso_text) -> float:
-    import calendar
-    import time
-    try:
-        return calendar.timegm(time.strptime(iso_text, "%Y-%m-%dT%H:%M:%SZ"))
-    except (TypeError, ValueError):
-        return 0.0
+    return core.ts_of(iso_text)
 
 
 ACTIONS = "add-position, station, unstation, retire, list"

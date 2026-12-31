@@ -31,6 +31,18 @@ REGISTRATION_WAIT_SECONDS = 15    # how long the mail waiter waits for session-s
 def _identify(root, data):
     sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID")
     rec = registry.get(root, sid) if sid else None
+    job = _job_id()
+    if rec and job and rec.get("launcher") == "current" and rec.get("kind") == "interactive":
+        # A session the user opened in a terminal, seen here as a background session: the same session,
+        # continued in the background after its process had ended. The terminal it was opened in is no
+        # longer its own, and the assistant is from now on a background session with a short ID, which
+        # scripts can stop and resume (docs/design.md 4.4). A background session that registered itself
+        # as one, which the user dispatched, stays the user's: scripts never stop it.
+        fields = {"kind": "background", "orca_handle": None, "orca_tty": None}
+        if rec.get("position") == core.ASSISTANT:
+            fields.update(launcher="claude-bg", handle=job)
+        rec = registry.set_fields(root, sid, **fields) or rec
+        registry.journal(root, "became-background", session=sid, position=rec.get("position"), handle=job)
     return sid, (rec or {}).get("position") or os.environ.get("ASTERISM_POSITION"), rec
 
 
@@ -39,6 +51,19 @@ def _job_id():
     (CLAUDE_JOB_DIR, set in background sessions only). None in an interactive session."""
     job = os.environ.get("CLAUDE_JOB_DIR")
     return os.path.basename(job.rstrip("/")) or None if job else None
+
+
+def _moved_from():
+    """The session this background session was made from when the user typed `/bg`, or None. Claude Code
+    records it as `movedFromSessionId` in the job's `state.json` (measured on 2.1.352). The files of a job
+    are not a stable interface [docs: agent-view], so this is a hint: when it is absent, the session
+    registers as a session of its own, as it did before."""
+    job = os.environ.get("CLAUDE_JOB_DIR")
+    if not job:
+        return None
+    data = core.read_json(os.path.join(job, "state.json"), None)
+    moved = data.get("movedFromSessionId") if isinstance(data, dict) else None
+    return moved if isinstance(moved, str) and moved else None
 
 
 def _claim_assigned(root, position, sid):
@@ -86,12 +111,22 @@ def brief(root, position: str, sid: str, source: str) -> str:
         lines += ['  - %s "%s" from %s' % (m["id"], m["subject"], m["from"].get("position")) for m in tasks]
     if position == core.ASSISTANT:
         st = assistant.status()
-        if st["background"]:
-            lines.append("This session is a background session, hosted by Claude Code's supervisor.")
+        me = registry.get(root, sid) or {}
+        if me.get("state") == "retired" and me.get("successor"):
+            lines.append("This session no longer holds the assistant position. %s Prompts typed here are not "
+                         "the assistant's; tell whoever types here where it is." % assistant.where(root, me))
+        elif st["background"]:
+            lines.append("This session is a background session, hosted by Claude Code's supervisor. The user "
+                         "opens it with `asterism assistant start`. Nobody has to type `/bg` or `/clear`: when "
+                         "context usage reaches the threshold, the end of the turn asks for a handoff note, "
+                         "written with `asterism assistant handoff write`, and a new session then takes the "
+                         "position over by itself.")
         else:
-            lines.append("This session is interactive, not a background session. Official ways to move it to the "
-                         "background: the user types `/bg` into the prompt, or starts with `asterism assistant "
-                         "start` next time. See `asterism assistant background`.")
+            lines.append("This session is interactive, not a background session. It works as it is: Claude Code "
+                         "compacts on its own near the limit, and if its terminal is closed while work is "
+                         "pending, it goes on as a background session by itself. `asterism assistant "
+                         "background` turns it into a background session now, with nobody typing `/bg`; run it "
+                         "when the user wants the assistant in the background.")
         note = assistant.handoff_read(root, position)
         if note and source in ("clear", "compact", "startup", "resume", "fork"):
             lines += ["Handoff note left by the previous stretch of this conversation:", note]
@@ -130,8 +165,12 @@ def session_start(root, data) -> int:
     job = _job_id()
     fields = {"state": "live", "pid": pid, "cwd": data.get("cwd"),
               "transcript": data.get("transcript_path"), "kind": "background" if job else "interactive",
-              "pending": False, "closed_reason": None, "close_id": None, "closing_ts": None}
-    token = os.environ.get("ASTERISM_SPAWN")
+              "pending": False, "closed_reason": None, "close_id": None, "closing_ts": None, "waking": None}
+    token, moved_from = os.environ.get("ASTERISM_SPAWN"), None
+    if rec is not None and token and job:
+        # A session the registry knows, running a spawn it does not know it for: Claude Code continued an
+        # assistant the user had opened in place, as a background session (assistant.handover_run).
+        rec = registry.absorb(root, token, sid, handle=job) or rec
     held_by = registry.current(root, token) if rec is None and token else None
     # Activity is the hooks' own bookkeeping (UserPromptSubmit, Stop). It is only set here for a session whose
     # process had ended: one that scripts spawned or resumed with a prompt is `starting` and already busy with
@@ -172,11 +211,25 @@ def session_start(root, data) -> int:
             # inherits the Orca markers of an unrelated terminal (docs/design.md 9, item 18).
             position = position or core.ASSISTANT
             fields.update(launcher="current", handle=None)
+            moved = registry.get(root, _moved_from() or "") if job and position == core.ASSISTANT else None
+            if moved and moved.get("position") == core.ASSISTANT and moved.get("state") != "retired":
+                # The user typed `/bg`: Claude Code ended that session and goes on in this one, a background
+                # session under a new ID (measured, docs/design.md 9.3). It takes the place and the mail.
+                fields.update(launcher="claude-bg", handle=job)
+                moved_from = moved["id"]
     if position not in table_mod.load(root).positions:
         return 0
+    if (fields.get("launcher") or (rec or {}).get("launcher")) == "current":
+        # The Orca terminal of a session the user opened, only when it is certainly this session's own
+        # (core.own_orca_terminal). It is looked at again at every start: after /clear, after a resume in
+        # another terminal. A background session never has one.
+        own = None if job else core.own_orca_terminal()
+        fields.update(orca_handle=own[0] if own else None, orca_tty=own[1] if own else None)
     if rec and rec.get("state") == "retired":
         fields.pop("state")                       # a retired session that someone reopens stays retired
     rec = registry.register(root, sid, position, **fields)
+    if moved_from:
+        rec = registry.supersede(root, moved_from, sid, "moved to the background with /bg") or rec
     if rec.get("launcher") in launchers.NAMES:
         registry.hold_clear(root, position)       # a session that scripts started has shown up: starts work again
         spawn = rec.get("spawn")
@@ -198,9 +251,56 @@ def session_start(root, data) -> int:
     return 0
 
 
+def _block_prompt(reason: str) -> int:
+    """Refuse a prompt and tell the user why. Claude Code shows the reason, with the prompt, to the user."""
+    _out({"decision": "block", "reason": reason})
+    return 0
+
+
+def _assistant_prompt(root, sid, rec, data):
+    """A prompt reached a session of the assistant that is giving the position away, or has. Returns
+    whether the prompt was refused (docs/design.md 5.4, 5.5).
+
+      - The handover is only planned: the prompt calls it off, and the session goes on as before.
+      - The session that takes over has been started: this one must not take the prompt, or the two would
+        part ways. The prompt is refused and its text kept, and the user is told. `asterism assistant start`
+        hands it to the successor as a prompt, or the successor is told about it by mail.
+      - The session no longer holds the position: the user is told where the assistant is."""
+    h = rec.get("handover") or {}
+    if h.get("stage") == "scheduled":
+        if assistant.handover_cancel(root, sid, "a prompt reached the session"):
+            return False
+        rec = registry.get(root, sid) or rec     # it began at this very moment
+    text = data.get("prompt")
+    if assistant.handing_over(rec):
+        with core.locked(core.state(root) / "route"):
+            # Under the courier's lock, which the end of the handover takes too: either the prompt is kept
+            # here before the position has moved, and whatever finishes the handover finds it, or the
+            # position has moved by now and the user is told where to.
+            rec = registry.get(root, sid) or rec
+            if assistant.handing_over(rec):
+                if isinstance(text, str) and text.strip():
+                    assistant.carry_prompt(root, sid, text)
+                    registry.journal(root, "prompt-kept", session=sid)
+                _block_prompt("Asterism: the assistant is moving to another session right now (%s), so this "
+                              "session did not take the prompt. It is kept: `asterism assistant start` passes it "
+                              "on when it follows the assistant there, and otherwise the new session is told "
+                              "about it." % (h.get("reason") or "handover"))
+                return True
+        if rec.get("state") != "retired":
+            return False                         # the handover was undone just now: this session keeps the position
+    if rec.get("state") == "retired" and rec.get("successor"):
+        _block_prompt("Asterism: this session no longer holds the assistant position, and the prompt was not "
+                      "processed. %s" % assistant.where(root, rec))
+        return True
+    return False
+
+
 def prompt_submit(root, data) -> int:
     sid, position, rec = _identify(root, data)
     if not rec:
+        return 0
+    if position == core.ASSISTANT and _assistant_prompt(root, sid, rec, data):
         return 0
     if rec.get("state") == "closing":
         # A prompt reached a session whose close is scheduled: it is taken up again, and that close finds
@@ -226,6 +326,8 @@ def stop(root, data) -> int:
         fields.update(state="live", closed_reason=None)     # its own hook runs, so it is running
     if pct is not None:
         fields.update(ctx_pct=pct, ctx_tokens=tokens)
+    if tokens is not None and not rec.get("ctx_first"):
+        fields["ctx_first"] = tokens             # the context after its first turn: what the brief alone takes
     over = pct is not None and pct >= float(cfg["retire_pct"])
     is_assistant = position == core.ASSISTANT
     if not is_assistant and (over or rec.get("compacted")) and not rec.get("retiring"):
@@ -265,17 +367,57 @@ def stop(root, data) -> int:
               + "\n\n".join(mailbox.render(m) for m in mails)})
         return 0
     if is_assistant:
-        if over and not rec.get("handoff_prompted"):
-            registry.set_fields(root, sid, handoff_prompted=True)
+        return _assistant_turn_end(root, cfg, sid, rec, tokens, pct, over)
+    if close:
+        launchers.schedule_close(root, sid, close_id)     # outside the lock: the close ends with a delivery pass
+    return 0
+
+
+NOTE_ASKS = ("Include the user's current goal, mail that was sent and not answered yet (id and subject), and the "
+             "next steps.")
+
+
+def _assistant_turn_end(root, cfg, sid, rec, tokens, pct, over) -> int:
+    """The assistant's turn has ended with no mail to go on with. Nobody types `/bg` or `/clear` for it
+    (docs/design.md 5):
+
+      - A request to become a background session (`asterism assistant background`) is carried out now.
+      - A background assistant whose context usage reached the threshold first writes its handoff note, and
+        at the end of the turn after that a new background session takes the position over.
+      - An assistant the user opened stays where it is: it is asked for the note once, and Claude Code's own
+        compaction does the rest, with the hooks putting the context back."""
+    if rec.get("state") == "retired" or rec.get("handover"):
+        return 0
+    background = rec.get("launcher") == "claude-bg"
+    if rec.get("convert_requested") and not background:
+        registry.set_fields(root, sid, convert_requested=None)
+        hid = assistant.handover_begin(root, sid, "convert", "it becomes a background session at the user's request")
+        if hid:
+            assistant.handover_schedule(root, sid, hid)
+        return 0
+    if not (assistant.due(cfg, rec, tokens, pct) if background else over):
+        return 0
+    if not rec.get("handoff_prompted"):
+        registry.set_fields(root, sid, handoff_prompted=True)
+        if background:
+            _out({"decision": "block", "reason":
+                  "Context usage is about %s%%, which reaches the %s%% threshold. When this turn ends, a new "
+                  "session takes over the assistant position with a fresh context; it gets the position brief, "
+                  "the open tasks and the handoff note, and nothing else of this conversation. Write that note "
+                  "now: `asterism assistant handoff write --body-file <file>`, or pipe the text into `asterism "
+                  "assistant handoff write --body-file -`. %s Tell the user in one sentence that a new session "
+                  "takes over next. Then end the turn." % (pct, cfg["retire_pct"], NOTE_ASKS)})
+        else:
             _out({"decision": "block", "reason":
                   "Context usage is about %s%%, which reaches the %s%% threshold. Claude Code compacts on its own "
                   "near the limit, and the session after a compaction or /clear picks up from the handoff note, "
-                  "so write that note now: `asterism assistant handoff write --body-file <file>`. Include the "
-                  "user's current goal, mail that was sent and not answered yet, and the next steps. Then this "
-                  "turn can end." % (pct, cfg["retire_pct"])})
+                  "so write that note now: `asterism assistant handoff write --body-file <file>`. %s Then this "
+                  "turn can end." % (pct, cfg["retire_pct"], NOTE_ASKS)})
         return 0
-    if close:
-        launchers.schedule_close(root, sid, close_id)     # outside the lock: the close ends with a delivery pass
+    if background and not assistant.held_back(cfg, rec):
+        hid = assistant.handover_begin(root, sid, "limit", "context usage %s%%" % pct)
+        if hid:
+            assistant.handover_schedule(root, sid, hid)
     return 0
 
 
@@ -283,11 +425,19 @@ def wait_mail(root, data) -> int:
     """The in-session monitor (an asyncRewake hook): watch for mail assigned to this session, claim it and
     wake the session with exit code 2."""
     sid, position, rec = _identify(root, data)
+    me = int(os.environ.get("CLAUDE_PID") or os.getppid())
     deadline = time.time() + REGISTRATION_WAIT_SECONDS
-    while not rec and sid and time.time() < deadline:
+
+    def registered(r):
+        """Whether session-start has registered this very process: the record is there, and it is not the
+        one a stopped process left behind."""
+        return bool(r) and (r.get("state") not in ("closed", "starting") or r.get("pid") == me)
+    while not registered(rec) and sid and time.time() < deadline:
         # At SessionStart this hook runs beside session-start, which registers the session (a background
-        # session only gets its place in the registry there). Give it a moment instead of leaving the
-        # session without a waiter until its first turn ends.
+        # session only gets its place in the registry there, and a session that was stopped and is back is
+        # still `closed` until then). Give it a moment instead of leaving the session without a waiter
+        # until its first turn ends. In version 0.5.0 a session that was restarted without a prompt, by
+        # `claude attach` for one, had no waiter at all (docs/design.md 9.3).
         time.sleep(0.2)
         sid, position, rec = _identify(root, data)
     if not rec:
@@ -376,7 +526,14 @@ def session_end(root, data) -> int:
         fields["state"] = "closed"
     if reason != "clear":
         fields["pid"] = None                      # the process ends, or goes on with another session (/resume)
-    registry.set_fields(root, sid, **fields)
+    rec = registry.set_fields(root, sid, **fields) or rec
+    if reason not in ("clear", "resume", "logout"):
+        # An assistant the user opened ends, its terminal was closed for one, and work is still pending: it
+        # goes on as a background session by itself. The hook has to return at once (SessionEnd hooks share
+        # 1.5 seconds), so a detached process does it once this process has gone.
+        hid = assistant.continue_if_pending(root, rec, "its process ended (%s)" % reason)
+        if hid:
+            assistant.handover_schedule(root, sid, hid, delay=1.0)
     return 0
 
 

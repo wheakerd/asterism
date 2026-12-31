@@ -11,7 +11,7 @@ description: Automatic session retirement - a session whose context usage reache
 - A retiring session finishes the tasks it holds (a compaction in the middle of a task is acceptable) but takes no new ones.
 - Once all its tasks are replied to, the session **retires** and is closed. A retired session is never resumed.
 - Nobody replaces it at that moment. The courier creates a new session the next time the position gets a task.
-- The assistant does not retire. It is the session the user is talking to; at the limit Claude Code compacts it, and the handoff note is put back. See `asterism-assistant`.
+- The assistant does not retire like a position session: the user talks to it, so its position stays held. As a background session it writes a handoff note at the limit and a new background session takes the position over; in a terminal the user opened, Claude Code compacts it and the handoff note is put back. See `asterism-assistant`.
 
 ## Sessions that are not retired
 

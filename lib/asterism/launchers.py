@@ -4,7 +4,8 @@
   orca-tab   `orca terminal create`: an interactive session in a new Orca tab
   tmux       a new tmux window
 
-`current` is a session the user opened (the assistant). Scripts neither spawn, close nor wake it.
+`current` is a session the user opened (the assistant). Scripts neither spawn nor close it, and they wake it
+only through an Orca terminal that is certainly its own (terminal_is_own).
 Nothing in this module types keystrokes into a terminal.
 
 What Claude Code 2.1.352 was measured to do, and what this module does about it (docs/design.md 4.2, 9):
@@ -20,6 +21,8 @@ What Claude Code 2.1.352 was measured to do, and what this module does about it 
     close is scheduled is `closing`, which nothing resumes (docs/design.md 3.5).
   - A background session's processes take their environment from Claude Code's background daemon. Nothing
     here trusts an Orca marker found in such an environment.
+  - A session the user opened has no saved options. Made into a background session, it is given the flags
+    again: as a copy while it still runs (`--fork-session`), in place once its process has gone (9.3).
 
 Nobody has to step in for a position session to start (docs/design.md 3.7): a failed start is tried again
 for as long as mail waits, a launcher that cannot start sessions here is stood in for by `claude-bg`, and a
@@ -44,6 +47,7 @@ RETRY_CAP_SECONDS = 3600          # the wait between two tries never grows beyon
 NEVER_STARTED_SECONDS = 120       # how long a spawned session may take to show up
 CLOSE_GRACE_SECONDS = 30          # how long a scheduled close may be overdue before `hr sync` does it
 STOP_WAIT_SECONDS = 10            # how long a session that was just stopped may take to leave the listing
+TRUST_WAIT_SECONDS = 15           # how long a session started through the trust dialog may take to be listed
 
 # Why a start failed. The first four are conditions of the environment: somebody has to act, and they are
 # not problems in Asterism itself, so no report is recorded for them (docs/design.md 3.7).
@@ -159,24 +163,29 @@ def session_name(position: str, token: str) -> str:
     return "%s-%s" % (position, token[:8])
 
 
-def claude_argv(root, pos, token: str, prompt: str, background: bool, resume=None, cfg=None, launcher=None):
+def claude_argv(root, pos, token: str, prompt: str, background: bool, resume=None, cfg=None, launcher=None,
+                carry=None):
     """The claude command line. token is the spawn token; resume is the ID of the session to continue.
 
     An interactive session takes the token as its session ID (`--session-id`), which Claude Code accepts
     there. A background session gets no `--session-id`, because `--bg` ignores it, and no flag at all on
-    resume, because any flag makes Claude Code start a copy under a new ID."""
+    resume, because any flag makes Claude Code start a copy under a new ID.
+
+    carry is for a background session made from a session the user opened, which has no saved options, so
+    the flags are given: "fork" asks for a copy of a session that still runs (`--fork-session`), and "flags"
+    continues a session whose process has gone (docs/design.md 5.4, 5.5)."""
     cfg = cfg or core.load_config(root)
     settings = build_settings(root, pos.name, token, launcher or ("claude-bg" if background else None))
     argv = [core.tool("claude")] + (["--bg"] if background else [])
     if resume:
-        argv += ["--resume", resume]
-    else:
-        if not background:
-            argv += ["--session-id", token]
+        argv += ["--resume", resume] + (["--fork-session"] if carry == "fork" else [])
+    elif not background:
+        argv += ["--session-id", token]
+    if not resume or carry:
         argv += ["--name", session_name(pos.name, token)]
         if pos.model:
             argv += ["--model", pos.model]
-    if not (resume and background):
+    if not (resume and background) or carry:
         argv += ["--plugin-dir", str(core.PACKAGE_ROOT), "--settings", str(settings)]
         if pos.mode:
             argv += ["--permission-mode", pos.mode]
@@ -206,19 +215,39 @@ def _find_handle(obj):
     return None
 
 
-def _run(root, pos, token: str, prompt: str, launcher: str, resume=None) -> dict:
+def run_bg(root, pos, token: str, prompt: str, resume=None, carry=None, terminal=False) -> dict:
+    """Run `claude --bg`. Returns {"ok", "handle", "detail", "rc", "copy"}: rc is the exit code, handle the
+    short ID Claude Code printed, copy the short ID of a copy it said it started.
+
+    With terminal, the command gets this process's terminal instead of pipes. That is for a workspace that
+    was never trusted: from a terminal Claude Code shows its trust dialog and starts the session once the
+    user accepts, and where no dialog can appear it refuses [docs: agent-view]. What it prints goes to the
+    user then, so there is no short ID to read; the session is found by its name."""
+    argv = claude_argv(root, pos, token, prompt, True, resume, carry=carry)
+    if terminal:
+        try:
+            rc = subprocess.call([str(a) for a in argv], cwd=str(root))
+        except FileNotFoundError:
+            rc = 127
+        except KeyboardInterrupt:
+            rc = 130
+        return {"ok": rc == 0, "handle": None, "detail": "", "rc": rc, "copy": None}
+    rc, out, err = core.run_cmd(argv, cwd=root, timeout=120)
+    text = out + err
+    short = re.search(r"backgrounded\s*\S?\s*([0-9a-f]{6,})", text)
+    copy = re.search(r"started a copy as\s+([0-9a-f]{6,})", text)
+    return {"ok": rc == 0, "handle": short.group(1) if short else None, "detail": text.strip(), "rc": rc,
+            "copy": copy.group(1) if copy and rc == 0 else None}
+
+
+def _run(root, pos, token: str, prompt: str, launcher: str, resume=None, terminal=False) -> dict:
     """Run the launcher's command. Returns {"ok", "handle", "detail", "rc", "copy"}: rc is the exit code of
     the external command (None when none was run), copy the short ID of a copy Claude Code said it started."""
     if launcher not in NAMES:
         return {"ok": False, "handle": None, "rc": None, "copy": None,
                 "detail": "This launcher cannot be started by a script: %s" % launcher}
     if launcher == "claude-bg":
-        rc, out, err = core.run_cmd(claude_argv(root, pos, token, prompt, True, resume), cwd=root, timeout=120)
-        text = out + err
-        short = re.search(r"backgrounded\s*\S?\s*([0-9a-f]{6,})", text)
-        copy = re.search(r"started a copy as\s+([0-9a-f]{6,})", text)
-        return {"ok": rc == 0, "handle": short.group(1) if short else None, "detail": text.strip(), "rc": rc,
-                "copy": copy.group(1) if copy and rc == 0 else None}
+        return run_bg(root, pos, token, prompt, resume, terminal=terminal)
     base = claude_argv(root, pos, token, prompt, False, resume, launcher=launcher)
     if launcher == "orca-tab":
         argv = [core.tool("orca"), "terminal", "create", "--worktree", "path:%s" % root,
@@ -421,23 +450,42 @@ def running(sid: str, settle=0.0) -> bool:
         time.sleep(0.5)
 
 
-def _spawn_with(root, pos, prompt: str, launcher: str, activity: str) -> dict:
+def _spawn_with(root, pos, prompt: str, launcher: str, activity: str, terminal=False) -> dict:
     """One try with one launcher. A try that fails leaves nothing behind: no registry entry and no settings
-    file."""
+    file. With terminal, `claude --bg` gets the user's terminal, for the trust dialog (run_bg)."""
     if launcher not in NAMES:
         return _failure(root, pos, launcher, False, _run(root, pos, "", prompt, launcher))
     token = str(uuid.uuid4())
     registry.register(root, token, pos.name, state="starting", activity=activity, launcher=launcher,
                       pending=True, spawn=token, settings=str(settings_path(root, token)))
-    run = _run(root, pos, token, prompt, launcher)
+    run = _run(root, pos, token, prompt, launcher, terminal=terminal)
+    row = None
+    if run["ok"] and terminal:
+        # Nothing could be read from the command. A session that started is listed under the name it was
+        # given, or has registered itself by now; when neither happens the dialog was declined.
+        deadline = time.time() + TRUST_WAIT_SECONDS
+        while True:
+            row = locate(agents().values(), None, session_name(pos.name, token))
+            if row or not (registry.get(root, token) or {}).get("pending") or time.time() >= deadline:
+                break
+            time.sleep(0.5)
+        if not row and (registry.get(root, token) or {}).get("pending"):
+            run = dict(run, ok=False, detail="no session was started")
     if not run["ok"]:
         registry.remove(root, token)
         core.unlink(settings_path(root, token))
+        if terminal:
+            # The user was asked and no session started: they declined the dialog (`claude --bg` then exits
+            # with 1, measured) or left it. That is their choice, not a problem in Asterism: nothing is
+            # recorded, and the workspace is as untrusted as before.
+            return {"ok": False, "session": None, "launcher": launcher, "handle": None, "rc": run["rc"],
+                    "detail": run["detail"] or "the trust dialog was not accepted", "cause": "workspace-not-trusted",
+                    "advice": advice(root, pos.name, launcher, "workspace-not-trusted")}
         return _failure(root, pos, launcher, False, run)
     if run["handle"]:
         registry.set_fields(root, token, handle=run["handle"])
     if launcher == "claude-bg":                  # its real ID, if Claude Code lists the session already
-        row = locate(agents().values(), run["handle"], session_name(pos.name, token))
+        row = row or locate(agents().values(), run["handle"], session_name(pos.name, token))
         if row:
             registry.adopt(root, token, row["sessionId"], pid=row.get("pid"), kind="background",
                            handle=row.get("id") or run["handle"])
@@ -471,7 +519,7 @@ def _note_fallback(root, position: str, launcher: str, used: str, cause: str) ->
         pass
 
 
-def spawn(root, pos, prompt: str, launcher=None, activity="busy", cfg=None, count=None) -> dict:
+def spawn(root, pos, prompt: str, launcher=None, activity="busy", cfg=None, count=None, terminal=False) -> dict:
     """Spawn a new session of a position. Returns {"ok", "session", "launcher", "handle", "detail", "cause",
     "advice"}. "session" is the session's key in the registry: its real ID when that is known already,
     otherwise its spawn token, which adopt() replaces later; registry.claim_mail takes either.
@@ -491,7 +539,7 @@ def spawn(root, pos, prompt: str, launcher=None, activity="busy", cfg=None, coun
     chosen = launcher is None
     count = chosen if count is None else count
     launcher = launcher or choose(root, pos, cfg)
-    res = _spawn_with(root, pos, prompt, launcher, activity)
+    res = _spawn_with(root, pos, prompt, launcher, activity, terminal=terminal)
     if chosen and res["ok"]:
         if registry.fallback_clear(root, launcher):
             registry.journal(root, "launcher-fallback-ended", launcher=launcher, position=pos.name)
@@ -685,20 +733,68 @@ def close(root, session: dict):
     return rc == 0, (out + err).strip()
 
 
+def terminal_is_own(session: dict):
+    """Whether the Orca terminal on record for a session the user opened is still that session's own, checked
+    right before anything is sent to it. Returns (ok, why not).
+
+    The handle was taken at the session's SessionStart, where core.own_orca_terminal proved it. Since then
+    the session may have ended, moved to the background, or left the terminal to another program. So the
+    process on record has to be alive, be `claude`, sit on the same terminal and still carry the handle,
+    and not be a background session; and Orca has to list the terminal as connected, with a Claude agent
+    in it (`orca terminal show`, read-only)."""
+    handle, pid = session.get("orca_handle"), session.get("pid")
+    if not handle or not pid:
+        return False, "no terminal of its own on record"
+    st, env = core.PROCS.stat(pid), core.PROCS.env(pid)
+    if not st or not core.pid_alive(pid):
+        return False, "its process is gone"
+    if st["comm"] != "claude" or st["tty"] != session.get("orca_tty") or env is None \
+            or env.get("ORCA_TERMINAL_HANDLE") != handle or env.get("CLAUDE_JOB_DIR"):
+        return False, "the process on record is no longer that session in that terminal"
+    rc, out, _ = core.run_cmd([core.tool("orca"), "terminal", "show", "--terminal", handle, "--json"], timeout=30)
+    try:
+        term = (json.loads(out).get("result") or {}).get("terminal") or {} if rc == 0 else {}
+    except (ValueError, AttributeError):
+        term = {}
+    if term.get("handle") != handle or not term.get("connected") or term.get("orphaned"):
+        return False, "Orca does not list the terminal as connected"
+    if term.get("agentIdentity") != "claude":
+        return False, "Orca does not see a Claude session in the terminal"
+    return True, None
+
+
 def wake(root, pos, session: dict, text: str):
     """Wake an idle session that has no mail waiter. Returns (ok, new handle or None).
 
     A session in a tab that the orca-tab launcher created gets `orca orchestration send`, which is how Orca
     wants agents to message each other. The handle is the one `orca terminal create` returned to that
-    launcher; a handle from the environment is never used, and a session the user opened is never woken by
-    a script. Background and tmux sessions are stopped and then resumed with the text as the prompt, except
-    the assistant: it is the session the user talks to, also when `asterism assistant start` made it a
-    background session, and it is never stopped under them. The resume waits until Claude Code no longer
-    lists the stopped session with a process; while it does, nothing is resumed.
+    launcher. Background and tmux sessions are stopped and then resumed with the text as the prompt. The
+    resume waits until Claude Code no longer lists the stopped session with a process; while it does,
+    nothing is resumed.
+
+    The assistant (docs/design.md 3.3):
+
+      - as a background session it is woken the same way, by a stop and a resume without flags. It is marked
+        `waking` before the stop, so that `asterism assistant start`, whose `claude attach` returns at the
+        stop, knows to wait and attach again instead of taking it for the user leaving. A session that is
+        handing the position over is left alone.
+      - as a session the user opened in an Orca terminal it gets `orca orchestration send` to that terminal,
+        but only with a handle that is certainly its own: proved at its SessionStart, never taken from a
+        background session's environment, and checked again here (terminal_is_own).
+      - in any other terminal it is not woken by a script. Its mail waits for its waiter or the next prompt.
     """
-    launcher, handle = session.get("launcher"), session.get("handle") or ""
-    if pos.name == core.ASSISTANT:
+    launcher, handle, sid = session.get("launcher"), session.get("handle") or "", session["id"]
+    own = pos.name == core.ASSISTANT
+    if own and (session.get("handover") or launcher not in ("claude-bg", "current")):
         return False, None
+    if own and launcher == "current":
+        ok, why = terminal_is_own(session)
+        if not ok:
+            if session.get("orca_handle"):       # it stopped being true: never try that handle again
+                registry.set_fields(root, sid, orca_handle=None, orca_tty=None)
+                registry.journal(root, "terminal-dropped", session=sid, why=why)
+            return False, None
+        launcher, handle = "orca-tab", session["orca_handle"]
     if launcher == "orca-tab":
         if not handle:
             return False, None
@@ -710,15 +806,25 @@ def wake(root, pos, session: dict, text: str):
     if launcher in ("claude-bg", "tmux"):
         if held(root, pos.name):
             return False, None                   # a resume would not be tried now: leave the session running
-        stopped, _ = close(root, session)
-        if not stopped and core.pid_alive(session.get("pid")):
-            return False, None                   # still running: a resume now would make Claude Code start a copy
-        res = resume(root, pos, session, text, settle=STOP_WAIT_SECONDS)
-        if res.get("cause") == STILL_RUNNING:
-            return False, None                   # it did not stop: it stays live, and the next pass tries again
-        if not res["ok"]:
-            registry.closed(root, session["id"], "stopped to be woken, and the resume failed")
-        return res["ok"], None                   # resume() has recorded the handle where it belongs
+        if own:
+            registry.set_fields(root, sid, waking=core.now_ts())
+        ok = False
+        try:
+            stopped, _ = close(root, session)
+            if not stopped and core.pid_alive(session.get("pid")):
+                return False, None               # still running: a resume now would make Claude Code start a copy
+            if own:                              # it was stopped: whoever is attached is carried over
+                registry.change(root, sid, lambda s: s.update(wakes=int(s.get("wakes") or 0) + 1))
+            res = resume(root, pos, session, text, settle=STOP_WAIT_SECONDS)
+            if res.get("cause") == STILL_RUNNING:
+                return False, None               # it did not stop: it stays live, and the next pass tries again
+            if not res["ok"]:
+                registry.closed(root, sid, "stopped to be woken, and the resume failed")
+            ok = res["ok"]
+            return ok, None                      # resume() has recorded the handle where it belongs
+        finally:
+            if own and not ok:                   # on success its SessionStart clears the mark
+                registry.set_fields(root, sid, waking=None)
     return False, None
 
 

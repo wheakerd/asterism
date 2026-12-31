@@ -75,7 +75,11 @@ def _current(data, key):
     seen = set()
     while sid in by_id and by_id[sid].get("successor") and sid not in seen:
         seen.add(sid)
-        sid = by_id[sid]["successor"]
+        nxt = by_id[sid]["successor"]
+        nxt = data["spawns"].get(nxt, nxt)       # a successor named by its spawn token has its real ID by now
+        if nxt not in by_id:
+            break                                # a successor that is gone: the last one known holds the place
+        sid = nxt
     return by_id.get(sid)
 
 
@@ -127,6 +131,20 @@ def set_fields(root, sid, **fields):
         s["updated"] = core.iso()
         return dict(s)
     return update(root, fn)
+
+
+def change(root, sid, fn):
+    """Change one session under the registry lock: fn(record) decides and changes the record in place.
+    Returns what fn returns, or None when the registry does not know the session. For a check and a change
+    that have to be one step, such as a handover that is called off when a prompt reaches the session."""
+    def step(data):
+        s = data["sessions"].get(sid) or data["sessions"].get(data["spawns"].get(sid))
+        if s is None:
+            return None
+        out = fn(s)
+        s["updated"] = core.iso()
+        return out
+    return update(root, step)
 
 
 def caller(root, env=None, follow=False):
@@ -215,6 +233,58 @@ def adopt(root, token, sid, pid=None, reason="replaced", **fields):
         journal(root, "adopt", session=sid, position=rec.get("position"), spawn=token, how=how,
                 launcher=rec.get("launcher"), **({"successor_of": rec["successor_of"]} if how == "succeeded" else {}))
     return rec, how
+
+
+def absorb(root, token, sid, **fields):
+    """The session that was to take over from `sid` under spawn `token` turned out to be `sid` itself: Claude
+    Code continued an ended session in place, as a background session. The entry of the spawn goes, `sid`
+    runs the spawn from now on, and the mail that had moved to the token comes back. Returns the record, or
+    None when there is no such pending takeover."""
+    def fn(data):
+        by_id = data["sessions"]
+        ent, s = by_id.get(token), by_id.get(sid)
+        if s is None or ent is None or not ent.get("pending") or ent.get("takes_over") != sid:
+            return None
+        del by_id[token]
+        data["spawns"][token] = sid
+        s.update(spawn=token, settings=ent.get("settings"), launcher=ent.get("launcher"),
+                 handle=ent.get("handle"), successor=None, pending=False)
+        s.update(fields)
+        s["updated"] = core.iso()
+        mailbox.repoint(root, s["position"], token, sid)
+        return dict(s)
+    rec = update(root, fn)
+    if rec:
+        journal(root, "adopt", session=sid, position=rec.get("position"), spawn=token, how="in place",
+                launcher=rec.get("launcher"))
+    return rec
+
+
+def supersede(root, old, new, reason: str, **fields):
+    """Session `new` holds the place of session `old` from now on, which did not run a spawn of its own: an
+    assistant the user opened that became a background session, or an assistant that handed over at the
+    context limit. `old` is retired with a pointer to `new`, and the position's mail that it claimed or was
+    assigned moves to `new`, under the lock claim_mail takes. Either may be named by a spawn token. Returns
+    the record of `new`, or None when one of the two is unknown or they are the same session."""
+    def fn(data):
+        by_id = data["sessions"]
+        a = by_id.get(data["spawns"].get(old, old))
+        b = by_id.get(data["spawns"].get(new, new))
+        if a is None or b is None or a["id"] == b["id"]:
+            return None
+        if a.get("state") != "retired":
+            a.update(state="retired", retiring=True, retire_reason=reason, activity="idle")
+        a.update(successor=b["id"], handover=None, updated=core.iso())
+        b.update(successor_of=a["id"], stationed=b.get("stationed") or a.get("stationed", False),
+                 updated=core.iso())
+        b.update(fields)
+        mailbox.repoint(root, b["position"], a["id"], b["id"])
+        return dict(b)
+    rec = update(root, fn)
+    if rec:
+        journal(root, "supersede", session=rec["id"], position=rec.get("position"), successor_of=rec["successor_of"],
+                reason=reason)
+    return rec
 
 
 def claim_mail(root, mail: dict, key):
