@@ -14,7 +14,7 @@
 | 【文档】 | Claude Code 官方文档 `code.claude.com/docs`（2026-12-29 查阅）或命令的 `--help` 原文 |
 | 【未核实】 | 文档没写清，或者要拉起真实会话才能确认。开发期间没有拉起过真实会话，这些路径只用替身测过 |
 
-凡是“会话真的被拉起、被唤醒、被关闭之后的表现”，一律属于【未核实】，清单见第 9 节。
+“会话真的被拉起、被唤醒、被关闭之后的表现”已于 2026-12-31 用真实会话验证过；结果、发现的缺陷和仍未核实的部分见第 9 节。
 
 ## 1. 总体设计
 
@@ -280,28 +280,51 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | 安装方式 | `claude --plugin-dir <路径>` 按会话加载 | 不需要安装任何东西。`--plugin-dir` 在 `/bg` 时会带过去【文档】，脚本拉起岗位会话时也传这个参数 |
 | 测试 | 标准库 `unittest`，`claude`、`orca`、`tmux`、`gh` 用假的可执行文件代替 | 不拉起任何真实会话，也不提交任何 Issue |
 
-## 9. 未核实清单
+## 9. 真实会话验证结果
 
-下面这些都要真实会话才能验证。开发期间没有拉起过真实会话，只用替身测了“脚本发出了正确的命令、状态流转正确”。`asterism doctor`（第 12 节）检查的是动手验证它们的前提条件是否齐备；它不验证其中任何一项。
+2026-12-30 之前只用过替身：测试说明的是脚本发出了正确的命令、状态流转正确，不是 Claude Code 和 Orca 拿到这些命令之后会怎么做。2026-12-31，在开发机上（Fedora 45、Claude Code 2.1.352、Orca 1.4.326、Asterism 0.3.0）用一次性测试项目和真实会话验证了下面这些条目，岗位会话用的是 `claude-haiku-5-5`。开始前先用 `asterism doctor`（第 12 节）检查了前提条件；它本身不验证其中任何一项。【实测】指那次运行中观察到的结果。
 
-1. `claude --bg --session-id <UUID>` 是否接受预先指定的会话 ID。
-2. `--settings` 里的 `env` 是否真的进入后台会话的 hook 和 Bash 环境。实现同时靠预登记的会话 ID 识别岗位，两条路有一条通就行。
-3. `asyncRewake` hook 以退出码 2 唤醒空闲会话的实际表现，以及 `timeout: 3600` 是否被接受。失效时空闲会话收不到信，由“停掉再恢复”或 `orca orchestration send` 兜底，而这两条本身也未核实。
-4. `claude stop` 之后 `claude --resume <会话ID> --bg "<提示>"` 是否在同一 ID 下继续。
-5. `Stop` hook 里起的脱离进程能否在会话被关掉后存活并完成关闭。
-6. `orca terminal create --command` 起的会话是否被 Orca 识别为智能体，`orca orchestration send --to <终端句柄>` 能否唤醒它。
-7. `claude --bg` 的会话进入独立 worktree 之后，`ASTERISM_ROOT` 是否仍然指向主项目。
-8. 压缩后由 `SessionStart`（`compact` 来源）补回的内容对防止任务偏移的实际效果。
-9. exec 形式的 hook 在真实会话里被 Claude Code 调用的表现。校验器接受这种写法，测试也模拟过调用，但没有在真实会话里触发过。
-10. `/bg` 之后会话 ID 是否变化。实现按“可能变”处理：新会话登记为 `assistant` 岗位的又一个会话。
-11. Python 3.9 到 3.11 以及 3.14 上的运行情况。全部测试在 3.12.15、3.13.18 和 3.15.3 上各跑过一遍并通过；其余版本只用 `ast.parse(feature_version=(3, 9))` 做过语法解析。
-12. Orca worker 嵌套层数的具体上限（只影响 1.2 的论证，不影响实现）。
-13. 真实的 `gh issue create --repo ... --title ... --body-file -` 的表现：给了标题和正文时是否什么都不问，没有登录时是否以 4 退出，以及它打印的 URL 的形式。这条命令从没运行过，测试用的是替身（见第 11 节）。
-14. GitHub 怎么渲染 `.github/ISSUE_TEMPLATE/problem-report.yml`，以及 `/issues/new/choose` 显示什么。这个文件能按 YAML 解析【实测】；它没有被推送过，页面也没有打开过。
-15. 起草时会运行的 `claude --version`，在有网络时是否发起网络请求。在只有回环接口的网络命名空间里它能打印版本并以 0 退出【实测】；开发机没有装 `strace`，所以平常的情况没有跟踪过。
-16. 11.2 里的那些智能体标志是否出现在每一种会话的环境里（后台会话、其他版本的 Claude Code），以及进程名是否一直是 `claude`。只在 Orca 里 2.1.352 的一个交互会话中实测过。
-17. 关于已记录问题的那一行提示在真实会话里是否到得了用户面前：命令或 hook 失败时的标准错误，以及 `assistant` 的岗位说明。
-18. `asterism doctor` 读到的东西在 Asterism 拉起的会话里是否仍然成立。它看到的是自己所在 shell 的 `PATH`、`ORCA_CLI_COMMAND` 和 Orca 的那些标志；后台会话，或者开在 Orca 新标签页里的会话看到的是什么，没有观察过（见第 12 节）。
+| # | 问题 | 结果 |
+| --- | --- | --- |
+| 1 | `claude --bg --session-id <UUID>` 是否接受事先选定的会话 ID？ | **不接受**【实测】。Claude Code 打印 `warning: --bg manages the session id; ignoring --session-id`，自己分配 ID，`claude agents --json` 报告的是这个 ID。交互会话（`claude --session-id`，不带 `--bg`）会沿用选定的 ID。见 D1。 |
+| 2 | `--settings` 里的 `env` 能否到达 hook 和 Bash 工具？ | 能【实测】：两处都有 `ASTERISM_ROOT`、`ASTERISM_POSITION`、`ASTERISM_SESSION`。后台会话里的 `ASTERISM_SESSION` 是第 1 条里被忽略的那个预选 ID。 |
+| 3 | 以退出码 2 结束的 `asyncRewake` hook 能否唤醒空闲会话，`timeout: 3600` 是否被接受？ | 对后台会话成立【实测】：信件到达约一秒后被唤醒；等待进程在空闲 645 秒后仍然存活。交互会话里没有试，也没有等满 `wait_max_seconds`。 |
+| 4 | `claude stop` 之后用 `claude --resume <ID> --bg "<提示>"` 是否沿用同一个 ID？ | **按 Asterism 传的参数不成立**【实测】。带着 `--plugin-dir` 和 `--settings` 时，Claude Code 会另起一个新 ID 的副本（`the flags you passed started a copy`）；不带参数时才沿用原会话和它保存的选项。见 D4。 |
+| 5 | `Stop` hook 里启动的分离进程能否活过会话本身并完成关闭？ | 能【实测】，Orca 标签页成立，登记正确的后台会话也成立。 |
+| 6 | 用 `orca terminal create --command` 启动的会话，Orca 是否认作智能体，`orca orchestration send --to <句柄>` 能否唤醒它？ | 能【实测】：Orca 报告 `agentIdentity: claude`，会话执行了 Orca 键入的检查命令并确认了信件。前提是项目必须是 Orca 已知的工作区，否则会得到 `selector_not_found`（D7）。被唤醒的会话要运行 `orca-ide orchestration check`，而 `Bash(asterism *)` 不放行这条命令。 |
+| 7 | 后台会话进入自己的 worktree 之后，`ASTERISM_ROOT` 是否仍指向主项目？ | 是【实测】。会话的转录文件随之搬走，所以 `SessionStart` 时登记的转录路径会过期（用量是按 hook 输入里的路径算的，不受影响）。 |
+| 8 | `SessionStart`（source 为 `compact`）能否重新注入岗位上下文？ | 机制成立【实测】：`/compact` 之后 `PreCompact` hook 运行了，完整的岗位说明作为附加上下文送达。防止任务跑偏的效果没有评估。 |
+| 9 | exec 形式的 hook 在真实会话里表现如何？ | 符合预期【实测】：七条 hook 命令全部以 `claude` 为直接父进程运行，中间没有 shell。 |
+| 10 | `/bg` 之后会话 ID 会不会变？ | 没有测试：需要用户亲手键入 `/bg`。 |
+| 11 | Python 3.9 到 3.11 和 3.14 | 没有运行；全部测试在 3.12、3.13、3.15 上跑过，其余只做了语法检查。 |
+| 12 | Orca worker 嵌套的上限 | 没有测试。它只影响 1.2 里的论证。 |
+| 13 | 真实的 `gh issue create --repo ... --title ... --body-file -` 会怎样 | 没有运行：那会在公开仓库里真的提一个 Issue。 |
+| 14 | GitHub 怎么显示 `.github/ISSUE_TEMPLATE/problem-report.yml` | 符合设计【实测，2026-12-30】：选择页列出 "Problem report"；表单显示提醒、必填的报告栏和确认框，以及可选的描述。 |
+| 15 | `claude --version` 会不会发起网络请求？ | 没有跟踪；本机没有 `strace`。 |
+| 16 | 11.2 里的智能体标志是否出现在每一种会话里，进程名是否是 `claude`？ | 后台会话和 Orca 标签页里的交互会话都成立【实测】：Bash 工具和 hook 里都有 `CLAUDECODE`、`CLAUDE_CODE_ENTRYPOINT`、`CLAUDE_PID`、`CLAUDE_CODE_SESSION_ID`；`CLAUDE_JOB_DIR` 只在后台会话里有；`CLAUDE_PLUGIN_ROOT` 和 `CLAUDE_PROJECT_DIR` 只在 hook 里有；进程名是 `claude`。tmux 里的会话和其他版本没有试。 |
+| 17 | 关于已记录问题的提示能否到达用户？ | 能【实测】。岗位说明里的那一行能到达模型；失败命令的标准错误能到达模型；失败 hook 的标准错误显示在用户界面上。 |
+| 18 | `asterism doctor` 读到的东西在拉起的会话里是否成立？ | 部分不成立【实测】。后台会话的环境来自 Claude Code 的后台守护进程，而不是运行 `claude --bg` 的那个 shell。在开发机上，每个后台会话带的都是另一个无关 Orca 终端的 `ORCA_TERMINAL_HANDLE` 和 `ORCA_WORKTREE_ID`（D2、D5）。 |
+
+所有测试会话都运行在 `auto` 权限模式下，这是这台机器的默认设置。整个过程没有出现过权限提示，所以分不清 `asterism` 命令是被 `Bash(asterism *)` 放行的还是被 auto 模式放行的，出现权限提示时的表现仍未核实。
+
+### 9.1 发现的缺陷
+
+下面这些是那次运行中发现的，还没有修复。位置以 0.3.0 版为准。
+
+| # | 缺陷 | 位置 |
+| --- | --- | --- |
+| D1 | 后台会话的预选 ID 被忽略（第 1 条）。它的登记和它认领的信件都停在一个不存在的 ID 上，真实会话没法确认，也没法答复任务。 | `launchers.py`（`--session-id`）；`courier.py`、`cli.py`、`assistant.py`（先登记再认领）；`mailbox.py` |
+| D2 | 真实的后台会话通过 `ASTERISM_POSITION` 把自己登记成用户打开的会话（`launcher: current`），并取了环境里的 `ORCA_TERMINAL_HANDLE`，而那个句柄属于另一个 Orca 终端。 | `hooks.py`（`session_start`） |
+| D3 | 这样的会话永远不会被脚本关闭（`a session the user opened is not closed by scripts`）：进程还在跑，登记表却写着 `closed`。唤醒它时会把 `orca orchestration send` 发给那个别人的终端（读代码得出，没有触发）。 | `launchers.py`（`close`、`wake`） |
+| D4 | 恢复时又带上了 `--plugin-dir` 和 `--settings`，于是 Claude Code 另起一个新 ID 的副本（第 4 条）。`claude stop` 之后的唤醒和关闭之后的恢复都受影响。 | `launchers.py`（`claude_argv`） |
+| D5 | 在后台会话里，`auto` 启动器会判成 `orca-tab`，因为继承来的 Orca 标志总是存在（读代码得出）。 | `launchers.py`（`choose`） |
+| D6 | 工作区从没被信任过时，`claude --bg` 会直接拒绝（`Workspace not trusted. Run claude in <dir> once and accept the trust prompt, then retry.`），`doctor` 却报告就绪。 | `doctor.py` |
+| D7 | `orca-tab` 启动器要求项目是 Orca 已知的工作区（否则 `selector_not_found`），`doctor` 没有指出这一点。 | `launchers.py`（`orca-tab`）、`doctor.py` |
+| D8 | 因为环境原因（工作区未信任、Orca 不认识这个工作区）派生失败时，会被记成 Asterism 自身的问题。 | `launchers.py` |
+| D9 | 每次派生失败都会留下一条 `retired` 登记，信件仍留在 new 里，之后的投递会反复重试（重试是读代码得出的）。 | `courier.py` |
+| D10 | `hr sync` 把 `claude agents` 的 `blocked` 状态一律当成卡在权限提示上；实测中回合结束时说"做不下去"的会话也是 `blocked`，并没有权限提示（误报是读代码得出的）。 | `hr.py` |
+
+另外观察到、且符合设计的一点：回合正常结束时，交付给该会话的信件会自动确认，即使会话被告知不要确认。
 
 ## 10. 没有实现的部分
 
@@ -549,7 +572,7 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 - Claude Code 是否已登录，`claude --bg` 在这台机器上是否可用；
 - Orca 应用是否在运行，`gh` 是否已登录；
-- Asterism 拉起的会话所处的环境。`PATH`、`ORCA_CLI_COMMAND` 和 Orca 的那些标志读的是 `doctor` 所在 shell 的值；后台会话看到的可能是别的值【未核实，第 9 节第 18 条】。
+- Asterism 拉起的会话所处的环境。`PATH`、`ORCA_CLI_COMMAND` 和 Orca 的那些标志读的是 `doctor` 所在 shell 的值；后台会话看到的是别的值【实测，第 9 节第 18 条】。
 
 ### 12.6 入口
 

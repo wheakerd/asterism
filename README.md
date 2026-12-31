@@ -62,7 +62,7 @@ assets/                   project icon: asterism-mark.svg, and asterism-icon.png
 .claude-plugin/           plugin.json (the plugin manifest) and marketplace.json (this repository as a marketplace)
 .github/                  the issue form for filing a problem report by hand (ISSUE_TEMPLATE/); for repository upkeep only,
                           the daily Record star history workflow and its script, and the social preview image
-docs/design.md            design notes: trade-offs, inference orders, what is unverified
+docs/design.md            design notes: trade-offs, inference orders, real-session results
                           (Chinese version: docs/design.zh-CN.md)
 ```
 
@@ -128,7 +128,7 @@ Every check ends as `ready`, `missing` or `warning`, with what was observed and,
 
 The Orca CLI is what `ORCA_CLI_COMMAND` names (Orca sets that variable in its own terminals), otherwise `orca-ide` on `PATH`. Asterism never runs the bare name `orca`: on Linux that is also GNOME's screen reader, which starts speaking when it is run. `doctor` resolves the Orca CLI the same way and executes no candidate; it reports when `orca-ide` is missing, or when the command found is the screen reader.
 
-Ready is about prerequisites. It does not say that a real session behaves as designed; that list is in section 9 of [docs/design.md](docs/design.md), and every check is listed in section 12.
+Ready is about prerequisites. It does not say that a real session behaves as designed; the real-session results are in section 9 of [docs/design.md](docs/design.md), and every check is listed in section 12.
 
 Then open the assistant session in the project:
 
@@ -236,7 +236,7 @@ In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs
 
 ## Known limitations
 
-- What real sessions do after being spawned, woken or closed has not been verified on a real machine. The tests cover that the scripts issue the right commands and that state moves correctly. The list is in section 9 of [docs/design.md](docs/design.md).
+- On Claude Code 2.1.352, position sessions started with the `claude-bg` launcher cannot finish a task yet: Claude Code ignores the session ID Asterism picks for a background session, and resuming one with flags starts a copy under a new ID. The real-session results of 2026-12-31 and the list of defects are in section 9 of [docs/design.md](docs/design.md).
 - A session cannot run `/bg` or `/clear` itself; the user has to type them.
 - `asterism issue send` has only run against a stub of `gh`. No real issue was filed during development, and the issue form was never rendered by GitHub.
 - Claude Code is the only supported session runtime.

@@ -62,7 +62,7 @@ assets/                   项目图标：asterism-mark.svg，以及插件清单�
 .claude-plugin/           plugin.json（插件清单）和 marketplace.json（把本仓库作为插件市场）
 .github/                  手动提交问题报告用的 issue 表单（ISSUE_TEMPLATE/）；只用于仓库维护的：
                           每天记录 Star 历史的工作流和它的脚本，以及分享链接的预览图
-docs/design.md            设计说明：取舍、推断顺序、未核实清单（中文版是 docs/design.zh-CN.md）
+docs/design.md            设计说明：取舍、推断顺序、真实会话验证结果（中文版是 docs/design.zh-CN.md）
 ```
 
 ## 安装
@@ -127,7 +127,7 @@ asterism doctor --json                     # 同一份报告，给脚本用
 
 Orca CLI 指的是 `ORCA_CLI_COMMAND` 指向的那个命令（Orca 在它自己的终端里会设置这个变量），没有设置时是 `PATH` 里的 `orca-ide`。Asterism 从不运行裸名字 `orca`：在 Linux 上，它同时也是 GNOME 的屏幕阅读器，一运行就开始朗读。`doctor` 用同样的方式找 Orca CLI，不执行任何候选命令；找不到 `orca-ide`、或者找到的是屏幕阅读器时，它会报告出来。
 
-就绪说的是前提条件，不代表真实会话的表现符合设计；那份清单在 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节，每一项检查列在第 12 节。
+就绪说的是前提条件，不代表真实会话的表现符合设计；真实会话的验证结果在 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节，每一项检查列在第 12 节。
 
 然后在项目里打开 `assistant` 会话：
 
@@ -235,7 +235,7 @@ claude plugin validate "$PWD"   # 校验插件清单（只读，不会启动会�
 
 ## 已知限制
 
-- 真实会话被拉起、唤醒、关闭之后的表现还没有在真机上验证过。测试覆盖的是脚本调用了正确的命令、状态流转正确。清单见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节。
+- 在 Claude Code 2.1.352 上，用 `claude-bg` 启动器拉起的岗位会话目前还完不成任务：Claude Code 会忽略 Asterism 为后台会话预先选定的会话 ID，带着参数恢复后台会话又会另起一个新 ID 的副本。2026-12-31 的真实会话验证结果和缺陷清单见 [docs/design.zh-CN.md](docs/design.zh-CN.md) 第 9 节。
 - 会话不能自己执行 `/bg` 和 `/clear`，这两步需要用户来敲。
 - `asterism issue send` 只对着 `gh` 的替身运行过。开发期间没有提交过真实的 Issue，issue 表单也没有被 GitHub 渲染过。
 - 只支持 Claude Code 作为会话运行时。
