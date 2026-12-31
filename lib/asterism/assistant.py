@@ -6,7 +6,6 @@ Going to the background only uses Claude Code's official routes; nothing types k
 from __future__ import annotations
 
 import os
-import uuid
 
 from . import core, launchers, registry, table as table_mod
 
@@ -26,7 +25,7 @@ def status(env=None) -> dict:
     job = env.get("CLAUDE_JOB_DIR")
     return {"session": env.get("CLAUDE_CODE_SESSION_ID"), "background": bool(job),
             "kind": "background" if job else "interactive", "job_dir": job,
-            "in_orca": bool(env.get("ORCA_TERMINAL_HANDLE"))}
+            "in_orca": core.in_orca(env)}
 
 
 def status_checked(env=None) -> dict:
@@ -71,23 +70,25 @@ def handoff_clear(root, position) -> bool:
 
 def start(root, prompt=None, attach=True, runner=None):
     """Start the assistant as a background session and, optionally, attach to it.
-    Returns (session ID, short ID, detail)."""
+    Returns (session ID or None, short ID, detail). Claude Code assigns the ID of a background session; it
+    is None when `claude agents --json` did not list the session yet, and the session registers under it
+    at its SessionStart."""
     pos = table_mod.load(root).get(core.ASSISTANT)
-    sid = str(uuid.uuid4())
-    registry.register(root, sid, core.ASSISTANT, state="starting", launcher="claude-bg")
-    ok, handle, detail = launchers.start(root, pos, sid, prompt or "", "claude-bg")
-    if not ok:
-        registry.retire(root, sid, "spawn failed: %s" % detail[:200])
-        raise core.AsterismError("Could not start the assistant as a background session: %s" % detail)
-    registry.set_fields(root, sid, handle=handle)
+    res = launchers.spawn(root, pos, prompt or "", "claude-bg", activity="idle")
+    if not res["ok"]:
+        raise core.AsterismError("Could not start the assistant as a background session. %s"
+                                 % launchers.explain(res))
+    rec = registry.get(root, res["session"]) or {}
+    handle = res["handle"]
     if attach and handle:
         (runner or os.execvp)(core.tool("claude"), [core.tool("claude"), "attach", handle])
-    return sid, handle, detail
+    return (None if rec.get("pending") else res["session"]), handle, res["detail"]
 
 
 def resume_bg(sid: str, root=None):
-    """After a session has exited, continue it in the background."""
-    rc, out, err = core.run_cmd([core.tool("claude"), "--resume", sid, "--bg"], cwd=root, timeout=120)
+    """After a session has exited, continue it in the background. No other flag is passed: with flags
+    Claude Code starts a copy of a background session under a new ID (docs/design.md 9, item 4)."""
+    rc, out, err = core.run_cmd([core.tool("claude"), "--bg", "--resume", sid], cwd=root, timeout=120)
     if rc != 0:
         raise core.AsterismError("Could not resume in the background: %s" % (out + err).strip())
     return (out + err).strip()

@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import sys
-import uuid
 
 from . import (assistant, core, courier, doctor, hooks, hr, issue, launchers, lifecycle, mailbox, registry,
                table as table_mod)
@@ -24,8 +23,7 @@ def _print(obj, as_json=False) -> None:
 
 def whoami(root, args=None) -> dict:
     """Who is calling: session ID and position. Detected inside a session; by hand, --as names the position."""
-    sid = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("ASTERISM_SESSION")
-    rec = registry.get(root, sid) if sid else None
+    sid, rec = registry.caller(root)
     position = getattr(args, "as_position", None) or (rec or {}).get("position") or os.environ.get("ASTERISM_POSITION")
     if not position:
         raise AsterismError("Cannot tell the current position: this is not a registered session. "
@@ -113,6 +111,7 @@ def cmd_mail(args) -> int:
         for x in acts:
             if x.get("mail") == mail["id"]:
                 print("Delivery: %s%s" % (x["action"], " (session %s)" % x["session"] if x.get("session") else ""))
+                _why(x)
     elif a == "reply":
         body = core.read_text_arg(args.body, args.body_file)
         rep = mailbox.reply(root, args.id, me["position"], me["session"], body, subject=args.subject)
@@ -136,6 +135,14 @@ def cmd_mail(args) -> int:
                              "from": m["from"]["position"], "state": m["state"], "claimed_by": m.get("claimed_by")})
         _print(rows, True)
     return 0
+
+
+def _why(action: dict) -> None:
+    """Under a delivery that did not happen: why, and what whoever has to act can do. The mail stays queued."""
+    if action.get("cause"):
+        print("  %s" % launchers.explain(action).replace("\n", "\n  "))
+    elif action.get("reason"):
+        print("  %s" % action["reason"])
 
 
 # ---- courier / monitor ----------------------------------------------------
@@ -175,15 +182,21 @@ def cmd_hr(args) -> int:
     a = args.action
     if a == "list":
         rows = registry.sessions(root, position=args.position)
+        holds = {k: v for k, v in registry.load(root)["holds"].items() if args.position in (None, k)}
         if args.json:
-            _print({"sessions": rows, "stations": registry.load(root)["stations"]}, True)
+            _print({"sessions": rows, "stations": registry.load(root)["stations"], "holds": holds}, True)
         else:
             print("%-11s %-9s %-8s %-6s %-10s %s" % ("position", "state", "activity", "ctx%", "launcher", "session"))
             for s in rows:
                 flag = " retiring" if s.get("retiring") and s.get("state") != "retired" else ""
                 flag += " stationed" if registry.is_stationed(root, s) else ""
+                flag += " (no session ID yet)" if s.get("pending") and s.get("launcher") == "claude-bg" else ""
                 print("%-11s %-9s %-8s %-6s %-10s %s%s" % (s["position"], s["state"], s.get("activity"),
                       s.get("ctx_pct") if s.get("ctx_pct") is not None else "-", s.get("launcher"), s["id"], flag))
+            for name in sorted(holds):
+                why = launchers.held(root, name)
+                print("on hold: %s" % why if why else "%s: %d failed start(s) in a row; the next delivery tries "
+                      "again." % (name, holds[name].get("failures") or 0))
     elif a == "add-position":
         pos = hr.add_position(root, args.name, args.parent, args.duty, cap=args.cap, after=args.after,
                               reuse=args.reuse, launcher=args.launcher, mode=args.mode, model=args.model)
@@ -219,29 +232,39 @@ def cmd_session(args) -> int:
         pos = tbl.get(args.position)
         if pos.is_system or pos.launcher in ("script", "current"):
             raise AsterismError("Sessions of position %s are not spawned by scripts." % pos.name)
-        sid = str(uuid.uuid4())
-        launcher = args.launcher or launchers.choose(root, pos)
-        registry.register(root, sid, pos.name, state="starting", activity="busy", launcher=launcher)
         prompt = args.prompt or ('This session belongs to the Asterism position "%s". Run `asterism whoami` for '
                                  "the position brief, then wait for mail." % pos.name)
-        ok, handle, detail = launchers.start(root, pos, sid, prompt, launcher)
-        if not ok:
-            registry.retire(root, sid, "spawn failed: %s" % detail[:200])
-            raise AsterismError("Spawn failed: %s" % detail)
-        registry.set_fields(root, sid, handle=handle)
-        _print({"session": sid, "position": pos.name, "launcher": launcher, "handle": handle}, True)
+        res = launchers.spawn(root, pos, prompt, args.launcher)     # by hand: tried whatever failed before
+        if not res["ok"]:
+            raise AsterismError("Spawn failed. %s" % launchers.explain(res))
+        rec = registry.get(root, res["session"]) or {}
+        out = {"session": res["session"], "position": pos.name, "launcher": res["launcher"], "handle": res["handle"]}
+        if rec.get("pending") and res["launcher"] == "claude-bg":
+            # Claude Code assigns the ID of a background session; it is registered when the session starts
+            out.update(session=None, spawn=res["session"])
+        _print(out, True)
     elif a == "resume":
-        s = registry.get(root, args.session)
+        s = registry.current(root, args.session)
         if not s:
             raise AsterismError("No such session in the registry: %s" % args.session)
         if s.get("state") == "retired":
             raise AsterismError("The session is retired and is not brought back.")
-        ok, handle, detail = launchers.start(root, tbl.get(s["position"]), s["id"], args.prompt or "",
-                                             s.get("launcher"), resume=True)
-        if not ok:
-            raise AsterismError("Resume failed: %s" % detail)
-        registry.set_fields(root, s["id"], state="starting", handle=handle or s.get("handle"))
-        print("Resumed %s" % s["id"])
+        if s.get("pending"):
+            raise AsterismError("That spawn has not become a session yet; there is nothing to resume.")
+        res = launchers.resume(root, tbl.get(s["position"]), s, args.prompt or "")
+        if not res["ok"]:
+            raise AsterismError("Resume failed. %s" % launchers.explain(res))
+        print("Resumed %s" % res["session"])
+    elif a == "retry":
+        tbl.get(args.position)
+        was = registry.hold_clear(root, args.position)
+        print("Forgot %d failed start(s) of %s." % (was.get("failures") or 0, args.position) if was
+              else "No failed start of %s was on record." % args.position)
+        for x in courier.route_all(root):
+            if x.get("position") == args.position:
+                print("Delivery of %s: %s%s" % (x["mail"], x["action"],
+                                                " (session %s)" % x["session"] if x.get("session") else ""))
+                _why(x)
     return 0
 
 
@@ -264,7 +287,8 @@ def cmd_assistant(args) -> int:
     if a == "start":
         sid, handle, detail = assistant.start(root, prompt=args.prompt, attach=not args.no_attach)
         print("%s\nAssistant background session: %s (short ID %s). Attach with: claude attach %s"
-              % (detail, sid, handle, handle))
+              % (detail, sid or "its ID is assigned by Claude Code and registered when the session starts",
+                 handle, handle))
     elif a == "handoff":
         position = getattr(args, "position", None) or core.ASSISTANT
         if args.op == "write":
@@ -424,7 +448,7 @@ def build_parser() -> argparse.ArgumentParser:
     hs.add_parser("sync", help="check the registry against `claude agents --json`")
     s.set_defaults(fn=cmd_hr)
 
-    s = sub.add_parser("session", help="sessions: spawn, resume, close")
+    s = sub.add_parser("session", help="sessions: spawn, resume, close, and retry after failed starts")
     ss = s.add_subparsers(dest="action", metavar="<action>", required=True)
     x = ss.add_parser("spawn", help="spawn a new session for a position")
     x.add_argument("position", metavar="POSITION"); x.add_argument("--prompt", metavar="PROMPT")
@@ -434,6 +458,9 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("session", metavar="SESSION_ID"); x.add_argument("--prompt", metavar="PROMPT")
     x = ss.add_parser("close", help="close a session's process (the conversation remains)")
     x.add_argument("session", metavar="SESSION_ID"); x.add_argument("--delay", type=float, default=0.0, metavar="SECONDS")
+    x = ss.add_parser("retry", help="after the cause of failed starts is fixed: forget a position's failed "
+                                    "starts and deliver its waiting mail now")
+    x.add_argument("position", metavar="POSITION")
     s.set_defaults(fn=cmd_session)
 
     s = sub.add_parser("assistant", help="assistant: background-session check, background start, handoff")

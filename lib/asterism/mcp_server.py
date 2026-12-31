@@ -2,9 +2,10 @@
 standard library only.
 
 It implements initialize, ping, tools/list and tools/call only. Identity comes from the environment:
-ASTERISM_POSITION (required, unless a call passes `as`) and ASTERISM_SESSION / CLAUDE_CODE_SESSION_ID.
-Note: the session ID an MCP subprocess sees is the one from startup and does not change after /clear.
-The command line does not have this problem.
+ASTERISM_POSITION (required, unless a call passes `as`), and for the session ASTERISM_SPAWN, the spawn
+token of a session scripts spawned, or CLAUDE_CODE_SESSION_ID.
+Note: the session ID an MCP subprocess sees is the one from startup and does not change after /clear, so
+the registry is asked which session holds that place now. The command line does not have this problem.
 """
 from __future__ import annotations
 
@@ -54,8 +55,9 @@ TOOLS = {
 
 
 def _me(root, args):
-    sid = os.environ.get("ASTERISM_SESSION") or os.environ.get("CLAUDE_CODE_SESSION_ID")
-    rec = registry.get(root, sid) if sid else None
+    # This process keeps the environment it was started with: after /clear its CLAUDE_CODE_SESSION_ID is the
+    # old one, so the spawn token and the succession chain decide which session is current.
+    sid, rec = registry.caller(root, follow=True)
     position = args.get("as") or (rec or {}).get("position") or os.environ.get("ASTERISM_POSITION")
     if not position:
         raise core.AsterismError("Cannot tell the current position: set ASTERISM_POSITION.")

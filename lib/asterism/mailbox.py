@@ -170,6 +170,25 @@ def requeue(root, mail: dict, clear_assignment=True) -> dict:
     return m
 
 
+def repoint(root, position: str, old: str, new: str) -> int:
+    """Move a position's mail from one session ID to another: what `old` claimed, and what was assigned to
+    it. Used when a session gets another ID (its real ID after a background spawn, /clear, a copy)."""
+    n = 0
+    for name in ("cur", "new"):
+        for m in listing(root, position, name):
+            to = m.get("to") if isinstance(m.get("to"), dict) else {}
+            if old not in (m.get("claimed_by"), to.get("session")):
+                continue
+            c = _clean(m)
+            if c.get("claimed_by") == old:
+                c["claimed_by"] = new
+            if to.get("session") == old:
+                c["to"]["session"] = new
+            _write(Path(m["_path"]), c)
+            n += 1
+    return n
+
+
 def open_tasks(root, position: str, session_id: str):
     """Tasks a session has claimed and not replied to yet."""
     return [m for m in listing(root, position, "cur")

@@ -372,7 +372,7 @@ def environment(root) -> dict:
         "claude_code": version.group(1) if version else None,
         "os_id": osr.get("ID"), "os_version": osr.get("VERSION_ID"),
         "kernel": kernel.group(0) if kernel else None, "machine": platform.machine(),
-        "in_orca": bool(os.environ.get("ORCA_TERMINAL_HANDLE") or os.environ.get("ORCA_WORKTREE_ID")),
+        "in_orca": core.in_orca(),
         "in_tmux": bool(os.environ.get("TMUX")), "launcher": cfg.get("launcher"), "mcp": bool(cfg.get("mcp"))})
 
 
@@ -608,7 +608,7 @@ def show(root, rid=None):
 # Set in the environment of whatever Claude Code starts: the Bash tool, hooks, background sessions and the
 # position sessions Asterism spawns. Measured on Claude Code 2.1.352, see docs/design.md 11.2.
 AGENT_ENV = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_PID", "CLAUDE_JOB_DIR",
-             "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "ASTERISM_SESSION")
+             "CLAUDE_PLUGIN_ROOT", "CLAUDE_PROJECT_DIR", "ASTERISM_SPAWN", "ASTERISM_SESSION")
 
 REFUSAL = ("Not sent: %s.\nFiling an issue is the user's decision, so `asterism issue send` only runs for a "
            "person at an interactive terminal, outside any agent session. An agent must not work around this "

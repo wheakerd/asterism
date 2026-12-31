@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 TABLE_NAME = "POSITIONS.md"
 STATE_DIR = ".asterism"
 ASSISTANT = "assistant"
@@ -30,6 +30,8 @@ DEFAULT_CONFIG = {
     "wait_max_seconds": 3000,       # lifetime of the mail waiter; must stay below the timeout in hooks.json
     "monitor_interval_seconds": 2.0,
     "close_delay_seconds": 2.0,     # delay between the Stop hook returning and the session being closed
+    "spawn_retry_seconds": 60,      # wait after a failed spawn or resume of a position; doubles with every failure in a row
+    "spawn_max_attempts": 5,        # failures in a row after which the courier stops starting sessions for the position
     "mcp": False,                   # whether spawned position sessions also get the MCP server
 }
 
@@ -149,6 +151,27 @@ def tool(name: str) -> str:
         # terminal that is GNOME's screen reader, which starts speaking when it is run (docs/design.md 12.4).
         return os.environ.get("ORCA_CLI_COMMAND") or "orca-ide"
     return name
+
+
+def in_orca(env=None) -> bool:
+    """Whether this process runs in an Orca terminal. A background session never does: its processes take
+    their environment from Claude Code's background daemon, Orca markers of some unrelated terminal included
+    (docs/design.md 9, item 18), so the markers count only where CLAUDE_JOB_DIR is absent."""
+    env = os.environ if env is None else env
+    if env.get("CLAUDE_JOB_DIR"):
+        return False
+    return bool(env.get("ORCA_TERMINAL_HANDLE") or env.get("ORCA_WORKTREE_ID"))
+
+
+def claude_config_path(env=None) -> Path:
+    """The file in which Claude Code records which workspaces were trusted (docs/design.md 12.4). Only
+    `asterism doctor` reads it, and nothing ever writes it. ASTERISM_CLAUDE_CONFIG is for the tests."""
+    env = os.environ if env is None else env
+    if env.get("ASTERISM_CLAUDE_CONFIG"):
+        return Path(env["ASTERISM_CLAUDE_CONFIG"])
+    if env.get("CLAUDE_CONFIG_DIR"):
+        return Path(env["CLAUDE_CONFIG_DIR"]) / ".claude.json"
+    return Path(os.path.expanduser("~")) / ".claude.json"
 
 
 def run_cmd(argv, cwd=None, timeout=60, env=None, input=None):
