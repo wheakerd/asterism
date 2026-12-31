@@ -342,11 +342,11 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 | # | 问题 | 结果 |
 | --- | --- | --- |
-| 1 | `claude --bg --session-id <UUID>` 是否接受事先选定的会话 ID？ | **不接受**【实测】。Claude Code 打印 `warning: --bg manages the session id; ignoring --session-id`，自己分配 ID，`claude agents --json` 报告的是这个 ID。交互会话（`claude --session-id`，不带 `--bg`）会沿用选定的 ID。见 D1。 |
+| 1 | `claude --bg --session-id <UUID>` 是否接受事先选定的会话 ID？ | **不接受**【实测】。Claude Code 打印 `warning: --bg manages the session id; ignoring --session-id`，自己分配 ID，`claude agents --json` 报告的是这个 ID。交互会话（`claude --session-id`，不带 `--bg`）会沿用选定的 ID。见 D1。 Asterism 0.4.0 不再依赖它：后台会话先以拉起令牌登记，再改记到真实 ID 名下，2026-12-31 的重新验证确认了这一点【实测】。 |
 | 2 | `--settings` 里的 `env` 能否到达 hook 和 Bash 工具？ | 能【实测】：两处都有 `ASTERISM_ROOT`、`ASTERISM_POSITION`、`ASTERISM_SESSION`。后台会话里的 `ASTERISM_SESSION` 是第 1 条里被忽略的那个预选 ID。（这是 0.3.0 版的情况。现在文件里放的是 `ASTERISM_SPAWN`，见 4.2。） |
 | 3 | 以退出码 2 结束的 `asyncRewake` hook 能否唤醒空闲会话，`timeout: 3600` 是否被接受？ | 对后台会话成立【实测】：信件到达约一秒后被唤醒；等待进程在空闲 645 秒后仍然存活。交互会话里没有试，也没有等满 `wait_max_seconds`。 |
-| 4 | `claude stop` 之后用 `claude --resume <ID> --bg "<提示>"` 是否沿用同一个 ID？ | **按 Asterism 传的参数不成立**【实测】。带着 `--plugin-dir` 和 `--settings` 时，Claude Code 会另起一个新 ID 的副本（`the flags you passed started a copy`）；不带参数时才沿用原会话和它保存的选项。见 D4。 |
-| 5 | `Stop` hook 里启动的分离进程能否活过会话本身并完成关闭？ | 能【实测】，Orca 标签页成立，登记正确的后台会话也成立。 |
+| 4 | `claude stop` 之后用 `claude --resume <ID> --bg "<提示>"` 是否沿用同一个 ID？ | **按 Asterism 传的参数不成立**【实测】。带着 `--plugin-dir` 和 `--settings` 时，Claude Code 会另起一个新 ID 的副本（`the flags you passed started a copy`）；不带参数时才沿用原会话和它保存的选项。见 D4。 Asterism 0.4.0 恢复后台会话时不带参数：重新验证中四次恢复（其中一次是停掉再恢复的唤醒）都沿用了原 ID，没有产生副本【实测】。 |
+| 5 | `Stop` hook 里启动的分离进程能否活过会话本身并完成关闭？ | 能【实测】，Orca 标签页成立，登记正确的后台会话也成立。 在 0.4.0 上重新验证，不需要人工修正登记：四次关闭全部 `ok`【实测】。 |
 | 6 | 用 `orca terminal create --command` 启动的会话，Orca 是否认作智能体，`orca orchestration send --to <句柄>` 能否唤醒它？ | 能【实测】：Orca 报告 `agentIdentity: claude`，会话执行了 Orca 键入的检查命令并确认了信件。前提是项目必须是 Orca 已知的工作区，否则会得到 `selector_not_found`（D7）。被唤醒的会话要运行 `orca-ide orchestration check`，而 `Bash(asterism *)` 不放行这条命令。 |
 | 7 | 后台会话进入自己的 worktree 之后，`ASTERISM_ROOT` 是否仍指向主项目？ | 是【实测】。会话的转录文件随之搬走，所以 `SessionStart` 时登记的转录路径会过期（用量是按 hook 输入里的路径算的，不受影响）。 |
 | 8 | `SessionStart`（source 为 `compact`）能否重新注入岗位上下文？ | 机制成立【实测】：`/compact` 之后 `PreCompact` hook 运行了，完整的岗位说明作为附加上下文送达。防止任务跑偏的效果没有评估。 |
@@ -369,9 +369,9 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 
 ### 9.1 发现的缺陷
 
-下面这些是那次运行中发现的。十条现在都已在代码里修复，但没有一条修复用真实会话跑过：自动化测试用一个按实测行为编写的 `claude` 替身覆盖它们（带 `--bg` 时忽略 `--session-id`，打印 `backgrounded` 那一行，带参数恢复时另起副本，在 `claude agents --json` 里列出自己的会话，拒绝未信任的工作区）。“位置”一栏写的是 0.3.0 版里的位置；最后一栏说明改了什么、在哪一节有说明。
+下面这些是那次运行中发现的，十条都已在 0.4.0 版里修复。自动化测试用一个按实测行为编写的 `claude` 替身覆盖这些修复（带 `--bg` 时忽略 `--session-id`，打印 `backgrounded` 那一行，带参数恢复时另起副本，在 `claude agents --json` 里列出自己的会话，拒绝未信任的工作区）。2026-12-31 用真实会话重新验证了这些修复（两个会话共六次 `claude --bg` 启动，模型 `claude-haiku-5-5`）：D1、D2、D4、D5、D6、D7、D8 成立；D3 和 D9 部分成立（关闭、不留登记、不立刻重试都成立；关闭失败、用户打开的会话从不被唤醒、等待时间翻倍、`spawn_max_attempts` 次后停止都没有发生）；D10 没有测试，因为没有会话被列为 `blocked`。“位置”一栏写的是 0.3.0 版里的位置；最后一栏说明改了什么、在哪一节有说明。
 
-| # | 缺陷 | 位置 | 已在代码里修复，尚未重新验证 |
+| # | 缺陷 | 位置 | 修复（0.4.0） |
 | --- | --- | --- | --- |
 | D1 | 后台会话的预选 ID 被忽略（第 1 条）。它的登记和它认领的信件都停在一个不存在的 ID 上，真实会话没法确认，也没法答复任务。 | `launchers.py`（`--session-id`）；`courier.py`、`cli.py`、`assistant.py`（先登记再认领）；`mailbox.py` | 带 `--bg` 时不再传 `--session-id`。会话在拉起令牌名下拉起，再由 `claude agents --json`、它自己的 `SessionStart` hook 或 `hr sync` 改记到真实 ID 名下；它的信在同一把锁里跟着挪（见 4.2） |
 | D2 | 真实的后台会话通过 `ASTERISM_POSITION` 把自己登记成用户打开的会话（`launcher: current`），并取了环境里的 `ORCA_TERMINAL_HANDLE`，而那个句柄属于另一个 Orca 终端。 | `hooks.py`（`session_start`） | 带着拉起令牌的会话接下为它登记的那个位置，启动器是 `claude-bg`。任何会话都不再从环境里读终端句柄（见 4.2、4.4） |
@@ -384,9 +384,21 @@ hook 输入只给模型窗口（`context_window.context_window_size`，v2.1.345 
 | D9 | 每次派生失败都会留下一条 `retired` 登记，信件仍留在 new 里，之后的投递会反复重试（重试是读代码得出的）。 | `courier.py` | 失败的拉起不留登记。重试的间隔一次比一次长，到 `spawn_max_attempts` 次为止；`asterism session retry` 重新开始（见 3.7） |
 | D10 | `hr sync` 把 `claude agents` 的 `blocked` 状态一律当成卡在权限提示上；实测中回合结束时说"做不下去"的会话也是 `blocked`，并没有权限提示（误报是读代码得出的）。 | `hr.py` | 通知只转述列表里写的内容（`state`、`status`、`waitingFor`），不再说是权限提示（见第 6 节） |
 
-这些修复还需要真实会话确认的：`claude --bg` 返回之后 `claude agents --json` 是否立刻列出这个会话（没列出时由 `SessionStart` hook 绑定，测试走的就是这条代码路径）；用 `claude-bg` 完整走一遍投递、确认、回复、关闭；一次“停掉再不带参数恢复”的唤醒；信任记录只在上层目录时 `claude --bg` 是否接受这个工作区。
+重新验证中另外看到的【实测】：`claude --bg` 返回后 `claude agents --json` 确实立刻列出了会话，但先绑定真实 ID 的是会话自己的 `SessionStart` hook；用 `claude-bg` 完整走一遍投递、确认、回复、关闭用了 12 秒；停掉再不带参数恢复的唤醒沿用了原 ID；后台 manager 经 `auto` 委派时拉起的是 `claude-bg`，尽管它的环境里带着另一个终端的 Orca 标志；3.3 的三条送信路径都出现了（`Stop` hook 的 `decision: block`、`asyncRewake` 等信进程、停掉再恢复）。仍未核实的：信任记录只在上层目录时 `claude --bg` 是否接受这个工作区、等待时间翻倍和 `spawn_max_attempts` 次后停止、关闭失败、D10，以及 0.4.0 上的 `orca-tab` 和 `tmux` 启动器。
 
 另外观察到、且符合设计的一点：回合正常结束时，交付给该会话的信件会自动确认，即使会话被告知不要确认。
+
+### 9.2 重新验证中的新发现
+
+下面这些是 2026-12-31 重新验证 0.4.0 时发现的，尚未处理。那次运行中没有一条导致任务中断。
+
+| # | 发现 | 位置 |
+| --- | --- | --- |
+| N1 | 潜在竞态，没有触发。回合结束时登记先被标为 `closed`，分离进程两到三秒后才执行 `claude stop`【实测这段间隔】。这段时间里到达的信会让投递员去恢复一个仍在运行的会话，从而让 Claude Code 另起副本；已排定的关闭也不复查会话是否又被启用（后果是读代码得出的）。 | `hooks.py`（先标关闭再排定关闭）；`courier.py`（恢复已关闭的会话）；`launchers.py`（`do_close`） |
+| N2 | 需要等待的信每一遍投递都往日志写一行 `deliver ... wait`，监视器开着时日志会无限增长。assistant 那一行写的原因（会话上限）是错的：实际上是没有登记任何 assistant 会话。 | `courier.py` |
+| N3 | 失败的拉起会在 `.asterism/run/` 里留下它的 `settings-<令牌>.json`，与 3.7 “什么都不留下”的说法不符。 | `launchers.py` |
+| N4 | 手工执行 `asterism session spawn --launcher orca-tab` 失败后，整个岗位被暂停并通知 assistant，尽管这个岗位自己的启动器不会遇到这个原因。 | `launchers.py`（`_failed`） |
+| N5 | 外观瑕疵：`SessionEnd` 运行后 `closed_reason` 从 `task finished` 变成 `other`；被停掉的会话会留下 `wait-<会话>.json`；带首条提示拉起的会话会有不到一秒被登记为 `idle`。 | `hooks.py` |
 
 ## 10. 没有实现的部分
 

@@ -243,7 +243,7 @@ In the tests, `claude`, `orca`, `tmux` and `gh` are the stubs under `tests/stubs
 
 ## Known limitations
 
-- On Claude Code 2.1.352, position sessions started with the `claude-bg` launcher could not finish a task in version 0.3.0: Claude Code ignores the session ID Asterism picked for a background session, and resuming one with flags starts a copy under a new ID. Both are fixed in the code, together with the other defects of that run, and the fix is covered by the automated tests, which use stubs. It has not been verified with real sessions again yet, so `claude-bg` is unproven until it has. The real-session results of 2026-12-31 and the list of defects, with what was changed for each, are in section 9 of [docs/design.md](docs/design.md).
+- In version 0.3.0, position sessions started with the `claude-bg` launcher could not finish a task on Claude Code 2.1.352. Version 0.4.0 fixes that, and the fix was re-verified with real sessions on 2026-12-31: a background position went through deliver, acknowledge, reply and close, and resumes kept its session ID. Still open: a possible race when mail arrives in the two to three seconds between the end of a turn and the close, a few smaller findings, and the `orca-tab` and `tmux` launchers, which have not been run with real sessions on 0.4.0. All of it is in section 9 of [docs/design.md](docs/design.md).
 - A session cannot run `/bg` or `/clear` itself; the user has to type them.
 - `asterism issue send` has only run against a stub of `gh`. No real issue was filed during development, and the issue form was never rendered by GitHub.
 - Claude Code is the only supported session runtime.
