@@ -1795,7 +1795,8 @@ class MonitorAutostart(Base):
         self.hook("stop", a)
         self.assertFalse(courier.has_work(self.root))
         self.assertTrue(self.wait_for(lambda: not self.running()))           # it left by itself
-        self.assertFalse(core.pid_alive(pid))
+        # the lock goes first and the process a moment later: wait for it instead of racing its shutdown
+        self.assertTrue(self.wait_for(lambda: not core.pid_alive(pid)))
         self.assertEqual([j["reason"] for j in self.journal("monitor-exit")], ["no work"])
         self.assertEqual(self.run_files("monitor.json"), [])
 
